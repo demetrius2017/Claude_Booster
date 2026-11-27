@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Built-in task board for the Claude Booster line (task-to-release conveyor).
+"""Built-in task board for the Claude Booster lean (task-to-release conveyor).
 
 Purpose
 -------
 Serve one project's board on a loopback port: task cards, focus, journal,
 audits and documents, with a small HTML view and a JSON API. The API shape is
-the same as an existing project monitor can expose (``/api/workspace``), so the line
-technologist (``line.py``) talks to both boards through one client.
+the same as an existing project monitor can expose (``/api/workspace``), so the lean conveyor
+technologist (``lean.py``) talks to both boards through one client.
 
 Contract
 --------
@@ -28,7 +28,7 @@ A deferred card is ``open`` with ``fields.deferred == "yes"``.
 
 CLI
 ---
-    line_board.py --port 18800 --root /path/to/project [--data PATH] [--title NAME]
+    lean_board.py --port 18800 --root /path/to/project [--data PATH] [--title NAME]
 
 Limitations
 -----------
@@ -37,7 +37,7 @@ own machine). Markdown in bodies is shown as preformatted text.
 
 ENV / Files
 -----------
-Data defaults to ``<root>/.claude/line/board.sqlite3`` (owner-only).
+Data defaults to ``<root>/.claude/lean/board.sqlite3`` (owner-only).
 """
 from __future__ import annotations
 
@@ -299,9 +299,9 @@ def render(data: dict, title: str, limits: dict) -> str:
         col_html.append(f'<section class="col{over}"><h3>{label}<span class="n">{count}</span></h3>'
                         + "".join(card_html(t) for t in items) + "</section>")
     entries = sorted(data["entries"], key=lambda e: e.get("updated_at", ""), reverse=True)
-    notes = {e["id"]: e for e in entries if e["id"] in {"line-status", "line-asks"}}
+    notes = {e["id"]: e for e in entries if e["id"] in {"lean-status", "lean-asks"}}
     panels = []
-    for nid, heading in (("line-asks", "Вопросы людям"), ("line-status", "Конвейер")):
+    for nid, heading in (("lean-asks", "Вопросы людям"), ("lean-status", "Конвейер")):
         e = notes.get(nid)
         if e:
             panels.append(f'<section class="panel"><h2>{heading} <span class="muted">· {esc(e.get("updated_at","")[:16])}</span></h2>'
@@ -342,7 +342,7 @@ class Handler(BaseHTTPRequestHandler):
     limits: dict
 
     def log_message(self, fmt, *args):  # quiet
-        if os.environ.get("LINE_BOARD_VERBOSE"):
+        if os.environ.get("LEAN_BOARD_VERBOSE"):
             super().log_message(fmt, *args)
 
     def respond(self, body: bytes, content_type: str, status: int = 200):
@@ -466,7 +466,7 @@ def main(argv=None) -> int:
     ap.add_argument("--limits", default="{}", help='JSON, e.g. {"in_progress":1,"ready":2}')
     args = ap.parse_args(argv)
     root = args.root.resolve()
-    data = args.data or root / ".claude" / "line" / "board.sqlite3"
+    data = args.data or root / ".claude" / "lean" / "board.sqlite3"
     try:
         limits = json.loads(args.limits)
     except json.JSONDecodeError:

@@ -3,10 +3,10 @@ description: "Конвейер задача→релиз для одного п�
 argument-hint: "init [--board-url URL | --port N] | start | stop | status | run --once | task \"текст\" | brief ID | doctor"
 ---
 
-# /line — конвейер от задачи до релиза
+# /lean — конвейер от задачи до релиза
 
 Конвейер включается только там, где владелец его инициализировал: признак —
-файл `.claude/line.toml` в корне проекта. Без него любая подкоманда отвечает
+файл `.claude/lean.toml` в корне проекта. Без него любая подкоманда отвечает
 «конвейер здесь не включён» (код выхода 3) и ничего не делает. Правила живут в
 механике доски и технолога, а не в тексте, который агенты перечитывают по
 таймеру.
@@ -14,15 +14,15 @@ argument-hint: "init [--board-url URL | --port N] | start | stop | status | run 
 Все подкоманды идут напрямую в установленный скрипт, без Booster-раннера:
 
 ```sh
-python3 ~/.claude/scripts/line.py init --board-url http://127.0.0.1:PORT      # у проекта уже есть доска с совместимым API
-python3 ~/.claude/scripts/line.py init --port 18800                            # поднять встроенную доску
-python3 ~/.claude/scripts/line.py doctor
-python3 ~/.claude/scripts/line.py status
-python3 ~/.claude/scripts/line.py run --once        # один такт, видно, что технолог сделал бы
-python3 ~/.claude/scripts/line.py start             # LaunchAgent: доска (если встроенная) + технолог
-python3 ~/.claude/scripts/line.py stop
-python3 ~/.claude/scripts/line.py task "Текст задачи" --criterion "что изменится и как проверить" --priority P1
-python3 ~/.claude/scripts/line.py brief <ID> --role executor|ui|api|news
+python3 ~/.claude/scripts/lean.py init --board-url http://127.0.0.1:PORT      # у проекта уже есть доска с совместимым API
+python3 ~/.claude/scripts/lean.py init --port 18800                            # поднять встроенную доску
+python3 ~/.claude/scripts/lean.py doctor
+python3 ~/.claude/scripts/lean.py status
+python3 ~/.claude/scripts/lean.py run --once        # один такт, видно, что технолог сделал бы
+python3 ~/.claude/scripts/lean.py start             # LaunchAgent: доска (если встроенная) + технолог
+python3 ~/.claude/scripts/lean.py stop
+python3 ~/.claude/scripts/lean.py task "Текст задачи" --criterion "что изменится и как проверить" --priority P1
+python3 ~/.claude/scripts/lean.py brief <ID> --role executor|ui|api|news
 ```
 
 `$ARGUMENTS` передаются скрипту как есть. Если аргументов нет — покажи `status`.
@@ -34,15 +34,15 @@ python3 ~/.claude/scripts/line.py brief <ID> --role executor|ui|api|news
 3. **Пробы.** Карточка `ready` с полем `candidate` (точная версия) получает две независимые пробы параллельно: UI и бэкенд, разными аккаунтами. Каждая пишет один аудит `probe-ui-<id>-v<версия>` / `probe-api-...` с PASS, FAIL или НЕ ПРОВЕРЕНО и доказательствами. Проба без записи фиксируется как НЕ ПРОВЕРЕНО с кодом выхода.
 4. **Возврат.** FAIL по карточке в `ready` или `released` сам переводит её в `in_progress` с блокером из аудита и записью «Возврат» в журнале, и на следующем такте выдаёт её новому исполнителю. Повторно по тому же аудиту не возвращает. Пробы, закончившиеся НЕ ПРОВЕРЕНО без FAIL, передают карточку владельцу в `hold` с условием.
 5. **Ворота выпуска.** `released` без PASS обеих проб на той же версии возвращается в `ready` с пометкой.
-6. **Удержания.** `hold` без адресата (`blocker_owner` или `owner`) и срока (`due`) паркуется: `open` + `deferred = "yes"`, таймеров и проб по ней нет. `hold_resolution = "systemic"` (остаток — работа исполнителя) возвращается в очередь. Удержания с адресатом-человеком попадают в «Вопросы людям» — журнальная запись `line-asks` и файл `outputs/line/asks.md`: кому, чего не хватает, срок, просрочка. Адресат «Codex» вопросом не считается.
+6. **Удержания.** `hold` без адресата (`blocker_owner` или `owner`) и срока (`due`) паркуется: `open` + `deferred = "yes"`, таймеров и проб по ней нет. `hold_resolution = "systemic"` (остаток — работа исполнителя) возвращается в очередь. Удержания с адресатом-человеком попадают в «Вопросы людям» — журнальная запись `lean-asks` и файл `outputs/lean/asks.md`: кому, чего не хватает, срок, просрочка. Адресат «Codex» вопросом не считается.
 7. **Зависший или неполный исполнитель.** Нет записи на доску `stall_minutes` минут — процесс снимается. Исполнитель завершился, не переведя карточку в `ready` или `hold` — одна повторная выдача (`executor_retries`), затем карточка уходит в `hold` владельцу с хвостом вывода. В квитанции запуска записываются токены Codex (вход, выход, ходы).
-8. **Новость.** `released` с PASS проб и без новости — отдельный короткий запуск по шаблону проекта пишет черновик `outputs/line/<id>/news.md`; публикует `news.publish_cmd` проекта, проверяется `news.verify_url`.
-9. **Заметка состояния** `line-status` в журнале: режим, слоты, очередь, удержания, медиана «старт → выпуск», нарушения, действия такта.
+8. **Новость.** `released` с PASS проб и без новости — отдельный короткий запуск по шаблону проекта пишет черновик `outputs/lean/<id>/news.md`; публикует `news.publish_cmd` проекта, проверяется `news.verify_url`.
+9. **Заметка состояния** `lean-status` в журнале: режим, слоты, очередь, удержания, медиана «старт → выпуск», нарушения, действия такта.
 
 ## Режимы
 
-`board.enforce = false` — наблюдение: технолог пишет только `line-status` и
-`line-asks`, остальное показывает как «наблюдение · что бы сделал». Так
+`board.enforce = false` — наблюдение: технолог пишет только `lean-status` и
+`lean-asks`, остальное показывает как «наблюдение · что бы сделал». Так
 конвейер включают на живом проекте в первый день. `enforce = true` — действует.
 Точечно: секция `[enforce]` с ключами `dispatch`, `probe`, `return`, `gate`,
 `park`, `news`, `notes`.
@@ -50,14 +50,14 @@ python3 ~/.claude/scripts/line.py brief <ID> --role executor|ui|api|news
 ## Инициализация в новом проекте
 
 `init` спрашивает только то, что различается между проектами и пишет
-`.claude/line.toml` с комментариями: адрес или порт доски, аккаунты Codex
+`.claude/lean.toml` с комментариями: адрес или порт доски, аккаунты Codex
 (`CODEX_HOME`-каталоги по кругу), команды проб UI и бэкенда, команда
 публикации новости и адрес ленты, одна страница стандарта, постоянные решения
 владельца. `--agents-md` добавляет в `AGENTS.md` одну строку с адресом доски.
 `limits.ignore_workstreams` и `limits.ignore_tasks` исключают служебные карточки (таймеры, аудит) из подсчёта слотов.
 `start` оформляет технолога (и встроенную доску) пользовательским LaunchAgent
-`local.claude-booster.line.<проект>`; `stop` снимает. Данные встроенной доски —
-`.claude/line/board.sqlite3`; состояние технолога — `~/.local/state/claude-booster/line/<sha>`.
+`local.claude-booster.lean.<проект>`; `stop` снимает. Данные встроенной доски —
+`.claude/lean/board.sqlite3`; состояние технолога — `~/.local/state/claude-booster/lean/<sha>`.
 
 ## Что это заменяет и чего не делает
 

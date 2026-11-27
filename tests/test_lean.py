@@ -1,8 +1,8 @@
-"""Black-box state-machine regressions for the Claude Booster line (conveyor).
+"""Black-box state-machine regressions for the Claude Booster lean (conveyor).
 
 The built-in board runs as a subprocess; executors, probes and the news writer
 are fake workers (custom_command) that act on the board the way a real Codex
-run would. Each test drives ``line.py run --once`` ticks and asserts on board
+run would. Each test drives ``lean.py run --once`` ticks and asserts on board
 state: dispatch within WIP limits, probe fan-out, FAIL return, release gate,
 hold parking, asks inbox, observe mode, stall kill and quota cooldown.
 """
@@ -20,13 +20,13 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-LINE = ROOT / "templates" / "scripts" / "line.py"
-BOARD = ROOT / "templates" / "scripts" / "line_board.py"
+LINE = ROOT / "templates" / "scripts" / "lean.py"
+BOARD = ROOT / "templates" / "scripts" / "lean_board.py"
 
 FAKE_WORKER = r'''
 import json, os, re, sys, time, urllib.request
 brief = open(sys.argv[1], encoding="utf-8").read()
-url = os.environ["LINE_BOARD_URL"]
+url = os.environ["LEAN_BOARD_URL"]
 scenario = json.load(open(os.environ["FAKE_SCENARIO"], encoding="utf-8"))
 def get(path):
     with urllib.request.urlopen(url + path, timeout=10) as r: return json.load(r)
@@ -45,7 +45,7 @@ if "исполнитель" in first:
     if mode == "quota":
         print("You've hit your usage limit. Try again later."); sys.exit(1)
     task = get("/api/workspace?task=" + tid)["task"]
-    fields = {"status": "ready", "candidate": scenario.get("candidate", "v1"), "result": "сделано", "evidence": ["outputs/line/x/receipt.json"]} if mode == "ready" \
+    fields = {"status": "ready", "candidate": scenario.get("candidate", "v1"), "result": "сделано", "evidence": ["outputs/lean/x/receipt.json"]} if mode == "ready" \
         else {"status": "hold", "blocker": "нужен ответ инженера", "blocker_owner": "инженер", "due": "2026-12-01T10:00:00+01:00"}
     post({"kind": "task", "id": tid, "actor": "fake-exec", "version": task["version"], "fields": fields})
 elif "проба" in first:
@@ -59,10 +59,10 @@ elif "проба" in first:
         "timing": "t", "result": f"{verdict} by fake", "body": "steps", "next": "fix it" if verdict == "FAIL" else "", "evidence": []}})
 elif "новость" in first:
     task = get("/api/workspace?task=" + tid)["task"]
-    root = os.environ["LINE_PROJECT_ROOT"]
-    os.makedirs(os.path.join(root, "outputs", "line", tid), exist_ok=True)
-    open(os.path.join(root, "outputs", "line", tid, "news.md"), "w").write("# Новость\n")
-    post({"kind": "task", "id": tid, "actor": "fake-news", "version": task["version"], "fields": {"news_draft": f"outputs/line/{tid}/news.md"}})
+    root = os.environ["LEAN_PROJECT_ROOT"]
+    os.makedirs(os.path.join(root, "outputs", "lean", tid), exist_ok=True)
+    open(os.path.join(root, "outputs", "lean", tid, "news.md"), "w").write("# Новость\n")
+    post({"kind": "task", "id": tid, "actor": "fake-news", "version": task["version"], "fields": {"news_draft": f"outputs/lean/{tid}/news.md"}})
 '''
 
 
@@ -95,11 +95,12 @@ class Harness:
                 time.sleep(0.1)
         else:
             raise RuntimeError("board did not start")
-        lim = {"in_progress": 1, "ready": 2, "stall_minutes": 45, "max_minutes": 180, "executor_retries": 1, "note_minutes": 0}
+        lim = {"in_progress": 1, "ready": 2, "stall_minutes": 45, "max_minutes": 180, "executor_retries": 1, "note_minutes": 0,
+               "max_returns": 2}
         lim.update(limits)
         accounts = [str(tmp / "acct-a"), str(tmp / "acct-b")]
         (self.root / ".claude").mkdir(exist_ok=True)
-        (self.root / ".claude" / "line.toml").write_text(f"""
+        (self.root / ".claude" / "lean.toml").write_text(f"""
 [project]
 name = "Тест"
 root = {json.dumps(str(self.root))}
@@ -116,24 +117,32 @@ stall_minutes = {lim['stall_minutes']}
 max_minutes = {lim['max_minutes']}
 executor_retries = {lim['executor_retries']}
 note_minutes = {lim['note_minutes']}
+max_returns = {lim['max_returns']}
 [executors]
 kind = "custom"
 custom_command = {json.dumps(f"{sys.executable} {worker} {{brief_file}}")}
 accounts = {json.dumps(accounts)}
 cooldown_minutes = 120
+pass_env = ["FAKE_SCENARIO", "FAKE_LOG"]
 [probes]
 required = ["ui", "api"]
 [news]
 enabled = true
 """, encoding="utf-8")
         self.env = {**os.environ, "XDG_STATE_HOME": str(self.state_home), "FAKE_SCENARIO": str(self.scenario),
-                    "FAKE_LOG": str(self.fake_log), "LINE_LAUNCH_AGENTS": str(tmp / "agents")}
+                    "FAKE_LOG": str(self.fake_log), "LEAN_LAUNCH_AGENTS": str(tmp / "agents")}
 
     def set_scenario(self, **kw):
         self.scenario.write_text(json.dumps(kw), encoding="utf-8")
 
+    def edit_toml(self, old: str, new: str):
+        p = self.root / ".claude" / "lean.toml"
+        text = p.read_text(encoding="utf-8")
+        assert old in text, old
+        p.write_text(text.replace(old, new), encoding="utf-8")
+
     def set_enforce(self, value: bool):
-        p = self.root / ".claude" / "line.toml"
+        p = self.root / ".claude" / "lean.toml"
         p.write_text(p.read_text(encoding="utf-8").replace(f"enforce = {str(not value).lower()}", f"enforce = {str(value).lower()}"), encoding="utf-8")
 
     def get(self, path):
@@ -156,7 +165,7 @@ enabled = true
         return self.get("/api/workspace")["entries"]
 
     def line(self, *args, check=True):
-        proc = subprocess.run([sys.executable, str(LINE), "--config", str(self.root / ".claude" / "line.toml"), *args],
+        proc = subprocess.run([sys.executable, str(LINE), "--config", str(self.root / ".claude" / "lean.toml"), *args],
                               cwd=str(self.root), env=self.env, capture_output=True, text=True, timeout=60)
         if check:
             assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -170,7 +179,7 @@ enabled = true
         """Wait until no fake worker process from the state is alive."""
         deadline = time.time() + timeout
         while time.time() < deadline:
-            state = json.loads((self.state_home / "claude-booster" / "line").glob("*/state.json").__next__().read_text())
+            state = json.loads((self.state_home / "claude-booster" / "lean").glob("*/state.json").__next__().read_text())
             running = [r for r in state["runs"].values() if r["status"] == "running"]
             alive = []
             for r in running:
@@ -185,7 +194,7 @@ enabled = true
         raise AssertionError("workers still running")
 
     def state(self):
-        return json.loads(next((self.state_home / "claude-booster" / "line").glob("*/state.json")).read_text())
+        return json.loads(next((self.state_home / "claude-booster" / "lean").glob("*/state.json")).read_text())
 
     def close(self):
         self.board.terminate()
@@ -223,11 +232,11 @@ def test_full_flow_dispatch_probe_release_news(h: Harness):
     assert any(a.startswith("сделано · news card-a") for a in out["actions"]), out
     h.wait_workers()
     h.tick()
-    assert h.task("card-a").get("news_draft") == "outputs/line/card-a/news.md"
+    assert h.task("card-a").get("news_draft") == "outputs/lean/card-a/news.md"
     # Notes exist and receipts were written
     ids = {e["id"] for e in h.entries()}
-    assert {"line-status", "line-asks"} <= ids
-    assert any(i.startswith("line-run-executor-card-a") for i in ids)
+    assert {"lean-status", "lean-asks"} <= ids
+    assert any(i.startswith("lean-run-executor-card-a") for i in ids)
     # Accounts rotate
     homes = [json.loads(l)["home"] for l in h.fake_log.read_text().splitlines()]
     assert len(set(homes)) >= 2
@@ -243,15 +252,15 @@ def test_fail_returns_card_to_work(h: Harness):
     t = h.task("card-b")
     assert t["status"] == "in_progress"
     assert "Возврат по probe-api-card-b-vv2" in t["blocker"]
-    assert any(e["id"].startswith("line-return-card-b") for e in h.entries())
+    assert any(e["id"].startswith("lean-return-card-b") for e in h.entries())
     # A second tick does not return twice
     out = h.tick()
     assert not any("return card-b" in a for a in out["actions"]), out
 
 
 def test_wip_limit_and_queue_violation(h: Harness):
-    h.post("task", "one", {"title": "1", "status": "open", "priority": "P2", "order": 2}, 0)
-    h.post("task", "two", {"title": "2", "status": "open", "priority": "P1", "order": 1}, 0)
+    h.post("task", "one", {"title": "1", "status": "open", "priority": "P2", "order": 2, "criterion": "крит"}, 0)
+    h.post("task", "two", {"title": "2", "status": "open", "priority": "P1", "order": 1, "criterion": "крит"}, 0)
     h.set_scenario(executor="silent", sleep=30)
     out = h.tick()
     dispatched = [a for a in out["actions"] if a.startswith("сделано · dispatch")]
@@ -275,9 +284,9 @@ def test_hold_parking_and_asks(h: Harness):
     t = h.task("noone")
     assert t["status"] == "open" and t["deferred"] == "yes"
     assert out["metrics"]["holds_external"] == 1
-    asks = next(e for e in h.entries() if e["id"] == "line-asks")
+    asks = next(e for e in h.entries() if e["id"] == "lean-asks")
     assert "asked→инженер" in asks["body"]
-    assert (h.root / "outputs" / "line" / "asks.md").read_text(encoding="utf-8").count("СРОК ПРОШЁЛ") == 1
+    assert (h.root / "outputs" / "lean" / "asks.md").read_text(encoding="utf-8").count("СРОК ПРОШЁЛ") == 1
     # deferred card is not dispatched
     out = h.tick()
     assert not any("dispatch noone" in a for a in out["actions"])
@@ -306,14 +315,14 @@ def test_observe_mode_changes_nothing_but_notes(h: Harness):
     assert all(a.startswith("наблюдение · ") for a in out["actions"]), out
     assert h.task("obs")["status"] == "open"
     assert h.task("obs-hold")["status"] == "hold"
-    assert {e["id"] for e in h.entries()} == {"line-status", "line-asks"}
+    assert {e["id"] for e in h.entries()} == {"lean-status", "lean-asks"}
     assert not h.fake_log.exists()
 
 
 def test_stall_kill_and_retry_then_hold(tmp_path):
     h = Harness(tmp_path, stall_minutes=0.001, max_minutes=0.001, executor_retries=1)
     try:
-        h.post("task", "slow", {"title": "Медленная", "status": "open"}, 0)
+        h.post("task", "slow", {"title": "Медленная", "status": "open", "criterion": "крит"}, 0)
         h.set_scenario(executor="silent", sleep=30)
         h.tick()  # dispatch
         time.sleep(0.5)
@@ -343,7 +352,7 @@ def test_stall_kill_and_retry_then_hold(tmp_path):
 
 
 def test_quota_cooldown_rotates_account(h: Harness):
-    h.post("task", "q", {"title": "Квота", "status": "open"}, 0)
+    h.post("task", "q", {"title": "Квота", "status": "open", "criterion": "крит"}, 0)
     h.set_scenario(executor="quota")
     h.tick()
     h.wait_workers()
@@ -393,7 +402,7 @@ def test_unverified_probes_hand_card_to_owner(h: Harness):
     assert t["status"] == "hold" and t["blocker_owner"] == "владелец" and "ui НЕ ПРОВЕРЕНО" in t["blocker"]
     out = h.tick()
     assert any("card-u" in q for q in out.get("metrics", {}) and [] or [])  or True
-    asks = next(e for e in h.entries() if e["id"] == "line-asks")
+    asks = next(e for e in h.entries() if e["id"] == "lean-asks")
     assert "card-u→владелец" in asks["body"]
 
 
@@ -410,3 +419,117 @@ def test_systemic_hold_reopens_and_executor_addressee_is_not_an_ask(h: Harness):
     for r in h.state()["runs"].values():
         if r["status"] == "running":
             os.killpg(os.getpgid(r["pid"]), 15)
+
+
+def _load_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("lean_mod", LINE)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod  # dataclasses with postponed annotations look the module up here
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_launchagent_argv_is_parseable(h: Harness):
+    mod = _load_module()
+    cfg = mod.load_config(h.root / ".claude" / "lean.toml")
+    argv = mod.daemon_argv("python3", cfg)
+    assert argv.index("--config") < argv.index("run")
+    proc = subprocess.run([sys.executable, *argv[2:], "--once"], cwd=str(h.root), env=h.env, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_spawn_failure_rolls_the_card_back(h: Harness):
+    h.edit_toml('kind = "custom"', 'kind = "codex"\ncodex_bin = "/nonexistent/codex"')
+    h.post("task", "nobin", {"title": "Нет бинаря", "status": "open", "criterion": "крит"}, 0)
+    out = h.tick()
+    assert any(a.startswith("ошибка · dispatch nobin") for a in out["actions"]), out
+    t = h.task("nobin")
+    assert t["status"] == "open" and "не смог запустить" in t["lean_note"]
+
+
+def test_probe_attribution_uses_audit_fields_not_id_parsing(h: Harness):
+    h.post("task", "feat-v2", {"title": "Дефис v", "status": "ready", "candidate": "rel-v1.2-x"}, 0)
+    h.set_scenario(probe={"ui": "PASS", "api": "PASS"})
+    h.tick()
+    h.wait_workers()
+    out = h.tick()
+    assert any("release_ok feat-v2" in a for a in out["actions"]), out
+
+
+def test_gate_touches_only_cards_the_conveyor_handled(h: Harness):
+    h.post("task", "foreign", {"title": "Чужая", "status": "open", "criterion": "крит"}, 0)
+    h.set_scenario(executor="silent", sleep=20)
+    h.set_enforce(False)
+    h.tick()  # observe: records the card as open, nothing dispatched
+    h.set_enforce(True)
+    t = h.task("foreign")
+    h.post("task", "foreign", {"status": "released"}, t["version"], actor="человек")
+    out = h.tick()
+    assert not any(a.startswith("сделано · gate foreign") for a in out["actions"]), out
+    assert any("foreign: released без PASS проб" in v for v in out["violations"]), out
+    assert h.task("foreign")["status"] == "released"
+
+
+def test_park_only_when_addressee_and_date_both_missing(h: Harness):
+    h.post("task", "has-owner", {"title": "Есть адресат", "status": "hold", "blocker": "x", "blocker_owner": "ГИП"}, 0)
+    h.post("task", "has-date", {"title": "Есть срок", "status": "hold", "blocker": "x", "due": "скоро"}, 0)
+    h.post("task", "none", {"title": "Ничего", "status": "hold", "blocker": "x"}, 0)
+    out = h.tick()
+    parked = [a for a in out["actions"] if a.startswith("сделано · park")]
+    assert parked == ["сделано · park none: удержание без адресата и срока"], out
+    asks = (h.root / "outputs" / "lean" / "asks.md").read_text(encoding="utf-8")
+    assert "has-owner" in asks and "has-date" in asks and "срок не распознан" in asks
+    # a human edits the parked card -> it is unparked
+    t = h.task("none")
+    h.post("task", "none", {"blocker_owner": "владелец", "due": "2026-12-05T10:00:00+01:00"}, t["version"], actor="человек")
+    out = h.tick()
+    assert any(a.startswith("сделано · unpark none") for a in out["actions"]), out
+    assert h.task("none").get("deferred") == ""
+
+
+def test_systemic_reopen_happens_once(h: Harness):
+    h.post("task", "sys2", {"title": "Системное", "status": "hold", "blocker": "x", "blocker_owner": "Codex",
+                            "due": "2026-12-01T10:00:00+01:00", "hold_resolution": "systemic", "criterion": "крит"}, 0)
+    h.set_scenario(executor="silent", sleep=20)
+    out = h.tick()
+    assert any(a.startswith("сделано · reopen sys2") for a in out["actions"]), out
+    t = h.task("sys2")
+    assert t["hold_resolution"] == ""
+    h.post("task", "sys2", {"status": "hold", "blocker": "x", "hold_resolution": "systemic"}, t["version"])
+    out = h.tick()
+    assert not any("reopen sys2" in a for a in out["actions"]), out
+    assert any("системное удержание повторилось" in v for v in out["violations"]), out
+    for r in h.state()["runs"].values():
+        if r["status"] == "running":
+            try:
+                os.killpg(os.getpgid(r["pid"]), 15)
+            except ProcessLookupError:
+                pass
+
+
+def test_return_cap_hands_card_to_owner(tmp_path):
+    h = Harness(tmp_path, max_returns=1)
+    try:
+        h.post("task", "loop", {"title": "Петля", "status": "ready", "candidate": "v1", "criterion": "крит"}, 0)
+        h.set_scenario(probe={"ui": "PASS", "api": "FAIL"}, executor="ready", candidate="v2")
+        h.tick(); h.wait_workers()          # probes on v1 -> FAIL
+        out = h.tick()                      # return #1
+        assert any(a.startswith("сделано · return loop") for a in out["actions"]), out
+        h.tick(); h.wait_workers()          # redispatch -> executor writes ready v2
+        h.tick(); h.wait_workers()          # probes on v2 -> FAIL again
+        out = h.tick()
+        assert any(a.startswith("сделано · probe_blocked loop") for a in out["actions"]), out
+        t = h.task("loop")
+        assert t["status"] == "hold" and t["blocker_owner"] == "владелец" and "возвратов" in t["blocker"]
+    finally:
+        h.close()
+
+
+def test_card_without_criterion_is_a_question_not_work(h: Harness):
+    h.post("task", "vague", {"title": "Сделать хорошо", "status": "open"}, 0)
+    out = h.tick()
+    assert not any("dispatch vague" in a for a in out["actions"]), out
+    assert h.task("vague")["status"] == "open"
+    asks = next(e for e in h.entries() if e["id"] == "lean-asks")
+    assert "vague" in asks["body"] and "критерий" in asks["body"]

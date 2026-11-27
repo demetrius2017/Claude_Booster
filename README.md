@@ -108,6 +108,7 @@ That's it. Booster installs a set of rules, hooks, and slash commands into `~/.c
 | `/phase` | Shows/sets the workflow phase (RECON → PLAN → IMPLEMENT → AUDIT → VERIFY → MERGE) | Editing before understanding; the phase gate enforces "diagnose before fixing" |
 | `/delegate` | Inspects/controls the delegate gate (the Lead must delegate coding, not do it inline) | The orchestrator quietly doing the work itself instead of using the right model |
 | `/lead` | Runs a supervised worker session (quota + silence detection) | Long autonomous tasks drifting or stalling with no oversight |
+| `/lean` | Task-to-release conveyor for one project: board as a state machine, one card in progress, fresh executor per card, independent UI/API probes, FAIL returns the card, one inbox of questions to people, release news | Agents re-reading rules on a timer while holds pile up and nothing reaches release |
 | `/fable` | A one-off, read-only second opinion from Fable 5 (not a full consilium) | You want one advisory sanity-check, not five agents and a report |
 | `/update` | Auto-updates Booster from GitHub without leaving the session | Falling behind on fixes because upgrading is friction |
 

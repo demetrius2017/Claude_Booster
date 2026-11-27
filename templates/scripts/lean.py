@@ -1,53 +1,77 @@
 #!/usr/bin/env python3
-"""Claude Booster line: the technologist that runs a project's task-to-release conveyor.
+"""Claude Booster lean: the technologist that runs a project's task-to-release conveyor.
 
 Purpose
 -------
-Turn a project's board into a production line. Rules live in mechanics, not in
-prose that agents re-read: the technologist watches the board, keeps work in
+Turn a project's board into a lean production line. Rules live in mechanics, not
+in prose that agents re-read: the technologist watches the board, keeps work in
 progress within limits, hands one card at a time to a fresh short-lived
 executor, launches independent UI and backend probes when a card is ready,
 returns a card to work when a probe fails, blocks a release without passing
-probes, parks holds that name no human and no date, collects every question to
-people in one inbox, and triggers the release news. Each executor starts with a
-small brief generated from the card, so no long-lived context accumulates.
+probes, parks holds that name neither a human nor a date, collects every
+question to people in one inbox, and triggers the release news. Each executor
+starts with a small brief generated from the card, so no long-lived context
+accumulates.
 
 Contract
 --------
-CLI (run from any folder inside an initialised project, or pass --config):
-    line.py init   [--board-url URL | --port N] [--enforce] ...   write .claude/line.toml
-    line.py start  [--foreground]       start technologist (and the built-in board) as a LaunchAgent
-    line.py stop                        stop the LaunchAgent(s)
-    line.py status [--json]             board address, slots, runs, violations
-    line.py run    [--once]             technologist loop in the foreground (used by the LaunchAgent)
-    line.py task   TITLE [--id ID] [--criterion TEXT] [--priority P1] [--due ISO]
-    line.py brief  TASK_ID [--role executor|ui|api|news]   print the brief that would be sent
-    line.py doctor                      check board, codex, accounts, config
-Exit codes: 0 ok, 1 runtime failure, 2 usage/config error, 3 conveyor not initialised here.
-
-Board API expected (an existing project board or line_board): GET /api/workspace, ?view=queue,
-?task=ID; POST /api/workspace {kind,id,fields,actor,version}.
+Input: ``<project>/.claude/lean.toml`` (written by ``init``) and a board that
+serves ``GET /api/workspace`` (full), ``?view=queue``, ``?task=ID`` and accepts
+``POST /api/workspace {kind,id,fields,actor,version}`` with 409 on a stale
+version. Output: card field writes (status, candidate-related notes, lean_note,
+deferred), journal notes ``lean-status`` / ``lean-asks``, probe audits
+``probe-ui-<id>-v<cand>`` / ``probe-api-...``, receipts ``lean-run-*`` (enforce
+mode only), files under ``<project>/outputs/lean/``. Exit codes: 0 ok,
+1 runtime failure, 2 usage/config error, 3 conveyor not initialised here.
 
 Modes: ``board.enforce = false`` is observe mode: the technologist writes only
-its own notes (journal ids ``line-status`` and ``line-asks``) and reports what
-it would do. ``enforce = true`` applies dispatch, returns, gates and parking.
+its own notes and reports what it would do. ``enforce = true`` applies
+dispatch, probes, returns, gates, parking and news; ``[enforce]`` overrides
+single actions.
+
+CLI
+---
+    lean.py init   [--board-url URL | --port N] [--enforce] [--accounts ...]  write .claude/lean.toml
+    lean.py start  [--foreground]       technologist (and built-in board) as a macOS LaunchAgent
+    lean.py stop   [--kill]             stop the LaunchAgent(s); --kill also ends own executors/probes
+    lean.py kill   [RUN_ID]             end own runs (identity-checked)
+    lean.py status [--json]             board address, slots, runs, violations, asks
+    lean.py run    [--once]             technologist loop in the foreground (used by the LaunchAgent)
+    lean.py task   TITLE --criterion TEXT [--id ID] [--priority P1] [--due ISO]
+    lean.py brief  TASK_ID [--role executor|ui|api|news]   print the brief that would be sent
+    lean.py doctor                      check board, codex, accounts, config
 
 Limitations
 -----------
-Loopback boards only. One technologist per project (file lock). Worker
-processes are Codex ``exec`` runs (or Claude ``-p``, or a custom command); the
-technologist cannot see inside them and judges only by board effects, exit
-codes and output tails. It never kills processes it did not start.
+Python 3.11+ (tomllib). Loopback boards only. LaunchAgent lifecycle is macOS
+only; elsewhere use ``run`` in a supervisor of your own. One technologist per
+project (file lock). Worker processes are Codex ``exec`` runs (or Claude ``-p``
+or a custom command); the technologist judges them only by board effects, exit
+codes and output tails, and never kills processes it did not start. Workers
+receive a minimal environment (PATH, HOME, LANG, TMPDIR, CODEX_HOME, LEAN_*,
+plus ``executors.pass_env``), not the daemon's full environment.
 
 ENV / Files
 -----------
-Config ``<project>/.claude/line.toml``. State under ``$XDG_STATE_HOME`` (default
-``~/.local/state``) ``claude-booster/line/<sha256(project)>``: state.json,
-events.jsonl, runs/<id>/{brief.md,stdout.log,last.md}. Written notes and asks
-also land in ``<project>/outputs/line/`` so the board can link them as evidence.
-LaunchAgents ``~/Library/LaunchAgents/local.claude-booster.line.<slug>*.plist``.
+Reads: XDG_STATE_HOME (state root, default ~/.local/state), CODEX_HOME (default
+account when none configured), LEAN_LAUNCH_AGENTS (LaunchAgents dir override for
+tests). Exports to workers: CODEX_HOME (rotated account), LEAN_ACCOUNT,
+LEAN_BRIEF, LEAN_LAST, LEAN_RUN_DIR, LEAN_BOARD_URL, LEAN_PROJECT_ROOT, LEAN_ROLE;
+to the news publisher: LEAN_TASK_ID, LEAN_NEWS_DRAFT, LEAN_CANDIDATE.
+Files: ``<project>/.claude/lean.toml``; state under
+``$XDG_STATE_HOME/claude-booster/lean/<sha256(project)>`` (state.json,
+events.jsonl, lock, runs/<id>/{brief.md,stdout.log,last.md});
+``<project>/outputs/lean/{status.md,asks.md,<task>/...}``;
+``~/Library/LaunchAgents/local.claude-booster.lean.<slug>*.plist``;
+``~/Library/Logs/claude-booster/*.log``.
 """
 from __future__ import annotations
+
+import sys
+
+if sys.version_info < (3, 11):  # tomllib
+    print("lean.py нужен Python 3.11+ (tomllib); найден %s" % sys.version.split()[0], file=sys.stderr)
+    raise SystemExit(2)
 
 import argparse
 import fcntl
@@ -60,7 +84,6 @@ import shlex
 import shutil
 import signal
 import subprocess
-import sys
 import time
 import tomllib
 from dataclasses import dataclass, field
@@ -72,11 +95,13 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 SCHEMA = 1
-CONFIG_REL = Path(".claude/line.toml")
-ACTOR_DEFAULT = "line"
+CONFIG_REL = Path(".claude/lean.toml")
+ACTOR_DEFAULT = "lean"
 PRIORITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 OPEN_STATUSES = {"open", "in_progress", "ready", "hold", "not_verified"}
-QUOTA_RE = re.compile(r"usage limit|rate limit|too many requests|quota|429|insufficient_quota|exceeded your", re.I)
+QUOTA_RE = re.compile(r"usage limit|rate limit|too many requests|insufficient_quota|\bHTTP 429\b|\b429 Too Many\b|exceeded your (usage|quota)", re.I)
+EXECUTOR_ADDRESSEE_RE = re.compile(r"^\s*(codex|lean(-executor)?|исполнитель)\s*([(—·:-].*)?$", re.I)
+MIN_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TERM", "SHELL", "USER", "LOGNAME", "SSH_AUTH_SOCK", "XDG_STATE_HOME")
 HERE = Path(__file__).resolve().parent
 
 DEFAULT_STANDARD = """# Стандарт конвейера (одна страница)
@@ -135,7 +160,7 @@ def sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-class LineError(RuntimeError):
+class LeanError(RuntimeError):
     def __init__(self, message: str, code: int = 1):
         super().__init__(message)
         self.code = code
@@ -171,11 +196,11 @@ class Config:
     @property
     def state_dir(self) -> Path:
         base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-        return base / "claude-booster" / "line" / sha(str(self.root))
+        return base / "claude-booster" / "lean" / sha(str(self.root))
 
     @property
     def outputs_dir(self) -> Path:
-        return self.root / "outputs" / "line"
+        return self.root / "outputs" / "lean"
 
     @property
     def slug(self) -> str:
@@ -195,7 +220,7 @@ def load_config(path: Path) -> Config:
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as error:
-        raise LineError(f"Не читается конфигурация {path}: {error}", 2)
+        raise LeanError(f"Не читается конфигурация {path}: {error}", 2)
     project = raw.get("project", {})
     board = raw.get("board", {})
     root = Path(project.get("root") or path.parent.parent).expanduser().resolve()
@@ -203,22 +228,26 @@ def load_config(path: Path) -> Config:
     if adapter == "goal_monitor":
         adapter = "external"  # legacy alias
     if adapter not in {"external", "builtin"}:
-        raise LineError("board.adapter должен быть external (существующая доска проекта) или builtin", 2)
+        raise LeanError("board.adapter должен быть external (существующая доска проекта) или builtin", 2)
     port = int(board.get("port") or 0)
     url = (board.get("url") or (f"http://127.0.0.1:{port}" if port else "")).rstrip("/")
     if not url:
-        raise LineError("Укажите board.url или board.port", 2)
+        raise LeanError("Укажите board.url или board.port", 2)
+    url = re.sub(r"^(https?://)(localhost|\[::1\]|::1)(?=[:/]|$)", r"\g<1>127.0.0.1", url)  # loopback boards check Host
     if adapter == "builtin" and not port:
         port = int(url.rsplit(":", 1)[-1])
     limits = {"in_progress": 1, "ready": 2, "hold_days": 7, "stall_minutes": 45, "max_minutes": 180,
-              "executor_retries": 1, "note_minutes": 10}
+              "executor_retries": 1, "max_returns": 2, "probe_slots": 2, "note_minutes": 10, "standard_chars": 4000}
     limits.update(raw.get("limits", {}))
     executors = {"kind": "codex", "accounts": [], "model": "", "reasoning_effort": "",
                  "extra_args": ["--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check"],
-                 "custom_command": "", "cooldown_minutes": 120}
+                 "custom_command": "", "cooldown_minutes": 120, "pass_env": []}
     executors.update(raw.get("executors", {}))
-    probes = {"ui": "", "api": "", "accounts": [], "kind": "", "custom_command": "", "required": ["ui", "api"]}
+    probes = {"ui": "", "api": "", "accounts": [], "kind": "", "custom_command": "", "required": ["ui", "api"],
+              "extra_args": None, "model": "", "reasoning_effort": ""}
     probes.update(raw.get("probes", {}))
+    if probes.get("extra_args") is None:
+        probes["extra_args"] = list(executors.get("extra_args") or [])
     news = {"enabled": True, "publish_cmd": "", "verify_url": "", "template": ""}
     news.update(raw.get("news", {}))
     standard = raw.get("standard", {})
@@ -228,22 +257,24 @@ def load_config(path: Path) -> Config:
         try:
             standard_text = sp.read_text(encoding="utf-8")
         except OSError as error:
-            raise LineError(f"standard.path не читается: {error}", 2)
+            raise LeanError(f"standard.path не читается: {error}", 2)
     if standard.get("text"):
         standard_text = standard["text"]
+    cfg_raw = dict(raw)
+    cfg_raw.setdefault("board", {}).setdefault("set_focus", adapter == "builtin")
     return Config(
         path=path, root=root, name=project.get("name") or root.name, adapter=adapter, url=url, port=port,
         actor=board.get("actor") or ACTOR_DEFAULT, enforce=bool(board.get("enforce", False)),
         enforce_overrides=raw.get("enforce", {}), poll_seconds=int(board.get("poll_seconds", 30)),
         limits=limits, executors=executors, probes=probes, news=news, standard_text=standard_text,
-        authorizations=list(raw.get("authorizations", {}).get("rules", [])), raw=raw,
+        authorizations=list(raw.get("authorizations", {}).get("rules", [])), raw=cfg_raw,
     )
 
 
 def require_config(path_arg: str | None) -> Config:
     path = Path(path_arg).expanduser().resolve() if path_arg else find_config()
     if path is None or not path.is_file():
-        raise LineError("Конвейер здесь не включён. Запустите: line.py init (из корня проекта).", 3)
+        raise LeanError("Конвейер здесь не включён. Запустите: lean.py init (из корня проекта).", 3)
     return load_config(path)
 
 
@@ -261,9 +292,9 @@ class Board:
             with urlopen(req, timeout=self.timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except HTTPError as error:
-            raise LineError(f"Доска {self.url}{path}: HTTP {error.code}")
+            raise LeanError(f"Доска {self.url}{path}: HTTP {error.code}")
         except (URLError, OSError, json.JSONDecodeError) as error:
-            raise LineError(f"Доска недоступна {self.url}{path}: {error}")
+            raise LeanError(f"Доска недоступна {self.url}{path}: {error}")
 
     def read(self) -> dict:
         return self._get("/api/workspace")
@@ -271,7 +302,7 @@ class Board:
     def task(self, task_id: str) -> dict | None:
         try:
             return self._get(f"/api/workspace?task={quote(task_id, safe='')}")
-        except LineError as error:
+        except LeanError as error:
             if "HTTP 404" in str(error):
                 return None
             raise
@@ -289,9 +320,9 @@ class Board:
                 return json.loads(resp.read().decode("utf-8"))
         except HTTPError as error:
             detail = error.read().decode("utf-8", "replace")[:300]
-            raise LineError(f"Запись {kind}/{key} отклонена: HTTP {error.code} {detail}")
+            raise LeanError(f"Запись {kind}/{key} отклонена: HTTP {error.code} {detail}")
         except (URLError, OSError) as error:
-            raise LineError(f"Доска недоступна для записи: {error}")
+            raise LeanError(f"Доска недоступна для записи: {error}")
 
     def upsert(self, kind: str, key: str, fields: dict) -> dict:
         """Write with the current version (read-then-write); create when absent."""
@@ -319,7 +350,7 @@ class State:
         self.path = self.dir / "state.json"
         self.events = self.dir / "events.jsonl"
         self.data = {"schema": SCHEMA, "tasks": {}, "runs": {}, "accounts": {}, "notes": {},
-                     "probes": {}, "news": {}, "returns": {}, "dispatched": {}}
+                     "probes": {}, "news": {}, "returns": {}, "dispatched": {}, "parked": {}, "seq": 0}
         if self.path.is_file():
             try:
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
@@ -334,7 +365,7 @@ class State:
         try:
             fcntl.flock(self._lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise LineError("Технолог этого проекта уже запущен (lock занят).")
+            raise LeanError("Технолог этого проекта уже запущен (lock занят).")
 
     def save(self) -> None:
         tmp = self.path.with_suffix(".tmp")
@@ -359,14 +390,19 @@ def is_deferred(t: dict) -> bool:
 
 
 def hold_missing(t: dict) -> list[str]:
+    """Fields a hold must name; parking happens only when the addressee AND the date are both absent."""
     missing = []
-    if not str(t.get("blocker") or "").strip():
-        missing.append("blocker")
     if not str(t.get("blocker_owner") or t.get("owner") or "").strip():
         missing.append("адресат")
-    if not parse_ts(t.get("due")):
+    if not str(t.get("due") or "").strip():
         missing.append("срок")
     return missing
+
+
+def accounts_available(cfg: Config, state: State) -> bool:
+    accounts = [os.path.expanduser(a) for a in (cfg.executors.get("accounts") or [])] or [os.path.expanduser(os.environ.get("CODEX_HOME", "~/.codex"))]
+    cool = state.data["accounts"]
+    return any(parse_ts(cool.get(a, {}).get("cooldown_until")) is None or parse_ts(cool[a]["cooldown_until"]) < now() for a in accounts)
 
 
 @dataclass
@@ -413,45 +449,67 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     in_progress = [t for t in tasks if t["status"] == "in_progress"]
     ready = [t for t in tasks if t["status"] == "ready"]
     holds = [t for t in tasks if t["status"] == "hold"]
-    deferred = [t for t in tasks if t["status"] == "open" and is_deferred(t)]
+    deferred = [t for t in tasks if is_deferred(t) and t["status"] in {"open", "hold"}]
+    holds = [t for t in holds if not is_deferred(t)]
     queue = sorted((t for t in tasks if t["status"] == "open" and not is_deferred(t)), key=prio_key)
     not_verified = [t for t in tasks if t["status"] == "not_verified"]
-    holds_unparked = [t for t in holds if hold_missing(t)]
+    holds_unparked = [t for t in holds if len(hold_missing(t)) == 2]
+    # A human touched a parked card after parking -> it is theirs again.
+    for tid, parked_version in list(state.data["parked"].items()):
+        t = by_id.get(tid)
+        if t is None:
+            state.data["parked"].pop(tid, None)
+        elif t.get("version") != parked_version and is_deferred(t):
+            actions_unpark = True
 
-    # Probes per task per candidate.
+    # Probes per task per candidate, attributed by the audit's own fields (the id only names the kind).
     probes_by_task: dict = {}
     for a in audits:
-        m = re.fullmatch(r"probe-(ui|api)-(.+)-v([0-9a-zA-Z._-]+)", a.get("id", ""))
-        if not m:
+        aid = a.get("id", "")
+        if not aid.startswith("probe-"):
             continue
-        kind, tid, _ = m.groups()
-        probes_by_task.setdefault(tid, {}).setdefault(a.get("candidate") or "", {})[kind] = a
+        kind = aid.split("-", 2)[1]
+        tid = a.get("task_id") or ""
+        cand = str(a.get("candidate") or "").strip()
+        if kind in {"ui", "api"} and tid:
+            probes_by_task.setdefault(tid, {}).setdefault(cand, {})[kind] = a
 
     violations, actions, asks, executor_waits = [], [], [], []
     lim_ip, lim_ready = int(cfg.limits["in_progress"]), int(cfg.limits["ready"])
+    for tid, parked_version in list(state.data["parked"].items()):
+        t = by_id.get(tid)
+        if t and t.get("version") != parked_version and is_deferred(t):
+            actions.append({"type": "unpark", "task_id": tid, "why": "карточку отредактировал человек после парковки"})
+    accounts_ok = accounts_available(cfg, state)
+    if not accounts_ok:
+        violations.append("Все аккаунты исполнителей на паузе (лимит); выдача и пробы приостановлены")
     if len(in_progress) > lim_ip:
         violations.append(f"В работе {len(in_progress)} карточек при лимите {lim_ip}: " + ", ".join(t["id"] for t in in_progress))
     if len(ready) > lim_ready:
         violations.append(f"Ждут проверки {len(ready)} карточек при лимите {lim_ready}: " + ", ".join(t["id"] for t in ready))
 
-    # Holds: park those naming no human and no date; collect asks for the rest.
+    # Holds: park those naming neither a human nor a date; collect asks for the rest.
     for t in holds_unparked:
-        actions.append({"type": "park", "task_id": t["id"], "why": "удержание без " + " и ".join(hold_missing(t))})
+        if t["id"] in state.data["parked"]:
+            continue
+        actions.append({"type": "park", "task_id": t["id"], "why": "удержание без адресата и срока"})
     hold_days = float(cfg.limits["hold_days"])
     for t in holds:
         if t in holds_unparked:
             continue
         due = parse_ts(t.get("due"))
         overdue = due is not None and due < now_
-        addressee = t.get("blocker_owner") or t.get("owner") or "?"
-        if t.get("hold_resolution") == "systemic" or re.search(r"\b(codex|line|исполнител)", addressee, re.I) and t.get("hold_resolution") != "external":
+        addressee = str(t.get("blocker_owner") or t.get("owner") or "?")
+        resolution = t.get("hold_resolution") or "mixed"
+        executor_only = resolution == "systemic" or (bool(EXECUTOR_ADDRESSEE_RE.match(addressee)) and resolution != "external")
+        if executor_only:
             executor_waits.append(t["id"])
-            if t.get("hold_resolution") != "mixed":
+            if resolution != "mixed":
                 continue
         asks.append({
             "task_id": t["id"], "title": t.get("title", ""), "to": addressee,
             "need": clip(t.get("blocker", ""), 240), "due": (t.get("due") or "")[:16], "overdue": overdue,
-            "resolution": t.get("hold_resolution") or "",
+            "resolution": resolution, "due_unparsed": bool(str(t.get("due") or "").strip()) and due is None,
         })
         since = parse_ts(seen.get(t["id"], {}).get("status_since")) or now_
         if (now_ - since) > timedelta(days=hold_days) and overdue:
@@ -469,13 +527,20 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         t = by_id.get(a.get("task_id") or "")
         if not t or t["status"] not in {"ready", "released"}:
             continue
-        key = f"{t['id']}:{a['id']}:{a.get('version')}"
+        key = f"{t['id']}:{a['id']}"
         if key in state.data["returns"]:
             continue
         first_seen = parse_ts(seen.get(t["id"], {}).get("first_seen"))
         audit_at = parse_ts(a.get("updated_at"))
         if first_seen and audit_at and audit_at < first_seen:
             continue  # pre-conveyor audit: history, not a new signal
+        returns_so_far = int(state.data["dispatched"].get(t["id"], {}).get("returns", 0))
+        if returns_so_far >= int(cfg.limits["max_returns"]):
+            cap_key = f"return-cap:{t['id']}:{a['id']}"
+            if cap_key not in state.data["returns"]:
+                actions.append({"type": "probe_blocked", "task_id": t["id"], "key": cap_key, "candidate": t.get("candidate", ""),
+                                "why": f"{returns_so_far} возвратов по карточке, FAIL {a['id']} повторился"})
+            continue
         if parse_ts(a.get("updated_at")) and parse_ts(t.get("updated_at")) and parse_ts(a["updated_at"]) < parse_ts(t["updated_at"]) \
                 and t.get("candidate") and a.get("candidate") and t["candidate"] != a["candidate"]:
             continue  # old FAIL on an older candidate
@@ -483,28 +548,42 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         actions.append({"type": "return", "task_id": t["id"], "audit_id": a["id"], "key": key,
                         "why": f"FAIL {a['id']}: {clip(a.get('result') or a.get('body'), 160)}"})
 
-    # Ready cards: need candidate; dispatch probes once per candidate; gate release.
+    # Ready cards: need a single-token candidate; dispatch probes once per candidate within probe_slots; gate release.
     required = list(cfg.probes.get("required") or [])
-    for t in ready:
+    running_probes = [r for r in state.data["runs"].values() if str(r.get("role", "")).startswith("probe") and r.get("status") == "running"]
+    probe_budget = max(0, int(cfg.limits["probe_slots"]) - len(running_probes))
+    for t in sorted(ready, key=prio_key):
         cand = str(t.get("candidate") or "").strip()
         if not cand:
             violations.append(f"{t['id']}: готово к проверке без поля candidate (точная версия)")
             continue
+        if re.search(r"\s", cand):
+            violations.append(f"{t['id']}: candidate должен быть одним идентификатором (коммит/образ), сейчас проза: {cand[:40]}")
+            continue
         have = probes_by_task.get(t["id"], {}).get(cand, {})
         pending = [k for k in required if k not in have]
-        running = [r for r in state.data["runs"].values() if r.get("task_id") == t["id"] and r.get("candidate") == cand
-                   and r.get("role") in {"probe-ui", "probe-api"} and r.get("status") == "running"]
+        running = [r for r in running_probes if r.get("task_id") == t["id"] and r.get("candidate") == cand]
         attempted = state.data["probes"].get(f"{t['id']}:{cand}", [])
+        if any(have.get(k, {}).get("verdict") == "FAIL" for k in required) and f"{t['id']}:{have[next(k for k in required if have.get(k, {}).get('verdict') == 'FAIL')]['id']}" in state.data["returns"]:
+            key = f"same-candidate:{t['id']}:{cand}"
+            if key not in state.data["returns"]:
+                actions.append({"type": "probe_blocked", "task_id": t["id"], "key": key, "candidate": cand,
+                                "why": f"карточка снова готова на той же версии {cand} после FAIL"})
+            continue
         for k in pending:
             if any(r["role"] == f"probe-{k}" for r in running) or k in attempted:
                 continue
+            if probe_budget <= 0 or not accounts_ok:
+                violations.append(f"{t['id']}: проба {k} ждёт свободного слота проб")
+                continue
+            probe_budget -= 1
             actions.append({"type": "probe", "task_id": t["id"], "candidate": cand, "probe": k,
                             "why": f"карточка готова на {cand}, проба {k} не проводилась"})
         if required and all(have.get(k, {}).get("verdict") == "PASS" for k in required):
             actions.append({"type": "release_ok", "task_id": t["id"], "candidate": cand,
                             "why": "обе пробы PASS: карточку можно выпускать"})
 
-    # Released without passing probes -> gate.
+    # Released without passing probes -> gate our own cards; only report the others.
     for t in tasks:
         if t["status"] not in {"released", "done"}:
             continue
@@ -512,23 +591,43 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         have = probes_by_task.get(t["id"], {}).get(cand, {}) if cand else {}
         missing = [k for k in required if have.get(k, {}).get("verdict") != "PASS"]
         observed_release = seen.get(t["id"], {}).get("prev_status") in {"open", "in_progress", "ready", "hold", "not_verified"}
+        ours = t["id"] in state.data["dispatched"] or any(k.startswith(f"{t['id']}:") for k in state.data["probes"])
         if required and missing and observed_release:
-            key = f"gate:{t['id']}:{t.get('version')}"
-            if key not in state.data["returns"]:
+            key = f"gate:{t['id']}:{cand or 'none'}"
+            if key in state.data["returns"]:
+                pass
+            elif ours and t["status"] == "released":
                 actions.append({"type": "gate", "task_id": t["id"], "key": key, "candidate": cand,
                                 "why": "выпущено без PASS проб: " + ", ".join(missing) + (" и без candidate" if not cand else "")})
+            else:
+                violations.append(f"{t['id']}: {t['status']} без PASS проб ({', '.join(missing)}) — карточка вне конвейера, статус не меняю")
+                state.data["returns"][key] = iso()
         # News after release.
         if t["status"] == "released" and cfg.news.get("enabled", True) and not t.get("news") and t["id"] not in state.data["news"] \
                 and observed_release:
             if not required or not missing:
                 actions.append({"type": "news", "task_id": t["id"], "candidate": cand, "why": "выпуск без новости"})
 
-    # Redispatch a card whose executor exited without writing (bounded by executor_retries).
+    # Redispatch within the WIP slot: our in_progress cards with no live executor (bounded by executor_retries).
     running_exec = [r for r in state.data["runs"].values() if r.get("role") == "executor" and r.get("status") == "running"]
-    for tid, d in state.data["dispatched"].items():
-        t = by_id.get(tid)
-        if d.get("needs_retry") and t and t["status"] == "in_progress" and not any(r.get("task_id") == tid for r in running_exec):
-            actions.append({"type": "redispatch", "task_id": tid, "why": f"повторная выдача исполнителю (попытка {d.get('retries', 0) + 1})"})
+    exec_budget = max(0, lim_ip - len(running_exec))
+    for t in in_progress:
+        tid = t["id"]
+        d = state.data["dispatched"].get(tid)
+        ours = d is not None or t.get("lead") == cfg.actor
+        if not ours or any(r.get("task_id") == tid for r in running_exec):
+            continue
+        if d is None:
+            d = state.data["dispatched"][tid] = {"retries": 0, "at": iso(), "needs_retry": True, "returns": 0}
+        if not d.get("needs_retry"):
+            continue
+        if int(d.get("retries", 0)) > int(cfg.limits["executor_retries"]):
+            continue  # reap() already handed the card to the owner
+        if exec_budget <= 0 or not accounts_ok:
+            violations.append(f"{tid}: ждёт повторной выдачи, слот исполнителя занят")
+            continue
+        exec_budget -= 1
+        actions.append({"type": "redispatch", "task_id": tid, "why": f"повторная выдача исполнителю (попытка {d.get('retries', 0) + 1})"})
     # Ready cards whose probes all ran but did not all pass and none failed -> stuck; hand to the owner.
     for t in ready:
         cand = str(t.get("candidate") or "").strip()
@@ -543,29 +642,47 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             if key not in state.data["returns"]:
                 actions.append({"type": "probe_blocked", "task_id": t["id"], "key": key, "candidate": cand,
                                 "why": "пробы не подтвердили карточку: " + ", ".join(f"{k} НЕ ПРОВЕРЕНО" for k in unverified)})
-    # Holds whose remaining part is executor work (systemic) go back to the queue instead of the asks inbox.
+    # Holds whose remaining part is executor work (systemic) go back to the queue once; a second time is a question.
     for t in holds:
-        if t in holds_unparked:
+        if t in holds_unparked or t.get("hold_resolution") != "systemic":
             continue
-        if (t.get("hold_resolution") == "systemic") and t["id"] not in state.data["returns"]:
-            actions.append({"type": "reopen", "task_id": t["id"], "key": f"reopen:{t['id']}:{t.get('version')}",
-                            "why": "удержание системное: остаток — работа исполнителя"})
-    if cand_bad := [t["id"] for t in ready if " " in str(t.get("candidate") or "").strip()]:
-        violations.append("candidate должен быть одним идентификатором (коммит/образ), сейчас проза: " + ", ".join(cand_bad))
-    # Dispatch: free slot -> first queue card. Only when nothing of ours is running.
-    free = lim_ip - len(in_progress)
-    if free > 0 and queue and not running_exec:
-        t = queue[0]
+        if any(k.startswith(f"reopen:{t['id']}:") for k in state.data["returns"]):
+            violations.append(f"{t['id']}: системное удержание повторилось после возврата в очередь — нужен человек")
+            continue
+        actions.append({"type": "reopen", "task_id": t["id"], "key": f"reopen:{t['id']}:{t.get('version')}",
+                        "why": "удержание системное: остаток — работа исполнителя"})
+    # Definition of ready: a card without an acceptance criterion is a question to its author, not work.
+    dispatchable = []
+    for t in queue:
+        if not str(t.get("criterion") or "").strip():
+            asks.append({"task_id": t["id"], "title": t.get("title", ""), "to": t.get("owner") or "автор задачи",
+                         "need": "сформулируйте критерий приёмки: что изменится для пользователя и как это проверить (поле criterion)",
+                         "due": (t.get("due") or "")[:16], "overdue": False, "resolution": "criterion", "due_unparsed": False})
+        else:
+            dispatchable.append(t)
+    # Dispatch: free slot -> first queue card, pull not push (no dispatch while the check column is full).
+    free = min(lim_ip - len(in_progress), exec_budget)
+    if free > 0 and dispatchable and len(ready) >= lim_ready:
+        violations.append(f"Очередь ждёт ({len(dispatchable)}): колонка проверки полна ({len(ready)}/{lim_ready})")
+    elif free > 0 and dispatchable and accounts_ok:
+        t = dispatchable[0]
         actions.append({"type": "dispatch", "task_id": t["id"], "why": f"свободен слот ({len(in_progress)}/{lim_ip}), первая в очереди"})
-    elif free <= 0 and queue:
-        violations.append(f"Очередь ждёт ({len(queue)}): слот занят {', '.join(x['id'] for x in in_progress)}")
+    elif free <= 0 and dispatchable:
+        violations.append(f"Очередь ждёт ({len(dispatchable)}): слот занят {', '.join(x['id'] for x in in_progress) or 'исполнителем'}")
     # Stalled executors.
     for rid, r in state.data["runs"].items():
         if r.get("status") != "running":
             continue
         t = by_id.get(r.get("task_id") or "")
         started = parse_ts(r.get("started_at")) or now_
-        last = max([started] + [x for x in [parse_ts((t or {}).get("updated_at"))] if x])
+        signals = [started]
+        if t and parse_ts(t.get("updated_at")):
+            signals.append(parse_ts(t["updated_at"]))
+        try:
+            signals.append(datetime.fromtimestamp((Path(r["dir"]) / "stdout.log").stat().st_mtime, timezone.utc))
+        except (OSError, KeyError, ValueError):
+            pass
+        last = max(signals)
         minutes = (now_ - last).total_seconds() / 60
         hard = (now_ - started).total_seconds() / 60
         if r.get("role") == "executor" and (minutes > float(cfg.limits["stall_minutes"]) or hard > float(cfg.limits["max_minutes"])):
@@ -594,9 +711,18 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
 # ───────────────────────────── briefs ────────────────────────────────
 
 def card_block(t: dict) -> str:
-    keep = ("id", "title", "status", "priority", "criterion", "tags", "owner", "due", "candidate", "result", "blocker",
-            "blocker_owner", "next", "evidence", "version")
-    slim = {k: t[k] for k in keep if k in t and t[k] not in ("", None, [])}
+    keep = ("id", "title", "status", "priority", "workstream", "criterion", "tags", "owner", "due", "candidate", "result",
+            "blocker", "blocker_owner", "hold_resolution", "hold_verdict", "next", "evidence", "version")
+    slim = {}
+    for k in keep:
+        v = t.get(k)
+        if v in ("", None, []):
+            continue
+        if k == "evidence":
+            v = list(v)[-8:]
+        elif isinstance(v, str):
+            v = clip(v, 600)
+        slim[k] = v
     return json.dumps(slim, ensure_ascii=False, indent=1)
 
 
@@ -623,10 +749,13 @@ def brief_executor(cfg: Config, t: dict, actor: str) -> str:
 ## Карточка
 {card_block(t)}
 
+## Время
+Лимит запуска {cfg.limits['max_minutes']} мин. Если {cfg.limits['stall_minutes']} мин нет ни записи на доску, ни вывода, запуск снимается. Записывай промежуточный итог в поле timing карточки при долгих шагах.
+
 ## Что сделать
 1. Прочитай критерий карточки и её доказательства (только их). Сформулируй в одном абзаце, что изменится для пользователя и как это проверить на конкретном примере.
 2. Сделай изменение в коде/данных проекта по правилам репозитория (AGENTS.md проекта). Собери точную версию: коммит, образ или сборку. Это поле candidate.
-3. Проверь сам затронутый сценарий на точной версии и сохрани квитанцию с кодом выхода в outputs/line/{t['id']}/.
+3. Проверь сам затронутый сценарий на точной версии и сохрани квитанцию с кодом выхода в outputs/lean/{t['id']}/.
 4. Запиши на доску: status "ready", candidate, result (что сделано и как проверено), evidence (пути квитанций), next (что проверить пробам). Независимые пробы UI и бэкенда запустит конвейер, не ты.
 5. Если не хватает факта или решения человека: status "hold", blocker (чего не хватает), blocker_owner (кто снимает), due (срок). Не придумывай обходную работу.
 
@@ -636,6 +765,11 @@ def brief_executor(cfg: Config, t: dict, actor: str) -> str:
 ## Стандарт
 {cfg.standard_text}
 """
+
+
+def probe_audit_id(kind: str, task_id: str, candidate: str) -> str:
+    suffix = re.sub(r"[^0-9a-zA-Z._-]", "", candidate)[:24] or "x"
+    return f"probe-{kind}-{task_id}-v{suffix}"[:96]
 
 
 def brief_probe(cfg: Config, t: dict, kind: str, candidate: str, audit_id: str, actor: str) -> str:
@@ -651,9 +785,9 @@ def brief_probe(cfg: Config, t: dict, kind: str, candidate: str, audit_id: str, 
 
 ## Что сделать
 1. Убедись, что проверяешь именно версию {candidate}. Если версия не та или недоступна, вердикт "НЕ ПРОВЕРЕНО" с точным условием.
-2. Пройди сценарий критерия и один контрпример (прежнее корректное поведение не сломано). Сохрани квитанцию (вывод, код выхода, скриншот) в outputs/line/{t['id']}/probe-{kind}/.
+2. Пройди сценарий критерия и один контрпример (прежнее корректное поведение не сломано). Сохрани квитанцию (вывод, код выхода, скриншот) в outputs/lean/{t['id']}/probe-{kind}/.
 3. Запиши ровно одну запись аудита: POST {cfg.url}/api/workspace с JSON
-   {{"kind":"audit","id":"{audit_id}","actor":"{actor}","fields":{{"title":"Проба {kind.upper()} · {clip(t.get('title',''),60)}","task_id":"{t['id']}","candidate":"{candidate}","criterion":"<критерий, до 320>","verdict":"PASS|FAIL|НЕ ПРОВЕРЕНО","timing":"<когда, до 160>","result":"<факт, до 600>","body":"<шаги и ожидание, до 1200>","next":"<что исправить или подтвердить, до 320>","evidence":["outputs/line/{t['id']}/probe-{kind}/..."]}}}}
+   {{"kind":"audit","id":"{audit_id}","actor":"{actor}","fields":{{"title":"Проба {kind.upper()} · {clip(t.get('title',''),60)}","task_id":"{t['id']}","candidate":"{candidate}","criterion":"<критерий, до 320>","verdict":"PASS|FAIL|НЕ ПРОВЕРЕНО","timing":"<когда, до 160>","result":"<факт, до 600>","body":"<шаги и ожидание, до 1200>","next":"<что исправить или подтвердить, до 320>","evidence":["outputs/lean/{t['id']}/probe-{kind}/..."]}}}}
    FAIL только с воспроизведением: шаги, ожидание, факт. PASS только с квитанцией на точной версии.
 """
 
@@ -693,13 +827,14 @@ def pick_account(cfg: Config, state: State, role: str) -> str:
 
 def worker_argv(cfg: Config, role: str, brief_path: Path, last_path: Path, run_dir: Path) -> tuple[list[str], dict]:
     kind = (cfg.probes.get("kind") if role.startswith("probe") else "") or cfg.executors.get("kind", "codex")
-    env = dict(os.environ)
-    env.update({"LINE_BRIEF": str(brief_path), "LINE_LAST": str(last_path), "LINE_RUN_DIR": str(run_dir),
-                "LINE_BOARD_URL": cfg.url, "LINE_PROJECT_ROOT": str(cfg.root)})
+    allowed = set(MIN_ENV) | set(cfg.executors.get("pass_env") or [])
+    env = {k: v for k, v in os.environ.items() if k in allowed or k.startswith("LEAN_")}
+    env.update({"LEAN_BRIEF": str(brief_path), "LEAN_LAST": str(last_path), "LEAN_RUN_DIR": str(run_dir),
+                "LEAN_BOARD_URL": cfg.url, "LEAN_PROJECT_ROOT": str(cfg.root), "LEAN_ROLE": role})
     if kind == "custom":
         template = (cfg.probes.get("custom_command") if role.startswith("probe") else "") or cfg.executors.get("custom_command") or ""
         if not template:
-            raise LineError("executors.custom_command не задан", 2)
+            raise LeanError("executors.custom_command не задан", 2)
         cmd = template.replace("{brief_file}", str(brief_path)).replace("{last_file}", str(last_path))
         return ["/bin/sh", "-c", cmd], env
     if kind == "claude":
@@ -708,7 +843,7 @@ def worker_argv(cfg: Config, role: str, brief_path: Path, last_path: Path, run_d
             argv += ["--model", cfg.executors["model"]]
         return argv, env
     argv = [cfg.executors.get("codex_bin") or "codex", "exec", "--cd", str(cfg.root), "-o", str(last_path), "--json"]
-    argv += list(cfg.executors.get("extra_args") or [])
+    argv += list((cfg.probes if role.startswith("probe") else cfg.executors).get("extra_args") or [])
     source = cfg.probes if role.startswith("probe") and (cfg.probes.get("model") or cfg.probes.get("reasoning_effort")) else cfg.executors
     if source.get("model"):
         argv += ["-m", source["model"]]
@@ -719,14 +854,18 @@ def worker_argv(cfg: Config, role: str, brief_path: Path, last_path: Path, run_d
 
 
 def spawn(cfg: Config, state: State, role: str, task: dict, brief: str, **meta) -> str:
-    run_id = f"{role}-{task['id']}-{now().strftime('%Y%m%d-%H%M%S')}"
+    for r in state.data["runs"].values():
+        if r.get("status") == "running" and r.get("task_id") == task["id"] and r.get("role") == role:
+            raise LeanError(f"Для {task['id']} уже работает {role}")
+    state.data["seq"] = int(state.data.get("seq", 0)) + 1
+    run_id = f"{role}-{task['id']}-{now().strftime('%Y%m%d-%H%M%S')}-{state.data['seq']}"
     run_dir = cfg.state_dir / "runs" / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     brief_path, last_path, out_path = run_dir / "brief.md", run_dir / "last.md", run_dir / "stdout.log"
     brief_path.write_text(brief, encoding="utf-8")
     account = pick_account(cfg, state, role)
     argv, env = worker_argv(cfg, role, brief_path, last_path, run_dir)
-    env["LINE_ACCOUNT"] = account
+    env["LEAN_ACCOUNT"] = account
     if argv[0] != "claude":
         env["CODEX_HOME"] = account
     out = out_path.open("ab")
@@ -734,7 +873,7 @@ def spawn(cfg: Config, state: State, role: str, task: dict, brief: str, **meta) 
         proc = subprocess.Popen(argv, stdin=brief_path.open("rb"), stdout=out, stderr=subprocess.STDOUT,
                                 cwd=str(cfg.root), env=env, start_new_session=True)
     except OSError as error:
-        raise LineError(f"Не удалось запустить исполнителя: {error}")
+        raise LeanError(f"Не удалось запустить исполнителя: {error}")
     expect = os.path.basename(argv[0]) if argv[0] != "/bin/sh" else str(brief_path)
     state.data["runs"][run_id] = {"role": role, "task_id": task["id"], "pid": proc.pid, "account": account,
                                   "started_at": iso(), "status": "running", "argv": argv[:3], "dir": str(run_dir),
@@ -838,16 +977,22 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> None:
             if task and task.get("status") == "in_progress":
                 silent = r.get("version_at") is not None and task.get("version") == r.get("version_at")
                 effect += " · на доску ничего не записано" if silent else " · карточка не закрыта (ни ready, ни hold)"
-                retries = state.data["dispatched"].get(tid, {}).get("retries", 0)
-                if retries < int(cfg.limits["executor_retries"]) and cfg.enforced("dispatch"):
-                    state.data["dispatched"][tid] = {"retries": retries + 1, "at": iso(), "needs_retry": True}
+                d = state.data["dispatched"].setdefault(tid, {"retries": 0, "at": iso(), "returns": 0})
+                retries = int(d.get("retries", 0))
+                if r.get("quota"):
+                    d["needs_retry"] = True  # the account ran dry, not the executor
+                    r["retry"] = True
+                elif retries < int(cfg.limits["executor_retries"]) and cfg.enforced("dispatch"):
+                    d.update({"retries": retries + 1, "at": iso(), "needs_retry": True})
                     r["retry"] = True
                 elif cfg.enforced("dispatch"):
+                    d["needs_retry"] = False
+                    d["retries"] = retries + 1
                     try:
                         board.write("task", tid, {"status": "hold", "blocker": clip(f"Конвейер: исполнитель {retries + 1} раз завершился, не закрыв карточку. Хвост вывода: {out[-300:]}", 500),
                                                   "blocker_owner": "владелец", "next": "Решить: уточнить критерий или снять карточку.",
                                                   "due": iso(now() + timedelta(days=1))}, task["version"])
-                    except LineError as error:
+                    except LeanError as error:
                         state.event("error", what="hold-after-retries", error=str(error))
         elif r["role"].startswith("probe"):
             kind = r["role"].split("-", 1)[1]
@@ -858,91 +1003,118 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> None:
             state.data["probes"].setdefault(key, []).append(kind)
             if not exists and cfg.enforced("probe") and task:
                 try:
-                    board.write("audit", audit_id, {
+                    board.write("audit", audit_id, version=0, fields={
                         "title": f"Проба {kind.upper()} · {clip(task.get('title',''),60)}", "task_id": tid,
                         "candidate": r.get("candidate", ""), "verdict": "НЕ ПРОВЕРЕНО",
                         "criterion": clip(task.get("criterion") or task.get("next") or task.get("title"), 320),
                         "timing": f"{r['started_at'][:16]} – {r['ended_at'][:16]}",
                         "result": clip(f"Проба завершилась без записи аудита. Код/хвост: {out[-250:]}", 600),
-                        "next": "Повторить пробу вручную или уточнить команду пробы в line.toml.",
+                        "next": "Повторить пробу вручную или уточнить команду пробы в lean.toml.",
                         "evidence": [str(Path(r["dir"]).relative_to(Path.home())) if Path(r["dir"]).is_relative_to(Path.home()) else r["dir"]],
-                    })
-                except LineError as error:
+                    })  # create-only: never overwrite a verdict the probe managed to write
+                except LeanError as error:
                     state.event("error", what="probe-fallback", error=str(error))
         elif r["role"] == "news":
             effect = "черновик: " + (task.get("news_draft", "нет") if task else "?")
         r["effect"] = effect
         state.event("exit", run_id=run_id, role=r["role"], task_id=tid, effect=effect, quota=bool(r.get("quota")),
                     tail=clip(out.replace("\n", " ")[-200:], 200))
-        # Short receipt on the board.
-        if cfg.enforced("notes"):
+        # Short receipt on the board (only when the conveyor acts; in observe mode receipts stay in state).
+        if cfg.enforced("receipts") if "receipts" in cfg.enforce_overrides else cfg.enforce:
             try:
-                board.write("journal", f"line-run-{run_id}"[:96], {
+                board.write("journal", f"lean-run-{run_id}"[:96], {
                     "title": f"Конвейер · {r['role']} · {clip(task.get('title','') if task else tid, 50)}",
                     "task_id": tid, "timing": f"{r['started_at'][11:16]}–{r['ended_at'][11:16]}",
                     "result": clip(f"Запуск {r['role']} завершён. Эффект: {effect}. Аккаунт {os.path.basename(r['account'])}."
                                    + (f" Токены: вход {r['usage']['input_tokens']}, выход {r['usage']['output_tokens']}, ходов {r['usage']['turns']}." if r.get("usage", {}).get("turns") else ""), 600),
                     "next": clip("Повтор запланирован." if r.get("retry") else "", 320),
                 })
-            except LineError as error:
+            except LeanError as error:
                 state.event("error", what="receipt", error=str(error))
 
 
 # ───────────────────────────── actions ───────────────────────────────
 
+STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen"}
+
+
 def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) -> list[str]:
     done = []
     by_id = {t["id"]: t for t in data.get("tasks", [])}
+    touched: set = set()
     for act in a.actions:
         kind, tid = act["type"], act.get("task_id")
         t = by_id.get(tid or "")
         label = f"{kind} {tid or act.get('run_id')}: {act['why']}"
+        if kind in STATUS_ACTIONS and tid in touched:
+            done.append("отложено до следующего такта · " + label)  # one status write per card per tick
+            continue
         enforce = cfg.enforced({"dispatch": "dispatch", "redispatch": "dispatch", "probe": "probe", "return": "return",
-                                "gate": "gate", "park": "park", "news": "news", "kill": "dispatch", "release_ok": "notes",
-                                "probe_blocked": "probe", "reopen": "park"}[kind])
+                                "gate": "gate", "park": "park", "unpark": "park", "news": "news", "kill": "dispatch",
+                                "release_ok": "notes", "probe_blocked": "probe", "reopen": "park"}[kind])
         if not enforce:
             done.append("наблюдение · " + label)
             continue
+        if kind in STATUS_ACTIONS:
+            touched.add(tid)
         try:
             if kind == "kill":
                 kill_run(state, act["run_id"], act["why"])
             elif kind == "park" and t:
-                board.write("task", tid, {"status": "open", "deferred": "yes",
-                                          "next": clip("Отложено конвейером: " + act["why"] + ". Укажите blocker_owner и due, чтобы вернуть в удержание.", 320)}, t["version"])
+                fields = {"deferred": "yes", "lean_note": clip("Отложено конвейером: " + act["why"] + ". Укажите blocker_owner и due, чтобы вернуть в удержание.", 320)}
+                if cfg.adapter == "builtin":
+                    fields["status"] = "open"  # the built-in board shows a separate column; a foreign board keeps its status
+                rec = board.write("task", tid, fields, t["version"])
+                state.data["parked"][tid] = (rec.get("record") or {}).get("version", t["version"] + 1)
+            elif kind == "unpark" and t:
+                board.write("task", tid, {"deferred": "", "lean_note": ""}, t["version"])
+                state.data["parked"].pop(tid, None)
             elif kind == "return" and t:
                 audit = next((e for e in data.get("entries", []) if e.get("id") == act["audit_id"]), {})
                 board.write("task", tid, {"status": "in_progress",
                                           "blocker": clip(f"Возврат по {act['audit_id']}: {audit.get('result') or audit.get('body')}", 500),
                                           "next": clip(f"Устранить: {audit.get('next') or 'см. аудит'}", 320)}, t["version"])
                 state.data["returns"][act["key"]] = iso()
-                state.data["dispatched"][tid] = {"retries": 0, "at": iso(), "needs_retry": True, "returned": act["audit_id"]}
-                board.write("journal", f"line-return-{tid}-{now().strftime('%m%d%H%M')}"[:96], {
+                prev = state.data["dispatched"].get(tid, {})
+                state.data["dispatched"][tid] = {"retries": 0, "at": iso(), "needs_retry": True, "returned": act["audit_id"],
+                                                 "returns": int(prev.get("returns", 0)) + 1}
+                board.write("journal", f"lean-return-{tid}-{now().strftime('%m%d%H%M')}"[:96], {
                     "title": f"Возврат · {clip(t.get('title',''),60)}", "task_id": tid, "timing": iso()[:16],
                     "result": clip(f"Проба {act['audit_id']} дала FAIL. Карточка возвращена в работу.", 600),
                     "next": clip(audit.get("next") or "", 320), "evidence": list(audit.get("evidence") or [])[:5]})
             elif kind == "gate" and t:
-                board.write("task", tid, {"status": "ready", "next": clip("Конвейер: выпуск без PASS проб. " + act["why"] + ". Статус возвращён в ready до прохождения проб.", 320)}, t["version"])
+                board.write("task", tid, {"status": "ready", "lean_note": clip("Конвейер: выпуск без PASS проб. " + act["why"] + ". Статус возвращён в ready до прохождения проб.", 320)}, t["version"])
                 state.data["returns"][act["key"]] = iso()
             elif kind == "probe" and t:
-                audit_id = f"probe-{act['probe']}-{tid}-v{re.sub(r'[^0-9a-zA-Z._-]', '', act['candidate'])[:24]}"
+                audit_id = probe_audit_id(act["probe"], tid, act["candidate"])
                 brief = brief_probe(cfg, t, act["probe"], act["candidate"], audit_id, cfg.actor + "-probe")
                 spawn(cfg, state, f"probe-{act['probe']}", t, brief, candidate=act["candidate"], audit_id=audit_id)
             elif kind == "dispatch" and t:
-                board.write("task", tid, {"status": "in_progress", "lead": cfg.actor,
-                                          "next": clip("Конвейер выдал карточку исполнителю.", 320)}, t["version"])
+                fields = {"status": "in_progress", "lean_note": "Конвейер выдал карточку исполнителю."}
+                if not str(t.get("lead") or "").strip():
+                    fields["lead"] = cfg.actor
+                rec = board.write("task", tid, fields, t["version"])
+                fresh_task = {**t, **fields, "version": (rec.get("record") or {}).get("version", t["version"] + 1)}
                 try:
-                    focus = data.get("focus") or {}
-                    if focus.get("work_task_id") != tid:
-                        board.upsert("focus", "release", {"work_task_id": tid, **({"title": clip(t.get("title", ""), 120)} if not focus.get("title") else {})})
-                except LineError:
-                    pass
-                fresh_task = ((board.task(tid) or {}).get("task")) or t
-                spawn(cfg, state, "executor", fresh_task, brief_executor(cfg, fresh_task, cfg.actor + "-executor"),
-                      version_at=fresh_task.get("version"))
-                state.data["dispatched"].setdefault(tid, {"retries": 0, "at": iso()})
+                    spawn(cfg, state, "executor", fresh_task, brief_executor(cfg, fresh_task, cfg.actor + "-executor"),
+                          version_at=fresh_task.get("version"))
+                except LeanError as error:
+                    board.write("task", tid, {"status": "open", "lean_note": clip(f"Конвейер не смог запустить исполнителя: {error}", 320)},
+                                fresh_task["version"])
+                    raise
+                state.data["dispatched"][tid] = {"retries": 0, "at": iso(), "returns": int(state.data["dispatched"].get(tid, {}).get("returns", 0))}
+                state.save()
+                if cfg.raw.get("board", {}).get("set_focus"):
+                    try:
+                        focus = data.get("focus") or {}
+                        if focus.get("work_task_id") != tid:
+                            board.upsert("focus", "release", {"work_task_id": tid, **({"title": clip(t.get("title", ""), 120)} if not focus.get("title") else {})})
+                    except LeanError:
+                        pass
             elif kind == "redispatch" and t:
                 state.data["dispatched"][tid]["needs_retry"] = False
                 spawn(cfg, state, "executor", t, brief_executor(cfg, t, cfg.actor + "-executor"), version_at=t.get("version"))
+                state.save()
             elif kind == "news" and t:
                 spawn(cfg, state, "news", t, brief_news(cfg, t, cfg.actor + "-news"))
                 state.data["news"][tid] = iso()
@@ -951,12 +1123,12 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                                           "blocker_owner": "владелец", "due": iso(now() + timedelta(days=1)), "hold_resolution": "mixed"}, t["version"])
                 state.data["returns"][act["key"]] = iso()
             elif kind == "reopen" and t:
-                board.write("task", tid, {"status": "open", "next": clip("Конвейер: системное удержание возвращено в очередь.", 320)}, t["version"])
+                board.write("task", tid, {"status": "open", "hold_resolution": "", "lean_note": "Конвейер: системное удержание возвращено в очередь."}, t["version"])
                 state.data["returns"][act["key"]] = iso()
             elif kind == "release_ok":
                 pass
             done.append("сделано · " + label)
-        except LineError as error:
+        except LeanError as error:
             state.event("error", what=kind, task_id=tid, error=str(error))
             done.append("ошибка · " + label + " → " + str(error))
     return done
@@ -973,7 +1145,7 @@ def publish_news(cfg: Config, state: State, board: Board, data: dict) -> None:
         path = (cfg.root / draft)
         if not path.is_file():
             continue
-        env = {**os.environ, "LINE_TASK_ID": t["id"], "LINE_NEWS_DRAFT": str(path), "LINE_CANDIDATE": str(t.get("candidate", ""))}
+        env = {**os.environ, "LEAN_TASK_ID": t["id"], "LEAN_NEWS_DRAFT": str(path), "LEAN_CANDIDATE": str(t.get("candidate", ""))}
         proc = subprocess.run(["/bin/sh", "-c", cmd], cwd=str(cfg.root), env=env, capture_output=True, text=True, timeout=600)
         ok = proc.returncode == 0
         verify = cfg.news.get("verify_url")
@@ -987,7 +1159,7 @@ def publish_news(cfg: Config, state: State, board: Board, data: dict) -> None:
                 ok = False
         try:
             board.write("task", t["id"], {"news": ("published " if ok else "publish-failed ") + iso()[:16]}, t["version"])
-        except LineError as error:
+        except LeanError as error:
             state.event("error", what="news-mark", error=str(error))
         state.event("news", task_id=t["id"], ok=ok, rc=proc.returncode, tail=clip(proc.stdout[-200:] + proc.stderr[-200:], 300))
 
@@ -1014,7 +1186,7 @@ def write_notes(cfg: Config, state: State, board: Board, a: Assessment, done: li
         encoding="utf-8")
     asks_md = ["# Вопросы людям\n"]
     for q in a.asks:
-        flag = " · СРОК ПРОШЁЛ" if q["overdue"] else ""
+        flag = " · СРОК ПРОШЁЛ" if q["overdue"] else (" · срок не распознан" if q.get("due_unparsed") else "")
         asks_md.append(f"- **{q['task_id']}** → {q['to']}{flag} (до {q['due'] or '—'}): {q['need']}")
     (cfg.outputs_dir / "asks.md").write_text("\n".join(asks_md) + "\n", encoding="utf-8")
     body_status = clip("\n".join(status_lines[1:]), 500)
@@ -1022,13 +1194,13 @@ def write_notes(cfg: Config, state: State, board: Board, a: Assessment, done: li
     asks_short = "; ".join(f"{q['task_id']}→{q['to']}: {clip(q['need'], 70)}" for q in a.asks[:6])
     body_asks = clip(f"{len(a.asks)} вопросов людям. " + asks_short, 500)
     notes = {
-        "line-status": {"title": f"Конвейер · {mode.split(': ')[1]}", "timing": iso()[:16], "body": body_status,
+        "lean-status": {"title": f"Конвейер · {mode.split(': ')[1]}", "timing": iso()[:16], "body": body_status,
                         "result": result_status, "next": clip(" | ".join(a.violations[:2]) or "Нарушений нет.", 320),
-                        "evidence": ["outputs/line/status.md"]},
-        "line-asks": {"title": f"Вопросы людям · {len(a.asks)}", "timing": iso()[:16], "body": body_asks,
+                        "evidence": ["outputs/lean/status.md"]},
+        "lean-asks": {"title": f"Вопросы людям · {len(a.asks)}", "timing": iso()[:16], "body": body_asks,
                       "result": clip("Карточки на удержании ждут ответа. Ответ пишите в карточку: снимите blocker или переведите в open.", 600),
                       "next": clip(next((f"Ближайший срок: {q['task_id']} до {q['due']}" for q in sorted(a.asks, key=lambda q: q['due'] or '9') if q['due']), "Сроков нет."), 320),
-                      "evidence": ["outputs/line/asks.md"]},
+                      "evidence": ["outputs/lean/asks.md"]},
     }
     for nid, fields in notes.items():
         digest = sha(json.dumps({k: v for k, v in fields.items() if k != "timing"}, ensure_ascii=False, sort_keys=True))
@@ -1041,7 +1213,7 @@ def write_notes(cfg: Config, state: State, board: Board, a: Assessment, done: li
         try:
             board.upsert("journal", nid, fields)
             state.data["notes"][nid] = {"digest": digest, "at": iso()}
-        except LineError as error:
+        except LeanError as error:
             state.event("error", what=f"note-{nid}", error=str(error))
 
 
@@ -1078,10 +1250,19 @@ def run_loop(cfg: Config, once: bool) -> int:
                 print(json.dumps({"metrics": a.metrics, "violations": a.violations,
                                   "actions": state.data["last_tick"]["actions"]}, ensure_ascii=False, indent=1))
                 return 0
-        except LineError as error:
+        except LeanError as error:
             state.event("error", what="tick", error=str(error))
             if once:
                 print(str(error), file=sys.stderr)
+                return 1
+        except Exception as error:  # noqa: BLE001 - the daemon must outlive one bad record
+            state.event("error", what="tick-unexpected", error=f"{type(error).__name__}: {error}")
+            try:
+                state.save()
+            except OSError:
+                pass
+            if once:
+                print(f"{type(error).__name__}: {error}", file=sys.stderr)
                 return 1
         for _ in range(int(cfg.poll_seconds)):
             if stop["flag"]:
@@ -1093,12 +1274,12 @@ def run_loop(cfg: Config, once: bool) -> int:
 # ───────────────────────────── LaunchAgent ───────────────────────────
 
 def agents_dir() -> Path:
-    return Path(os.environ.get("LINE_LAUNCH_AGENTS") or Path.home() / "Library/LaunchAgents")
+    return Path(os.environ.get("LEAN_LAUNCH_AGENTS") or Path.home() / "Library/LaunchAgents")
 
 
 def plist_paths(cfg: Config) -> dict[str, Path]:
-    base = f"local.claude-booster.line.{cfg.slug}"
-    paths = {"line": agents_dir() / f"{base}.plist"}
+    base = f"local.claude-booster.lean.{cfg.slug}"
+    paths = {"lean": agents_dir() / f"{base}.plist"}
     if cfg.adapter == "builtin":
         paths["board"] = agents_dir() / f"{base}.board.plist"
     return paths
@@ -1114,44 +1295,71 @@ def write_plist(label: str, argv: list[str], log: Path, path: Path, cwd: Path, e
 
 
 def launchctl(*args: str) -> subprocess.CompletedProcess:
+    if not shutil.which("launchctl"):
+        raise LeanError("LaunchAgent доступен только на macOS; используйте `run` или `start --foreground`.", 2)
     return subprocess.run(["launchctl", *args], capture_output=True, text=True)
+
+
+def daemon_argv(python: str, cfg: Config) -> list[str]:
+    """argv for the technologist LaunchAgent; --config is a top-level option and must precede the subcommand."""
+    return [python, "-B", str(Path(__file__).resolve()), "--config", str(cfg.path), "run"]
 
 
 def start(cfg: Config, foreground: bool) -> int:
     if foreground:
         return run_loop(cfg, once=False)
-    python = sys.executable
+    python = shutil.which("python3") or sys.executable
     logs = Path.home() / "Library/Logs/claude-booster"
+    agent_env = {k: os.environ[k] for k in ("HOME", "XDG_STATE_HOME", "LANG") if os.environ.get(k)}
     paths = plist_paths(cfg)
     domain = f"gui/{os.getuid()}"
     if "board" in paths:
-        board_argv = [python, "-B", str(HERE / "line_board.py"), "--port", str(cfg.port), "--root", str(cfg.root),
+        board_argv = [python, "-B", str(HERE / "lean_board.py"), "--port", str(cfg.port), "--root", str(cfg.root),
                       "--title", cfg.name, "--limits", json.dumps({"in_progress": cfg.limits["in_progress"], "ready": cfg.limits["ready"]})]
         label = paths["board"].stem
-        write_plist(label, board_argv, logs / f"{label}.log", paths["board"], cfg.root)
+        write_plist(label, board_argv, logs / f"{label}.log", paths["board"], cfg.root, agent_env)
         launchctl("bootout", f"{domain}/{label}")
         res = launchctl("bootstrap", domain, str(paths["board"]))
         if res.returncode not in (0, 37):  # 37 = already loaded
-            raise LineError(f"launchctl bootstrap доски: {res.stderr.strip() or res.stdout.strip()}")
-    label = paths["line"].stem
-    write_plist(label, [python, "-B", str(Path(__file__).resolve()), "run", "--config", str(cfg.path)],
-                logs / f"{label}.log", paths["line"], cfg.root)
+            raise LeanError(f"launchctl bootstrap доски: {res.stderr.strip() or res.stdout.strip()}")
+    label = paths["lean"].stem
+    write_plist(label, daemon_argv(python, cfg), logs / f"{label}.log", paths["lean"], cfg.root, agent_env)
     launchctl("bootout", f"{domain}/{label}")
-    res = launchctl("bootstrap", domain, str(paths["line"]))
+    res = launchctl("bootstrap", domain, str(paths["lean"]))
     if res.returncode not in (0, 37):
-        raise LineError(f"launchctl bootstrap технолога: {res.stderr.strip() or res.stdout.strip()}")
+        raise LeanError(f"launchctl bootstrap технолога: {res.stderr.strip() or res.stdout.strip()}")
     print(json.dumps({"started": [p.stem for p in paths.values()], "board": cfg.url, "logs": str(logs),
                       "enforce": cfg.enforce}, ensure_ascii=False))
     return 0
 
 
-def stop(cfg: Config) -> int:
-    domain = f"gui/{os.getuid()}"
+def kill_runs(cfg: Config, run_id: str | None) -> list[str]:
+    """Terminate runs this technologist started (identity-checked); never touches foreign processes."""
+    state = State(cfg.state_dir)
+    killed = []
+    for rid, r in state.data["runs"].items():
+        if r.get("status") != "running" or (run_id and rid != run_id):
+            continue
+        if alive(int(r["pid"]), r.get("expect", "")):
+            try:
+                os.killpg(os.getpgid(int(r["pid"])), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                continue
+        r["status"], r["ended_at"], r["why"] = "killed", iso(), "остановлено владельцем"
+        killed.append(rid)
+    state.save()
+    return killed
+
+
+def stop(cfg: Config, kill: bool = False) -> int:
     stopped = []
-    for name, path in plist_paths(cfg).items():
-        res = launchctl("bootout", f"{domain}/{path.stem}")
-        stopped.append({"agent": path.stem, "rc": res.returncode})
-    print(json.dumps({"stopped": stopped}, ensure_ascii=False))
+    if shutil.which("launchctl"):
+        domain = f"gui/{os.getuid()}"
+        for name, path in plist_paths(cfg).items():
+            res = launchctl("bootout", f"{domain}/{path.stem}")
+            stopped.append({"agent": path.stem, "rc": res.returncode})
+    killed = kill_runs(cfg, None) if kill else []
+    print(json.dumps({"stopped": stopped, "killed": killed}, ensure_ascii=False))
     return 0
 
 
@@ -1161,7 +1369,7 @@ def status(cfg: Config, as_json: bool) -> int:
     info: dict[str, Any] = {"project": str(cfg.root), "board": cfg.url, "adapter": cfg.adapter, "enforce": cfg.enforce,
                             "config": str(cfg.path), "state_dir": str(cfg.state_dir)}
     domain = f"gui/{os.getuid()}"
-    info["agents"] = {p.stem: launchctl("print", f"{domain}/{p.stem}").returncode == 0 for p in plist_paths(cfg).values()}
+    info["agents"] = {p.stem: launchctl("print", f"{domain}/{p.stem}").returncode == 0 for p in plist_paths(cfg).values()} if shutil.which("launchctl") else {}
     try:
         data = board.read()
         a = assess(data, cfg, state)
@@ -1169,7 +1377,7 @@ def status(cfg: Config, as_json: bool) -> int:
         info["violations"] = a.violations
         info["would"] = [f"{x['type']} {x.get('task_id','')}: {x['why']}" for x in a.actions]
         info["asks"] = [f"{q['task_id']} → {q['to']} до {q['due'] or '—'}: {q['need'][:80]}" for q in a.asks]
-    except LineError as error:
+    except LeanError as error:
         info["board_error"] = str(error)
     info["runs"] = {k: {kk: v[kk] for kk in ("role", "task_id", "status", "started_at") if kk in v}
                     for k, v in state.data["runs"].items() if v.get("status") == "running"}
@@ -1201,7 +1409,7 @@ def init(args) -> int:
     root = Path(args.root or Path.cwd()).resolve()
     cfg_path = root / CONFIG_REL
     if cfg_path.exists() and not args.force:
-        raise LineError(f"Конфигурация уже есть: {cfg_path} (используйте --force для перезаписи)", 2)
+        raise LeanError(f"Конфигурация уже есть: {cfg_path} (используйте --force для перезаписи)", 2)
     adapter = "external" if args.board_url else "builtin"
     port = args.port or 18800
     url = args.board_url.rstrip("/") if args.board_url else f"http://127.0.0.1:{port}"
@@ -1222,8 +1430,8 @@ root = {json.dumps(str(root))}
 adapter = "{adapter}"            # external = существующая доска проекта с совместимым API; builtin = доска конвейера
 url = "{url}"
 port = {port if adapter == "builtin" else 0}
-actor = "line"
-enforce = {"true" if args.enforce else "false"}            # false = наблюдение: только заметки line-status и line-asks; true = действует
+actor = "lean"
+enforce = {"true" if args.enforce else "false"}            # false = наблюдение: только заметки lean-status и lean-asks; true = действует
 poll_seconds = 30
 
 [enforce]                        # точечные переопределения режима: dispatch, probe, return, gate, park, news, notes
@@ -1244,6 +1452,7 @@ model = ""
 reasoning_effort = ""
 extra_args = ["--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check"]
 cooldown_minutes = 120
+pass_env = []                    # имена переменных окружения, которые передаются воркерам сверх PATH/HOME/LANG (секреты не передаются по умолчанию)
 
 [probes]
 required = ["ui", "api"]         # какие пробы нужны для выпуска
@@ -1255,7 +1464,7 @@ reasoning_effort = ""
 
 [news]
 enabled = true
-publish_cmd = ""                 # команда проекта для публикации; получает LINE_TASK_ID, LINE_NEWS_DRAFT, LINE_CANDIDATE
+publish_cmd = ""                 # команда проекта для публикации; получает LEAN_TASK_ID, LEAN_NEWS_DRAFT, LEAN_CANDIDATE
 verify_url = ""                  # лента, где должна появиться новость
 
 [standard]
@@ -1266,13 +1475,13 @@ rules = []                       # постоянные решения влад�
 """
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     cfg_path.write_text(text, encoding="utf-8")
-    agents_line = f"\n## Конвейер\nПорядок работы, лимиты и выпуск задаёт доска конвейера: {url}/ . Исполнители получают карточку брифом; см. `.claude/line.toml`.\n"
+    agents_line = f"\n## Конвейер\nПорядок работы, лимиты и выпуск задаёт доска конвейера: {url}/ . Исполнители получают карточку брифом; см. `.claude/lean.toml`.\n"
     agents_md = root / "AGENTS.md"
     if args.agents_md and (not agents_md.exists() or "Конвейер" not in agents_md.read_text(encoding="utf-8", errors="replace")):
         with agents_md.open("a", encoding="utf-8") as fh:
             fh.write(agents_line)
     print(json.dumps({"config": str(cfg_path), "board": url, "adapter": adapter, "enforce": bool(args.enforce),
-                      "next": "line.py start  (или line.py run --once для одного такта)"}, ensure_ascii=False, indent=1))
+                      "next": "lean.py start  (или lean.py run --once для одного такта)"}, ensure_ascii=False, indent=1))
     return 0
 
 
@@ -1300,13 +1509,13 @@ def show_brief(cfg: Config, task_id: str, role: str) -> int:
     board = Board(cfg.url, cfg.actor)
     found = board.task(task_id)
     if not found:
-        raise LineError(f"Карточка {task_id} не найдена")
+        raise LeanError(f"Карточка {task_id} не найдена")
     t = found["task"]
     if role == "executor":
         print(brief_executor(cfg, t, cfg.actor + "-executor"))
     elif role in {"ui", "api"}:
         cand = str(t.get("candidate") or "<candidate>")
-        print(brief_probe(cfg, t, role, cand, f"probe-{role}-{task_id}-v{cand[:24]}", cfg.actor + "-probe"))
+        print(brief_probe(cfg, t, role, cand, probe_audit_id(role, task_id, cand), cfg.actor + "-probe"))
     else:
         print(brief_news(cfg, t, cfg.actor + "-news"))
     return 0
@@ -1318,7 +1527,7 @@ def doctor(cfg: Config) -> int:
         data = Board(cfg.url, cfg.actor).read()
         report["board_ok"] = True
         report["tasks"] = len(data.get("tasks", []))
-    except LineError as error:
+    except LeanError as error:
         report["board_ok"] = False
         report["board_error"] = str(error)
     kind = cfg.executors.get("kind", "codex")
@@ -1334,8 +1543,8 @@ def doctor(cfg: Config) -> int:
 # ───────────────────────────── CLI ───────────────────────────────────
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="line.py", description="Claude Booster line: task-to-release conveyor")
-    ap.add_argument("--config", help="path to .claude/line.toml (default: search upwards from cwd)")
+    ap = argparse.ArgumentParser(prog="lean.py", description="Claude Booster lean: task-to-release conveyor")
+    ap.add_argument("--config", help="path to .claude/lean.toml (default: search upwards from cwd)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("init")
     p.add_argument("--root")
@@ -1350,7 +1559,10 @@ def main(argv=None) -> int:
     p.add_argument("--force", action="store_true")
     p = sub.add_parser("start")
     p.add_argument("--foreground", action="store_true")
-    sub.add_parser("stop")
+    p = sub.add_parser("stop")
+    p.add_argument("--kill", action="store_true", help="also terminate executors and probes this technologist started")
+    p = sub.add_parser("kill")
+    p.add_argument("run_id", nargs="?", help="run id from status; omit to stop all own runs")
     p = sub.add_parser("status")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("run")
@@ -1375,7 +1587,10 @@ def main(argv=None) -> int:
         if args.cmd == "start":
             return start(cfg, args.foreground)
         if args.cmd == "stop":
-            return stop(cfg)
+            return stop(cfg, args.kill)
+        if args.cmd == "kill":
+            print(json.dumps({"killed": kill_runs(cfg, args.run_id)}, ensure_ascii=False))
+            return 0
         if args.cmd == "status":
             return status(cfg, args.json)
         if args.cmd == "run":
@@ -1386,7 +1601,7 @@ def main(argv=None) -> int:
             return show_brief(cfg, args.task_id, args.role)
         if args.cmd == "doctor":
             return doctor(cfg)
-    except LineError as error:
+    except LeanError as error:
         print(str(error), file=sys.stderr)
         return error.code
     return 2
