@@ -5,7 +5,7 @@ Purpose
 -------
 Serve one project's board on a loopback port: task cards, focus, journal,
 audits and documents, with a small HTML view and a JSON API. The API shape is
-the same as the Электросмета goal monitor (``/api/workspace``), so the line
+the same as an existing project monitor can expose (``/api/workspace``), so the line
 technologist (``line.py``) talks to both boards through one client.
 
 Contract

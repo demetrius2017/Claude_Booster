@@ -25,7 +25,7 @@ CLI (run from any folder inside an initialised project, or pass --config):
     line.py doctor                      check board, codex, accounts, config
 Exit codes: 0 ok, 1 runtime failure, 2 usage/config error, 3 conveyor not initialised here.
 
-Board API expected (goal_monitor or line_board): GET /api/workspace, ?view=queue,
+Board API expected (an existing project board or line_board): GET /api/workspace, ?view=queue,
 ?task=ID; POST /api/workspace {kind,id,fields,actor,version}.
 
 Modes: ``board.enforce = false`` is observe mode: the technologist writes only
@@ -148,7 +148,7 @@ class Config:
     path: Path
     root: Path
     name: str
-    adapter: str                 # goal_monitor | builtin
+    adapter: str                 # external | builtin
     url: str
     port: int
     actor: str
@@ -200,8 +200,10 @@ def load_config(path: Path) -> Config:
     board = raw.get("board", {})
     root = Path(project.get("root") or path.parent.parent).expanduser().resolve()
     adapter = board.get("adapter", "builtin")
-    if adapter not in {"goal_monitor", "builtin"}:
-        raise LineError("board.adapter должен быть goal_monitor или builtin", 2)
+    if adapter == "goal_monitor":
+        adapter = "external"  # legacy alias
+    if adapter not in {"external", "builtin"}:
+        raise LineError("board.adapter должен быть external (существующая доска проекта) или builtin", 2)
     port = int(board.get("port") or 0)
     url = (board.get("url") or (f"http://127.0.0.1:{port}" if port else "")).rstrip("/")
     if not url:
@@ -1199,13 +1201,14 @@ def init(args) -> int:
     cfg_path = root / CONFIG_REL
     if cfg_path.exists() and not args.force:
         raise LineError(f"Конфигурация уже есть: {cfg_path} (используйте --force для перезаписи)", 2)
-    adapter = "goal_monitor" if args.board_url else "builtin"
+    adapter = "external" if args.board_url else "builtin"
     port = args.port or 18800
     url = args.board_url.rstrip("/") if args.board_url else f"http://127.0.0.1:{port}"
     accounts = args.accounts or []
     if not accounts:
         home = Path.home()
-        accounts = [str(p) for p in (home / ".codex-2", home / ".codex", home / ".codex-3") if p.is_dir()] or ["~/.codex"]
+        found = sorted(p for p in home.glob(".codex*") if p.is_dir() and (p / "config.toml").exists())
+        accounts = [str(p) for p in found] or ["~/.codex"]
 
     def toml_list(items):
         return "[" + ", ".join(json.dumps(x, ensure_ascii=False) for x in items) + "]"
@@ -1215,7 +1218,7 @@ name = {json.dumps(args.name or root.name, ensure_ascii=False)}
 root = {json.dumps(str(root))}
 
 [board]
-adapter = "{adapter}"            # goal_monitor = существующая доска проекта; builtin = доска конвейера
+adapter = "{adapter}"            # external = существующая доска проекта с совместимым API; builtin = доска конвейера
 url = "{url}"
 port = {port if adapter == "builtin" else 0}
 actor = "line"
@@ -1334,7 +1337,7 @@ def main(argv=None) -> int:
     p = sub.add_parser("init")
     p.add_argument("--root")
     p.add_argument("--name")
-    p.add_argument("--board-url", help="existing board (goal_monitor API), e.g. http://127.0.0.1:18774")
+    p.add_argument("--board-url", help="existing project board with a compatible /api/workspace, e.g. http://127.0.0.1:PORT")
     p.add_argument("--port", type=int, help="port for the built-in board (default 18800)")
     p.add_argument("--accounts", nargs="*", help="CODEX_HOME folders for executors")
     p.add_argument("--probe-ui")

@@ -14,7 +14,7 @@ argument-hint: "init [--board-url URL | --port N] | start | stop | status | run 
 Все подкоманды идут напрямую в установленный скрипт, без Booster-раннера:
 
 ```sh
-python3 ~/.claude/scripts/line.py init --board-url http://127.0.0.1:18774     # доска проекта уже есть
+python3 ~/.claude/scripts/line.py init --board-url http://127.0.0.1:PORT      # у проекта уже есть доска с совместимым API
 python3 ~/.claude/scripts/line.py init --port 18800                            # поднять встроенную доску
 python3 ~/.claude/scripts/line.py doctor
 python3 ~/.claude/scripts/line.py status
@@ -65,5 +65,5 @@ python3 ~/.claude/scripts/line.py brief <ID> --role executor|ui|api|news
 многодневные треды: передача между агентами — сама карточка. Не заменяет
 человека: окно выпуска, бюджет, инженерные ответы остаются за людьми и
 собираются в один ящик. Не трогает процессы, которые не запускал. Для чужой
-доски (adapter `goal_monitor`) меняет только карточки и пишет только свои
+доски (adapter `external`) меняет только карточки и пишет только свои
 записи; документы и стандарт доски не редактирует.
