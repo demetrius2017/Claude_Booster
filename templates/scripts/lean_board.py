@@ -87,8 +87,9 @@ class Conflict(ValueError):
 
 
 class Store:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, limits: dict | None = None):
         self.path = path
+        self.limits = limits or {}
         path.parent.mkdir(parents=True, exist_ok=True)
         with self.db() as c:
             cols = ("kind TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL, actor TEXT NOT NULL, "
@@ -121,7 +122,7 @@ class Store:
         with self.db() as c:
             items = [self.record(r) for r in c.execute("SELECT * FROM records ORDER BY updated_at DESC, kind, id")]
         tasks = [i for i in items if i["kind"] == "task"]
-        tasks.sort(key=lambda t: (t.get("status") != "hold", t.get("order", 999), t.get("due") or "9999"))
+        tasks.sort(key=lambda t: (t.get("status") != "hold", int(t.get("order") or 999) if str(t.get("order", "")).lstrip("-").isdigit() else 999, str(t.get("due") or "9999")))
         digest = hashlib.sha256(json.dumps(items, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         return {
             "tasks": tasks,
@@ -133,6 +134,40 @@ class Store:
             "revision": digest,
             "generated_at": now(),
         }
+
+    def refuse_rule_violations(self, c, key: str, current: dict, merged: dict) -> None:
+        """Conveyor rules the board itself refuses, so a wrong write never lands (mechanics, not a correction loop)."""
+        status, prev = merged.get("status"), current.get("status")
+        if status == prev:
+            return
+        cand = str(merged.get("candidate") or "").strip()
+        if status in {"ready", "released"} and (not cand or re.search(r"\s", cand)):
+            raise ValueError("Статус ready/released требует поле candidate: один идентификатор версии (коммит, образ) без пробелов.")
+        required = self.limits.get("required_probes")
+        if status == "released" and required:
+            rows = c.execute("SELECT fields FROM records WHERE kind = 'audit' AND id LIKE 'probe-%'").fetchall()
+            passed = set()
+            for row in rows:
+                a = json.loads(row["fields"])
+                if a.get("task_id") == key and str(a.get("candidate") or "").strip() == cand and a.get("verdict") == "PASS":
+                    passed.add(a.get("kind_hint") or "")
+            have = {}
+            for row in rows:
+                a = json.loads(row["fields"])
+                if a.get("task_id") == key and str(a.get("candidate") or "").strip() == cand and a.get("verdict") == "PASS":
+                    for k in required:
+                        if a.get("title", "").lower().startswith(f"проба {k}") or a.get("probe") == k:
+                            have[k] = True
+            missing = [k for k in required if k not in have]
+            if missing:
+                raise ValueError("Выпуск без PASS проб на этой версии: " + ", ".join(missing) + ". Сначала пробы, потом released.")
+        limit = self.limits.get("in_progress")
+        if status == "in_progress" and limit is not None:
+            busy = [json.loads(r["fields"]) for r in c.execute("SELECT fields FROM records WHERE kind = 'task' AND id != ?", (key,))]
+            ignore = set(self.limits.get("ignore_workstreams") or [])
+            count = sum(1 for t in busy if t.get("status") == "in_progress" and (t.get("workstream") or "") not in ignore)
+            if count >= int(limit):
+                raise ValueError(f"В работе уже {count} карточек при лимите {limit}. Доведите начатое до ready или hold.")
 
     def write(self, payload) -> tuple[dict, bool]:
         if not isinstance(payload, dict):
@@ -151,8 +186,8 @@ class Store:
             elif name == "order":
                 if type(value) is not int:
                     raise ValueError("Порядок должен быть целым числом.")
-            elif not isinstance(value, (str, int, float, bool, dict, list)):
-                raise ValueError(f"Поле {name} имеет недопустимый тип.")
+            elif not isinstance(value, str):
+                raise ValueError(f"Поле {name} должно быть строкой.")
         if not isinstance(actor, str) or not 0 < len(actor.strip()) <= 120:
             raise ValueError("Укажите автора изменения.")
         version = payload.get("version")
@@ -179,10 +214,13 @@ class Store:
                     raise ValueError("Задаче нужны название и допустимый статус.")
                 if merged["status"] == "hold" and not str(merged.get("blocker") or "").strip():
                     raise ValueError("Для удержанной задачи опишите блокер.")
+                self.refuse_rule_violations(c, key, current, merged)
             elif not str(merged.get("title") or "").strip():
                 raise ValueError("Укажите название записи.")
             if kind == "audit" and merged.get("verdict") not in VERDICTS:
                 raise ValueError("Допустимые вердикты аудита: PASS, FAIL, НЕ ПРОВЕРЕНО.")
+            if kind == "audit" and key.startswith("probe-") and not merged.get("probe"):
+                merged["probe"] = key.split("-", 2)[1]
             if kind == "focus" and merged.get("work_task_id"):
                 if not c.execute("SELECT 1 FROM records WHERE kind='task' AND id=?", (merged["work_task_id"],)).fetchone():
                     raise ValueError("Текущая рабочая задача отсутствует.")
@@ -392,6 +430,12 @@ class Handler(BaseHTTPRequestHandler):
         self.json_response({"record": record, "changed": changed})
 
     def do_GET(self):
+        try:
+            return self.handle_get()
+        except Exception as error:  # noqa: BLE001 - one bad record must not take the board down
+            return self.json_response({"error": f"Внутренняя ошибка доски: {type(error).__name__}: {error}"}, 500)
+
+    def handle_get(self):
         if not self.loopback_ok():
             return self.respond(b"Loopback address required", "text/plain", 400)
         url = urlsplit(self.path)
@@ -445,7 +489,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve(port: int, root: Path, data: Path, title: str, limits: dict) -> None:
-    Handler.store = Store(data)
+    Handler.store = Store(data, limits)
     Handler.root = root
     Handler.title = title
     Handler.limits = limits
@@ -463,7 +507,7 @@ def main(argv=None) -> int:
     ap.add_argument("--root", type=Path, default=Path.cwd())
     ap.add_argument("--data", type=Path)
     ap.add_argument("--title", default=None)
-    ap.add_argument("--limits", default="{}", help='JSON, e.g. {"in_progress":1,"ready":2}')
+    ap.add_argument("--limits", default="{}", help='JSON, e.g. {"in_progress":1,"ready":2,"required_probes":["ui","api"]}')
     args = ap.parse_args(argv)
     root = args.root.resolve()
     data = args.data or root / ".claude" / "lean" / "board.sqlite3"

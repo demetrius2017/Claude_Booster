@@ -262,6 +262,8 @@ def load_config(path: Path) -> Config:
         standard_text = standard["text"]
     cfg_raw = dict(raw)
     cfg_raw.setdefault("board", {}).setdefault("set_focus", adapter == "builtin")
+    fields = cfg_raw["board"].get("criterion_fields", ["criterion"])
+    cfg_raw["board"]["criterion_fields"] = list(fields) if isinstance(fields, list) else [str(fields)]
     return Config(
         path=path, root=root, name=project.get("name") or root.name, adapter=adapter, url=url, port=port,
         actor=board.get("actor") or ACTOR_DEFAULT, enforce=bool(board.get("enforce", False)),
@@ -601,7 +603,6 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                                 "why": "выпущено без PASS проб: " + ", ".join(missing) + (" и без candidate" if not cand else "")})
             else:
                 violations.append(f"{t['id']}: {t['status']} без PASS проб ({', '.join(missing)}) — карточка вне конвейера, статус не меняю")
-                state.data["returns"][key] = iso()
         # News after release.
         if t["status"] == "released" and cfg.news.get("enabled", True) and not t.get("news") and t["id"] not in state.data["news"] \
                 and observed_release:
@@ -653,10 +654,11 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                         "why": "удержание системное: остаток — работа исполнителя"})
     # Definition of ready: a card without an acceptance criterion is a question to its author, not work.
     dispatchable = []
+    criterion_fields = cfg.raw["board"]["criterion_fields"]
     for t in queue:
-        if not str(t.get("criterion") or "").strip():
+        if not any(str(t.get(f) or "").strip() if not isinstance(t.get(f), list) else t.get(f) for f in criterion_fields):
             asks.append({"task_id": t["id"], "title": t.get("title", ""), "to": t.get("owner") or "автор задачи",
-                         "need": "сформулируйте критерий приёмки: что изменится для пользователя и как это проверить (поле criterion)",
+                         "need": "сформулируйте критерий приёмки: что изменится для пользователя и как это проверить (поля: " + ", ".join(criterion_fields) + ")",
                          "due": (t.get("due") or "")[:16], "overdue": False, "resolution": "criterion", "due_unparsed": False})
         else:
             dispatchable.append(t)
@@ -787,7 +789,7 @@ def brief_probe(cfg: Config, t: dict, kind: str, candidate: str, audit_id: str, 
 1. Убедись, что проверяешь именно версию {candidate}. Если версия не та или недоступна, вердикт "НЕ ПРОВЕРЕНО" с точным условием.
 2. Пройди сценарий критерия и один контрпример (прежнее корректное поведение не сломано). Сохрани квитанцию (вывод, код выхода, скриншот) в outputs/lean/{t['id']}/probe-{kind}/.
 3. Запиши ровно одну запись аудита: POST {cfg.url}/api/workspace с JSON
-   {{"kind":"audit","id":"{audit_id}","actor":"{actor}","fields":{{"title":"Проба {kind.upper()} · {clip(t.get('title',''),60)}","task_id":"{t['id']}","candidate":"{candidate}","criterion":"<критерий, до 320>","verdict":"PASS|FAIL|НЕ ПРОВЕРЕНО","timing":"<когда, до 160>","result":"<факт, до 600>","body":"<шаги и ожидание, до 1200>","next":"<что исправить или подтвердить, до 320>","evidence":["outputs/lean/{t['id']}/probe-{kind}/..."]}}}}
+   {{"kind":"audit","id":"{audit_id}","actor":"{actor}","fields":{{"title":"Проба {kind.upper()} · {clip(t.get('title',''),60)}","task_id":"{t['id']}","probe":"{kind}","candidate":"{candidate}","criterion":"<критерий, до 320>","verdict":"PASS|FAIL|НЕ ПРОВЕРЕНО","timing":"<когда, до 160>","result":"<факт, до 600>","body":"<шаги и ожидание, до 1200>","next":"<что исправить или подтвердить, до 320>","evidence":["outputs/lean/{t['id']}/probe-{kind}/..."]}}}}
    FAIL только с воспроизведением: шаги, ожидание, факт. PASS только с квитанцией на точной версии.
 """
 
@@ -1004,7 +1006,7 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> None:
             if not exists and cfg.enforced("probe") and task:
                 try:
                     board.write("audit", audit_id, version=0, fields={
-                        "title": f"Проба {kind.upper()} · {clip(task.get('title',''),60)}", "task_id": tid,
+                        "title": f"Проба {kind.upper()} · {clip(task.get('title',''),60)}", "task_id": tid, "probe": kind,
                         "candidate": r.get("candidate", ""), "verdict": "НЕ ПРОВЕРЕНО",
                         "criterion": clip(task.get("criterion") or task.get("next") or task.get("title"), 320),
                         "timing": f"{r['started_at'][:16]} – {r['ended_at'][:16]}",
@@ -1315,7 +1317,9 @@ def start(cfg: Config, foreground: bool) -> int:
     domain = f"gui/{os.getuid()}"
     if "board" in paths:
         board_argv = [python, "-B", str(HERE / "lean_board.py"), "--port", str(cfg.port), "--root", str(cfg.root),
-                      "--title", cfg.name, "--limits", json.dumps({"in_progress": cfg.limits["in_progress"], "ready": cfg.limits["ready"]})]
+                      "--title", cfg.name, "--limits", json.dumps({"in_progress": cfg.limits["in_progress"], "ready": cfg.limits["ready"],
+                                                                     "required_probes": list(cfg.probes.get("required") or []),
+                                                                     "ignore_workstreams": list(cfg.limits.get("ignore_workstreams") or [])})]
         label = paths["board"].stem
         write_plist(label, board_argv, logs / f"{label}.log", paths["board"], cfg.root, agent_env)
         launchctl("bootout", f"{domain}/{label}")
@@ -1431,6 +1435,7 @@ adapter = "{adapter}"            # external = существующая доск�
 url = "{url}"
 port = {port if adapter == "builtin" else 0}
 actor = "lean"
+criterion_fields = ["criterion"]  # поля карточки, хотя бы одно из которых должно задавать критерий приёмки (иначе карточка — вопрос автору)
 enforce = {"true" if args.enforce else "false"}            # false = наблюдение: только заметки lean-status и lean-asks; true = действует
 poll_seconds = 30
 

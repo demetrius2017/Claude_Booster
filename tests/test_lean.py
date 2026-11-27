@@ -73,7 +73,7 @@ def free_port() -> int:
 
 
 class Harness:
-    def __init__(self, tmp: Path, **limits):
+    def __init__(self, tmp: Path, board_required_probes=("ui", "api"), **limits):
         self.tmp = tmp
         self.root = tmp / "proj"
         (self.root / "outputs").mkdir(parents=True)
@@ -85,7 +85,10 @@ class Harness:
         self.fake_log = tmp / "fake.log"
         worker = tmp / "fake_worker.py"
         worker.write_text(FAKE_WORKER, encoding="utf-8")
-        self.board = subprocess.Popen([sys.executable, str(BOARD), "--port", str(self.port), "--root", str(self.root)],
+        board_limits = {"in_progress": limits.get("in_progress", 1), "ready": limits.get("ready", 2),
+                        "required_probes": list(board_required_probes)}
+        self.board = subprocess.Popen([sys.executable, str(BOARD), "--port", str(self.port), "--root", str(self.root),
+                                       "--limits", json.dumps(board_limits)],
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(50):
             try:
@@ -292,7 +295,8 @@ def test_hold_parking_and_asks(h: Harness):
     assert not any("dispatch noone" in a for a in out["actions"])
 
 
-def test_release_gate_without_probes(h: Harness):
+def test_release_gate_without_probes(tmp_path):
+    h = Harness(tmp_path, board_required_probes=())
     h.post("task", "early", {"title": "Рано", "status": "ready", "candidate": "v3"}, 0)
     h.tick()  # observe ready, spawn probes (fake PASS by default) -- but owner jumps ahead:
     h.set_scenario(probe={"ui": "silent", "api": "silent"})
@@ -305,6 +309,7 @@ def test_release_gate_without_probes(h: Harness):
     # silent probes were recorded as НЕ ПРОВЕРЕНО by the technologist
     verdicts = {e["id"]: e["verdict"] for e in h.entries() if e["kind"] == "audit"}
     assert verdicts.get("probe-ui-early-vv3") == "НЕ ПРОВЕРЕНО"
+    h.close()
 
 
 def test_observe_mode_changes_nothing_but_notes(h: Harness):
@@ -457,18 +462,22 @@ def test_probe_attribution_uses_audit_fields_not_id_parsing(h: Harness):
     assert any("release_ok feat-v2" in a for a in out["actions"]), out
 
 
-def test_gate_touches_only_cards_the_conveyor_handled(h: Harness):
+def test_gate_touches_only_cards_the_conveyor_handled(tmp_path):
+    h = Harness(tmp_path, board_required_probes=())
     h.post("task", "foreign", {"title": "Чужая", "status": "open", "criterion": "крит"}, 0)
     h.set_scenario(executor="silent", sleep=20)
     h.set_enforce(False)
     h.tick()  # observe: records the card as open, nothing dispatched
     h.set_enforce(True)
     t = h.task("foreign")
-    h.post("task", "foreign", {"status": "released"}, t["version"], actor="человек")
+    h.post("task", "foreign", {"status": "released", "candidate": "h1"}, t["version"], actor="человек")
     out = h.tick()
     assert not any(a.startswith("сделано · gate foreign") for a in out["actions"]), out
     assert any("foreign: released без PASS проб" in v for v in out["violations"]), out
     assert h.task("foreign")["status"] == "released"
+    out = h.tick()  # the violation stays visible while the condition holds
+    assert any("foreign: released без PASS проб" in v for v in out["violations"]), out
+    h.close()
 
 
 def test_park_only_when_addressee_and_date_both_missing(h: Harness):
@@ -533,3 +542,34 @@ def test_card_without_criterion_is_a_question_not_work(h: Harness):
     assert h.task("vague")["status"] == "open"
     asks = next(e for e in h.entries() if e["id"] == "lean-asks")
     assert "vague" in asks["body"] and "критерий" in asks["body"]
+
+
+def _expect_refusal(h: Harness, kind, key, fields, version=None):
+    import urllib.error
+    try:
+        h.post(kind, key, fields, version)
+    except urllib.error.HTTPError as error:
+        return error.code, json.loads(error.read().decode("utf-8")).get("error", "")
+    raise AssertionError("board accepted a write it must refuse")
+
+
+def test_builtin_board_refuses_rule_violations(h: Harness):
+    h.post("task", "r1", {"title": "Р1", "status": "open", "criterion": "к"}, 0)
+    code, msg = _expect_refusal(h, "task", "r1", {"status": "ready"}, h.task("r1")["version"])
+    assert code == 400 and "candidate" in msg
+    code, msg = _expect_refusal(h, "task", "r1", {"status": "ready", "candidate": "two words"}, h.task("r1")["version"])
+    assert code == 400
+    h.post("task", "r1", {"status": "ready", "candidate": "v9"}, h.task("r1")["version"])
+    code, msg = _expect_refusal(h, "task", "r1", {"status": "released"}, h.task("r1")["version"])
+    assert code == 400 and "проб" in msg
+    h.post("audit", "probe-ui-r1-vv9", {"title": "Проба ui", "task_id": "r1", "candidate": "v9", "verdict": "PASS"})
+    h.post("audit", "probe-api-r1-vv9", {"title": "Проба api", "task_id": "r1", "candidate": "v9", "verdict": "PASS"})
+    assert h.post("task", "r1", {"status": "released"}, h.task("r1")["version"])["record"]["status"] == "released"
+    # WIP limit is refused at the board, not corrected a tick later
+    h.post("task", "w1", {"title": "W1", "status": "in_progress"}, 0)
+    code, msg = _expect_refusal(h, "task", "w2", {"title": "W2", "status": "in_progress"}, 0)
+    assert code == 400 and "лимите" in msg
+    # non-string field values are refused, so one bad due can never break every GET
+    code, msg = _expect_refusal(h, "task", "w3", {"title": "W3", "status": "open", "due": {"bad": 1}}, 0)
+    assert code == 400
+    assert h.get("/api/workspace?view=queue")["tasks"]
