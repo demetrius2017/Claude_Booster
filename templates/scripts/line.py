@@ -744,6 +744,26 @@ def kill_run(state: State, run_id: str, why: str) -> None:
     state.event("kill", run_id=run_id, why=why)
 
 
+def codex_usage(path: Path) -> dict:
+    """Sum token usage from codex exec --json output (turn.completed events)."""
+    total = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "turns": 0}
+    try:
+        with path.open(encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if '"turn.completed"' not in line:
+                    continue
+                try:
+                    usage = json.loads(line).get("usage") or {}
+                except json.JSONDecodeError:
+                    continue
+                total["turns"] += 1
+                for key in ("input_tokens", "cached_input_tokens", "output_tokens"):
+                    total[key] += int(usage.get(key) or 0)
+    except OSError:
+        pass
+    return total
+
+
 def tail(path: Path, chars: int = 1500) -> str:
     try:
         data = path.read_bytes()
@@ -759,6 +779,7 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> None:
             continue
         run_dir = Path(r["dir"])
         out = tail(run_dir / "stdout.log", 4000)
+        r["usage"] = codex_usage(run_dir / "stdout.log")
         r["status"] = "killed" if r.get("kill_requested") else "exited"
         r["ended_at"] = iso()
         if QUOTA_RE.search(out):
@@ -815,7 +836,8 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> None:
                 board.write("journal", f"line-run-{run_id}"[:96], {
                     "title": f"Конвейер · {r['role']} · {clip(task.get('title','') if task else tid, 50)}",
                     "task_id": tid, "timing": f"{r['started_at'][11:16]}–{r['ended_at'][11:16]}",
-                    "result": clip(f"Запуск {r['role']} завершён. Эффект: {effect}. Аккаунт {os.path.basename(r['account'])}.", 600),
+                    "result": clip(f"Запуск {r['role']} завершён. Эффект: {effect}. Аккаунт {os.path.basename(r['account'])}."
+                                   + (f" Токены: вход {r['usage']['input_tokens']}, выход {r['usage']['output_tokens']}, ходов {r['usage']['turns']}." if r.get("usage", {}).get("turns") else ""), 600),
                     "next": clip("Повтор запланирован." if r.get("retry") else "", 320),
                 })
             except LineError as error:
@@ -957,10 +979,10 @@ def write_notes(cfg: Config, state: State, board: Board, a: Assessment, done: li
         digest = sha(json.dumps({k: v for k, v in fields.items() if k != "timing"}, ensure_ascii=False, sort_keys=True))
         prev = state.data["notes"].get(nid, {})
         last = parse_ts(prev.get("at"))
-        if prev.get("digest") == digest and last and (now() - last) < timedelta(minutes=int(cfg.limits["note_minutes"])):
-            continue
+        if last and (now() - last) < timedelta(minutes=float(cfg.limits["note_minutes"])):
+            continue  # at most one write per note per note_minutes, changed or not
         if prev.get("digest") == digest and last and (now() - last) < timedelta(hours=6):
-            continue
+            continue  # unchanged: refresh the timestamp only every 6 hours
         try:
             board.upsert("journal", nid, fields)
             state.data["notes"][nid] = {"digest": digest, "at": iso()}
