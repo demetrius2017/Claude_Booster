@@ -425,7 +425,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         kind, tid, _ = m.groups()
         probes_by_task.setdefault(tid, {}).setdefault(a.get("candidate") or "", {})[kind] = a
 
-    violations, actions, asks = [], [], []
+    violations, actions, asks, executor_waits = [], [], [], []
     lim_ip, lim_ready = int(cfg.limits["in_progress"]), int(cfg.limits["ready"])
     if len(in_progress) > lim_ip:
         violations.append(f"В работе {len(in_progress)} карточек при лимите {lim_ip}: " + ", ".join(t["id"] for t in in_progress))
@@ -441,8 +441,13 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             continue
         due = parse_ts(t.get("due"))
         overdue = due is not None and due < now_
+        addressee = t.get("blocker_owner") or t.get("owner") or "?"
+        if t.get("hold_resolution") == "systemic" or re.search(r"\b(codex|line|исполнител)", addressee, re.I) and t.get("hold_resolution") != "external":
+            executor_waits.append(t["id"])
+            if t.get("hold_resolution") != "mixed":
+                continue
         asks.append({
-            "task_id": t["id"], "title": t.get("title", ""), "to": t.get("blocker_owner") or t.get("owner") or "?",
+            "task_id": t["id"], "title": t.get("title", ""), "to": addressee,
             "need": clip(t.get("blocker", ""), 240), "due": (t.get("due") or "")[:16], "overdue": overdue,
             "resolution": t.get("hold_resolution") or "",
         })
@@ -522,6 +527,29 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         t = by_id.get(tid)
         if d.get("needs_retry") and t and t["status"] == "in_progress" and not any(r.get("task_id") == tid for r in running_exec):
             actions.append({"type": "redispatch", "task_id": tid, "why": f"повторная выдача исполнителю (попытка {d.get('retries', 0) + 1})"})
+    # Ready cards whose probes all ran but did not all pass and none failed -> stuck; hand to the owner.
+    for t in ready:
+        cand = str(t.get("candidate") or "").strip()
+        if not cand:
+            continue
+        have = probes_by_task.get(t["id"], {}).get(cand, {})
+        attempted = set(state.data["probes"].get(f"{t['id']}:{cand}", []))
+        if required and attempted >= set(required) and not all(have.get(k, {}).get("verdict") == "PASS" for k in required) \
+                and not any(have.get(k, {}).get("verdict") == "FAIL" for k in required):
+            unverified = [k for k in required if have.get(k, {}).get("verdict") != "PASS"]
+            key = f"probe-blocked:{t['id']}:{cand}"
+            if key not in state.data["returns"]:
+                actions.append({"type": "probe_blocked", "task_id": t["id"], "key": key, "candidate": cand,
+                                "why": "пробы не подтвердили карточку: " + ", ".join(f"{k} НЕ ПРОВЕРЕНО" for k in unverified)})
+    # Holds whose remaining part is executor work (systemic) go back to the queue instead of the asks inbox.
+    for t in holds:
+        if t in holds_unparked:
+            continue
+        if (t.get("hold_resolution") == "systemic") and t["id"] not in state.data["returns"]:
+            actions.append({"type": "reopen", "task_id": t["id"], "key": f"reopen:{t['id']}:{t.get('version')}",
+                            "why": "удержание системное: остаток — работа исполнителя"})
+    if cand_bad := [t["id"] for t in ready if " " in str(t.get("candidate") or "").strip()]:
+        violations.append("candidate должен быть одним идентификатором (коммит/образ), сейчас проза: " + ", ".join(cand_bad))
     # Dispatch: free slot -> first queue card. Only when nothing of ours is running.
     free = lim_ip - len(in_progress)
     if free > 0 and queue and not running_exec:
@@ -555,7 +583,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         "in_progress": len(in_progress), "ready": len(ready), "holds": len(holds), "holds_external": len(asks),
         "deferred": len(deferred), "queue": len(queue), "released_seen": len(released),
         "lead_hours_median": round(sorted(lead)[len(lead) // 2], 1) if lead else None,
-        "returns": len(state.data["returns"]),
+        "returns": len(state.data["returns"]), "executor_waits": len(executor_waits),
     }
     return Assessment(tasks, in_progress, ready, holds, holds_unparked, deferred, queue, asks, violations, actions,
                       probes_by_task, fails, metrics)
@@ -704,14 +732,17 @@ def spawn(cfg: Config, state: State, role: str, task: dict, brief: str, **meta) 
                                 cwd=str(cfg.root), env=env, start_new_session=True)
     except OSError as error:
         raise LineError(f"Не удалось запустить исполнителя: {error}")
+    expect = os.path.basename(argv[0]) if argv[0] != "/bin/sh" else str(brief_path)
     state.data["runs"][run_id] = {"role": role, "task_id": task["id"], "pid": proc.pid, "account": account,
-                                  "started_at": iso(), "status": "running", "argv": argv[:3], "dir": str(run_dir), **meta}
+                                  "started_at": iso(), "status": "running", "argv": argv[:3], "dir": str(run_dir),
+                                  "expect": expect, **meta}
     state.event("spawn", run_id=run_id, role=role, task_id=task["id"], pid=proc.pid, account=os.path.basename(account),
                 brief_chars=len(brief))
     return run_id
 
 
-def alive(pid: int) -> bool:
+def alive(pid: int, expect: str = "") -> bool:
+    """True while the process exists and (when known) still runs the command we started."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -719,17 +750,27 @@ def alive(pid: int) -> bool:
     except PermissionError:
         return True
     try:
-        # Reap zombie children started by us.
-        done, _ = os.waitpid(pid, os.WNOHANG)
-        return done == 0
+        done, _ = os.waitpid(pid, os.WNOHANG)  # reap our own finished child
+        if done != 0:
+            return False
     except ChildProcessError:
-        return True
+        pass
+    if expect:
+        try:
+            cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return True
+        if cmd and expect not in cmd:
+            return False  # pid reused by an unrelated process after a restart
+    return True
 
 
 def kill_run(state: State, run_id: str, why: str) -> None:
     r = state.data["runs"].get(run_id)
     if not r or r.get("status") != "running":
         return
+    if not alive(int(r["pid"]), r.get("expect", "")):
+        return  # gone already; reap() finalises it
     if r.get("kill_requested"):
         try:
             os.killpg(os.getpgid(r["pid"]), signal.SIGKILL)
@@ -775,7 +816,7 @@ def tail(path: Path, chars: int = 1500) -> str:
 def reap(cfg: Config, state: State, board: Board, data: dict) -> None:
     """Record finished runs, verify their board effect, cool down exhausted accounts."""
     for run_id, r in list(state.data["runs"].items()):
-        if r.get("status") != "running" or alive(int(r["pid"])):
+        if r.get("status") != "running" or alive(int(r["pid"]), r.get("expect", "")):
             continue
         run_dir = Path(r["dir"])
         out = tail(run_dir / "stdout.log", 4000)
@@ -791,16 +832,16 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> None:
         effect = ""
         if r["role"] == "executor":
             effect = f"статус {task.get('status')}" if task else "карточка не найдена"
-            if task and task.get("status") == "in_progress" and r.get("version_at") is not None \
-                    and task.get("version") == r.get("version_at"):
-                effect += " · на доску ничего не записано"
+            if task and task.get("status") == "in_progress":
+                silent = r.get("version_at") is not None and task.get("version") == r.get("version_at")
+                effect += " · на доску ничего не записано" if silent else " · карточка не закрыта (ни ready, ни hold)"
                 retries = state.data["dispatched"].get(tid, {}).get("retries", 0)
                 if retries < int(cfg.limits["executor_retries"]) and cfg.enforced("dispatch"):
                     state.data["dispatched"][tid] = {"retries": retries + 1, "at": iso(), "needs_retry": True}
                     r["retry"] = True
                 elif cfg.enforced("dispatch"):
                     try:
-                        board.write("task", tid, {"status": "hold", "blocker": clip(f"Конвейер: исполнитель дважды завершился без записи. Хвост вывода: {out[-300:]}", 500),
+                        board.write("task", tid, {"status": "hold", "blocker": clip(f"Конвейер: исполнитель {retries + 1} раз завершился, не закрыв карточку. Хвост вывода: {out[-300:]}", 500),
                                                   "blocker_owner": "владелец", "next": "Решить: уточнить критерий или снять карточку.",
                                                   "due": iso(now() + timedelta(days=1))}, task["version"])
                     except LineError as error:
@@ -854,7 +895,8 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
         t = by_id.get(tid or "")
         label = f"{kind} {tid or act.get('run_id')}: {act['why']}"
         enforce = cfg.enforced({"dispatch": "dispatch", "redispatch": "dispatch", "probe": "probe", "return": "return",
-                                "gate": "gate", "park": "park", "news": "news", "kill": "dispatch", "release_ok": "notes"}[kind])
+                                "gate": "gate", "park": "park", "news": "news", "kill": "dispatch", "release_ok": "notes",
+                                "probe_blocked": "probe", "reopen": "park"}[kind])
         if not enforce:
             done.append("наблюдение · " + label)
             continue
@@ -870,6 +912,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                                           "blocker": clip(f"Возврат по {act['audit_id']}: {audit.get('result') or audit.get('body')}", 500),
                                           "next": clip(f"Устранить: {audit.get('next') or 'см. аудит'}", 320)}, t["version"])
                 state.data["returns"][act["key"]] = iso()
+                state.data["dispatched"][tid] = {"retries": 0, "at": iso(), "needs_retry": True, "returned": act["audit_id"]}
                 board.write("journal", f"line-return-{tid}-{now().strftime('%m%d%H%M')}"[:96], {
                     "title": f"Возврат · {clip(t.get('title',''),60)}", "task_id": tid, "timing": iso()[:16],
                     "result": clip(f"Проба {act['audit_id']} дала FAIL. Карточка возвращена в работу.", 600),
@@ -885,7 +928,9 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 board.write("task", tid, {"status": "in_progress", "lead": cfg.actor,
                                           "next": clip("Конвейер выдал карточку исполнителю.", 320)}, t["version"])
                 try:
-                    board.upsert("focus", "release", {"title": clip(t.get("title", ""), 120), "work_task_id": tid})
+                    focus = data.get("focus") or {}
+                    if focus.get("work_task_id") != tid:
+                        board.upsert("focus", "release", {"work_task_id": tid, **({"title": clip(t.get("title", ""), 120)} if not focus.get("title") else {})})
                 except LineError:
                     pass
                 fresh_task = ((board.task(tid) or {}).get("task")) or t
@@ -898,6 +943,13 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
             elif kind == "news" and t:
                 spawn(cfg, state, "news", t, brief_news(cfg, t, cfg.actor + "-news"))
                 state.data["news"][tid] = iso()
+            elif kind == "probe_blocked" and t:
+                board.write("task", tid, {"status": "hold", "blocker": clip("Конвейер: " + act["why"] + ". Нужно решение: уточнить команду пробы, версию или снять карточку.", 500),
+                                          "blocker_owner": "владелец", "due": iso(now() + timedelta(days=1)), "hold_resolution": "mixed"}, t["version"])
+                state.data["returns"][act["key"]] = iso()
+            elif kind == "reopen" and t:
+                board.write("task", tid, {"status": "open", "next": clip("Конвейер: системное удержание возвращено в очередь.", 320)}, t["version"])
+                state.data["returns"][act["key"]] = iso()
             elif kind == "release_ok":
                 pass
             done.append("сделано · " + label)

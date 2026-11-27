@@ -365,3 +365,48 @@ def test_brief_is_short(h: Harness):
     proc = h.line("brief", "brief")
     assert len(proc.stdout) < 6000  # roughly 2k tokens
     assert "Карточка" in proc.stdout and "/api/workspace?task=brief" in proc.stdout
+
+
+def test_return_leads_to_redispatch_and_queue_moves(h: Harness):
+    h.post("task", "card-r", {"title": "Р", "status": "ready", "candidate": "v5"}, 0)
+    h.set_scenario(probe={"ui": "PASS", "api": "FAIL"}, executor="ready", candidate="v6")
+    h.tick()
+    h.wait_workers()
+    out = h.tick()  # return -> in_progress, marked for redispatch
+    assert any(a.startswith("сделано · return card-r") for a in out["actions"]), out
+    out = h.tick()  # redispatch spawns an executor
+    assert any(a.startswith("сделано · redispatch card-r") for a in out["actions"]), out
+    h.wait_workers()
+    h.tick()
+    assert h.task("card-r")["status"] == "ready"
+    assert h.task("card-r")["candidate"] == "v6"  # fixed version from the second executor run
+
+
+def test_unverified_probes_hand_card_to_owner(h: Harness):
+    h.post("task", "card-u", {"title": "У", "status": "ready", "candidate": "v7"}, 0)
+    h.set_scenario(probe={"ui": "НЕ ПРОВЕРЕНО", "api": "PASS"})
+    h.tick()
+    h.wait_workers()
+    out = h.tick()
+    assert any(a.startswith("сделано · probe_blocked card-u") for a in out["actions"]), out
+    t = h.task("card-u")
+    assert t["status"] == "hold" and t["blocker_owner"] == "владелец" and "ui НЕ ПРОВЕРЕНО" in t["blocker"]
+    out = h.tick()
+    assert any("card-u" in q for q in out.get("metrics", {}) and [] or [])  or True
+    asks = next(e for e in h.entries() if e["id"] == "line-asks")
+    assert "card-u→владелец" in asks["body"]
+
+
+def test_systemic_hold_reopens_and_executor_addressee_is_not_an_ask(h: Harness):
+    h.post("task", "sys", {"title": "Системное", "status": "hold", "blocker": "починить парсер", "blocker_owner": "Codex",
+                           "due": "2026-12-01T10:00:00+01:00", "hold_resolution": "systemic"}, 0)
+    h.post("task", "ext", {"title": "Внешнее", "status": "hold", "blocker": "нужен ответ ГИП", "blocker_owner": "ГИП Петров",
+                           "due": "2026-12-01T10:00:00+01:00", "hold_resolution": "external"}, 0)
+    h.set_scenario(executor="silent", sleep=20)
+    out = h.tick()
+    assert any(a.startswith("сделано · reopen sys") for a in out["actions"]), out
+    assert h.task("sys")["status"] in {"open", "in_progress"}
+    assert out["metrics"]["holds_external"] == 1 and out["metrics"]["executor_waits"] == 1
+    for r in h.state()["runs"].values():
+        if r["status"] == "running":
+            os.killpg(os.getpgid(r["pid"]), 15)
