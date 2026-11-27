@@ -709,10 +709,11 @@ def worker_argv(cfg: Config, role: str, brief_path: Path, last_path: Path, run_d
         return argv, env
     argv = [cfg.executors.get("codex_bin") or "codex", "exec", "--cd", str(cfg.root), "-o", str(last_path), "--json"]
     argv += list(cfg.executors.get("extra_args") or [])
-    if cfg.executors.get("model"):
-        argv += ["-m", cfg.executors["model"]]
-    if cfg.executors.get("reasoning_effort"):
-        argv += ["-c", f'model_reasoning_effort="{cfg.executors["reasoning_effort"]}"']
+    source = cfg.probes if role.startswith("probe") and (cfg.probes.get("model") or cfg.probes.get("reasoning_effort")) else cfg.executors
+    if source.get("model"):
+        argv += ["-m", source["model"]]
+    if source.get("reasoning_effort"):
+        argv += ["-c", f'model_reasoning_effort="{source["reasoning_effort"]}"']
     argv.append("-")
     return argv, env
 
@@ -1249,6 +1250,8 @@ required = ["ui", "api"]         # какие пробы нужны для вы�
 ui = {json.dumps(args.probe_ui or "", ensure_ascii=False)}            # команда UI-пробы (например, playwright-сценарий); пусто = аудитор проходит сценарий сам
 api = {json.dumps(args.probe_api or "", ensure_ascii=False)}           # команда бэкенд-пробы (например, pytest -q tests/smoke)
 accounts = []                    # отдельные аккаунты для проб; пусто = те же, по кругу
+model = ""                       # модель для проб (пусто = как у исполнителей); пробы читают много, дешёвая модель уместна
+reasoning_effort = ""
 
 [news]
 enabled = true
