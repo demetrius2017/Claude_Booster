@@ -2805,3 +2805,16 @@ def test_labelled_multi_part_candidate_keeps_only_identifiers():
     v = "DATA 4224004abc (event 9972) | Linux sha256:61e01f72aa | repo c87b13a4d7"
     assert m.norm_candidate(v) == "4224004abc/sha256:61e01f72aa/c87b13a4d7"
     assert m.norm_candidate("готово, проверено") == "готово, проверено"
+
+
+def test_card_in_release_stage_does_not_hold_a_check_place(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "ready = 1", extra_toml='[release]\nmode = "executor"\n')
+    data = {"tasks": [
+        {"id": "rel", "version": 2, "status": "ready", "candidate": "abc1234"},
+        {"id": "q1", "version": 1, "status": "open", "criterion": "видно X"},
+    ], "entries": _probe_audits("rel", "abc1234")}
+    a = mod.assess(data, cfg, state)
+    assert any(x["type"] == "dispatch" and x["task_id"] == "q1" for x in a.actions), a.violations
+    mod2, cfg2, state2 = _offline(tmp_path / "o", "ready = 1")
+    a2 = mod2.assess(data, cfg2, state2)
+    assert not any(x["type"] == "dispatch" for x in a2.actions)

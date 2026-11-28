@@ -1270,9 +1270,13 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                 continue
         dispatchable.append(t)
     # Dispatch: free slot -> first queue card, pull not push (no dispatch while the check column is full).
+    # With an automatic release a card whose probes all passed has left the check stage (it waits for or is in the
+    # release slot, which has its own limit and andon): it does not hold a check place.
+    in_release = {v["task_id"] for v in awaiting_now.values()} if auto_release else set()
+    checking = [t for t in ready if t["id"] not in in_release]
     free = min(lim_ip - len(in_progress), exec_budget)
-    if free > 0 and dispatchable and len(ready) >= lim_ready:
-        violations.append(f"Очередь ждёт ({len(dispatchable)}): колонка проверки полна ({len(ready)}/{lim_ready})")
+    if free > 0 and dispatchable and len(checking) >= lim_ready:
+        violations.append(f"Очередь ждёт ({len(dispatchable)}): колонка проверки полна ({len(checking)}/{lim_ready})")
     elif free > 0 and dispatchable and accounts_ok:
         t = dispatchable[0]
         actions.append({"type": "dispatch", "task_id": t["id"], "why": f"свободен слот ({len(in_progress)}/{lim_ip}), первая в очереди"})
@@ -1407,7 +1411,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     running_any = any(r.get("status") == "running" and r.get("role") not in {"planner", "decider"} for r in state.data["runs"].values())
     flowing_ready = [t for t in ready if t["id"] not in owner_wait]
     # Queue work counts as flow only while it can be pulled: behind a full check column it stands like everything else.
-    ready_full = len(ready) >= lim_ready
+    ready_full = len(checking) >= lim_ready
     pullable = dispatchable if not ready_full else []
     idle_minutes = None
     if in_progress or flowing_ready or pullable or running_any:
@@ -1442,14 +1446,14 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                     + (f", выпуск ждёт окна {window_waits}" if window_waits else "")
                     + (f", ждут решения по пробам {probe_waits}" if probe_waits else "")
                     + (f", предложено и ждёт паузы {len(proposed)}" if proposed else "")
-                    + (f", очередь ждёт места в проверке {len(dispatchable)} (колонка {len(ready)}/{lim_ready})" if dispatchable else ""))
+                    + (f", очередь ждёт места в проверке {len(dispatchable)} (колонка {len(checking)}/{lim_ready})" if dispatchable else ""))
     if andon_pace:
         head.append(f"АНДОН темпа: за час выпущено {released_1h} при цели {target:g}")
     # Planner: an empty line asks a one-off planner to propose next cards from the project's sources.
     min_queue = int(cfg.planner.get("min_queue") or 0)
     low_queue = min_queue > 0 and len(dispatchable) < min_queue
     planner_why = planner_gate(cfg, state, now_, idle_for, dispatchable, proposed, accounts_ok,
-                               f"{len(ready)}/{lim_ready}" if ready_full else "", low=low_queue)
+                               f"{len(checking)}/{lim_ready}" if ready_full else "", low=low_queue)
     if planner_why is None:
         if low_queue and idle_for is None:
             why = f"в очереди {len(dispatchable)} при минимуме {min_queue}"
