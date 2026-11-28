@@ -95,7 +95,8 @@ CHECK_PREFIX = ".lean_setup-check-"
 MAX_BODY = 256 * 1024
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 NEWS_MODES = ("in_release", "after_release", "draft")
-RESOURCE_KEYS = ("name", "capacity", "start_cmd", "stop_cmd", "check_cmd", "idle_stop_minutes", "hint")  # file order
+RESOURCE_KEYS = ("name", "capacity", "start_cmd", "stop_cmd", "check_cmd", "idle_stop_minutes", "hint", "cleanup_cmd",
+                 "cleanup_minutes", "retry_stop_minutes")  # file order
 
 
 class SetupError(RuntimeError):
@@ -248,7 +249,9 @@ FUNCTIONS: list[dict] = [
      "keys": ["resources"],
      "params": [{"name": "resources", "key": "resources", "type": "resources", "label": "Ресурсы",
                  "hint": "JSON-список: [{\"name\": \"proof-vm\", \"capacity\": 2, \"start_cmd\": \"…\", "
-                         "\"stop_cmd\": \"…\", \"check_cmd\": \"…\", \"idle_stop_minutes\": 10, \"hint\": \"что запускать через слот\"}]"}]},
+                         "\"stop_cmd\": \"…\", \"check_cmd\": \"…\", \"idle_stop_minutes\": 10, \"hint\": \"что запускать через слот\"}]. "
+                         "Необязательно: \"cleanup_cmd\" — очистка остатков умерших запусков (контейнеры с меткой lean.project=$LEAN_PROJECT_ID, "
+                         "чей lean.run не из $LEAN_LIVE_RUNS), не чаще \"cleanup_minutes\" (10); \"retry_stop_minutes\" (10) — повтор неудавшегося stop_cmd"}]},
     # 4 holds and decisions
     {"id": "parking", "station": "holds", "title": "Парковка удержаний",
      "explain": "Карточка, ждущая человека, уходит на удержание с вопросом и не держит место в работе.",

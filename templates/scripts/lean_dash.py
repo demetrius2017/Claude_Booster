@@ -367,7 +367,7 @@ def build_snapshot(lean, cfg, state, data: dict | None, history: list[dict], now
                                                   "released_24h", "released_7d", "lead_hours_median", "idle_minutes",
                                                   "closed_by_kind_24h", "closed_no_release_24h", "strategist",
                                                   "strategy_waits_in", "strategy_waits_release", "strategy_rejected_24h",
-                                                  "strategy_rewritten_24h", "strategy_blocked_releases_24h")},
+                                                  "strategy_rewritten_24h", "strategy_blocked_releases_24h", "strategy_reworked_24h")},
         "last_tick": {"at": last_tick.get("at"), "actions": list(last_tick.get("actions") or [])[:8],
                       "violations": list(last_tick.get("violations") or [])[:12]},
         "violations": list(a.violations)[:20],

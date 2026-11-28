@@ -30,11 +30,14 @@ starts with a small brief generated from the card, so no long-lived context
 accumulates. With ``[strategy] enabled`` (opt-in) a one-off strategist filters the line by the project's mission,
 vision and strategy (``strategy.path``): an open card is dispatched only with ``strategy_verdict`` for its current
 criterion (accept / rewrite of the criterion / reject to deferred or done), and a change is released only with
-``strategy_release = ok`` for its candidate and news (block = hold to the owner); ``strategy-audit`` reviews released
+``strategy_release = ok`` for its candidate and news (the first block returns the card to work with the why, a
+second one is a hold to the owner); ``strategy-audit`` reviews released
 cards into the journal note ``lean-strategy`` without changing them. With ``[[resources]]`` (opt-in) heavy shared
 things (a VM, a stand) get places: agents run heavy commands through ``lean.py slot <name> -- cmd`` (FIFO wait,
 capacity places, start on demand once), and the technologist closes a resource nobody holds after
-``idle_stop_minutes`` (``lean.py stop`` closes idle ones at once).
+``idle_stop_minutes`` (a failed stop is retried after ``retry_stop_minutes``; ``lean.py stop`` closes idle ones at
+once); an optional ``cleanup_cmd`` removes what dead runs left behind (``LEAN_LIVE_RUNS``; workers label their
+containers ``lean.project=$LEAN_PROJECT_ID`` + ``lean.run=$LEAN_RUN_ID``; a cleanup touches only its own project's).
 
 Contract
 --------
@@ -86,7 +89,8 @@ ENV / Files
 Reads: XDG_STATE_HOME (state root, default ~/.local/state), CODEX_HOME (default
 account when none configured), LEAN_LAUNCH_AGENTS (LaunchAgents dir override for
 tests). Exports to workers: CODEX_HOME (rotated account), LEAN_ACCOUNT,
-LEAN_BRIEF, LEAN_LAST, LEAN_RUN_DIR, LEAN_BOARD_URL, LEAN_PROJECT_ROOT, LEAN_ROLE;
+LEAN_BRIEF, LEAN_LAST, LEAN_RUN_DIR, LEAN_RUN_ID (run id = runs/<id>), LEAN_PROJECT_ID (Config.slug: run ids are
+unique per project only), LEAN_BOARD_URL, LEAN_PROJECT_ROOT, LEAN_ROLE;
 to the news publisher (one call per tick for every card due): LEAN_TASK_ID (first), LEAN_TASK_IDS
 (space-separated), LEAN_NEWS_DRAFT (first file), LEAN_NEWS_FILES (newline-separated), LEAN_CANDIDATE; to
 release.base_cmd: LEAN_PROJECT_ROOT, LEAN_BOARD_URL (stdout = production version); release.precheck_cmd and
@@ -99,8 +103,9 @@ Files: ``<project>/.claude/lean.toml``; state under
 ``$XDG_STATE_HOME/claude-booster/lean/<sha256(project)>`` (state.json,
 events.jsonl, lock, runs/<id>/{brief.md,stdout.log,last.md}, resources/<name>/{slot-<i>.lock, queue/<n>-<pid>.ticket,
 queue.lock, queue.seq, lifecycle.lock, activity, up, stop.json}); slot exports LEAN_RESOURCE, LEAN_RESOURCE_SLOT to
-the command and runs start_cmd / check_cmd with its own environment, the technologist runs check_cmd / stop_cmd with
-the minimal worker environment plus LEAN_RESOURCE, LEAN_PROJECT_ROOT;
+the command and runs start_cmd / check_cmd with its own environment, the technologist runs check_cmd / stop_cmd /
+cleanup_cmd with the minimal worker environment plus LEAN_RESOURCE, LEAN_PROJECT_ROOT, LEAN_PROJECT_ID (cleanup_cmd also LEAN_LIVE_RUNS:
+space-separated ids of running lean runs);
 ``<project>/outputs/lean/{status.md,asks.md,agents.md,<task>/...}``; watched sessions are read (tail only) from
 ``<codex home>/sessions/*/*/*/rollout-*-<uuid>.jsonl``;
 ``~/Library/LaunchAgents/local.claude-booster.lean.<slug>*.plist``;
@@ -752,6 +757,20 @@ def norm_candidate(value: str) -> str:
     return "/".join(dict.fromkeys(ids)) if ids else v
 
 
+# Text limits of lean's own journal notes: the strictest board in use (an external board refuses body > 500 with
+# HTTP 400 «Поле body: максимум 500 символов»); the built-in board allows more. Details belong in evidence files.
+NOTE_LIMITS = {"body": 500, "result": 600, "next": 320, "timing": 160}
+
+
+def note_fields(fields: dict) -> dict:
+    """A copy of journal note fields with the text fields clipped to NOTE_LIMITS (other fields as they are)."""
+    out = dict(fields)
+    for key, limit in NOTE_LIMITS.items():
+        if isinstance(out.get(key), str):
+            out[key] = clip(out[key], limit)
+    return out
+
+
 class Board:
     def __init__(self, url: str, actor: str, timeout: float = 20.0):
         self.url = url
@@ -784,6 +803,8 @@ class Board:
             raise
 
     def write(self, kind: str, key: str, fields: dict, version: int | None = None, actor: str | None = None) -> dict:
+        if kind == "journal":
+            fields = note_fields(fields)
         payload = {"kind": kind, "id": key, "fields": fields, "actor": actor or self.actor}
         if version is not None:
             payload["version"] = version
@@ -1299,10 +1320,36 @@ def strategy_rejected(t: dict) -> bool:
         and not any(str(t.get(k) or "").strip() for k in ("released_at", *RELEASE_PROOF_FIELDS))
 
 
+def strategy_rework_due(cfg: Config, state: State, tid: str, cand: str = "") -> bool:
+    """A strategist block returns the card to work instead of the owner once per card: no earlier rework of this card
+    (state["returns"] strategy-rework:<id>:<candidate>) and returns left (limits.max_returns, shared with probe FAILs).
+    Never for a card a release train returned on a combined version (releases[<id>:<cand>]["recombined"]): that version
+    carries its mates' changes too, a rework would leave them waiting on a version nobody can ship — the owner decides."""
+    rel = (state.data.get("releases") or {}).get(f"{tid}:{cand}") if cand else None
+    if isinstance(rel, dict) and rel.get("recombined"):
+        return False
+    if any(str(k).startswith(f"strategy-rework:{tid}:") for k in state.data["returns"]):
+        return False
+    d = state.data["dispatched"].get(tid) if isinstance(state.data["dispatched"].get(tid), dict) else {}
+    return int(d.get("returns", 0)) < int(cfg.limits["max_returns"])
+
+
+def strategy_rework_section(t: dict) -> str:
+    """Executor brief section of a card the strategist sent back: its why is the rework instruction ("" otherwise)."""
+    if str(t.get("strategy_release") or "").strip().lower() != "block":
+        return ""
+    cand = str(t.get("strategy_release_candidate") or "").strip()
+    why = clip(collapse(t.get("strategy_release_why")) or "противоречит стратегии", 320)
+    return (f"## Доработка по стратегии\nСтратег остановил выпуск {cand or 'прошлой версии'}: {why}\n"
+            "Это и есть задание доработки: исправь итог и (или) новость так, чтобы они соответствовали миссии, видению и "
+            "стратегии проекта, собери новую версию (новый candidate) и верни карточку в ready. Повторная остановка стратегом "
+            "уйдёт владельцу.\n\n")
+
+
 def strategy_counts(state: State, now_: datetime) -> dict:
-    """{reject, rewrite, block} in the last 24 h from state["strategy_log"]."""
+    """{reject, rewrite, block, rework} in the last 24 h from state["strategy_log"]."""
     log = state.data.get("strategy_log") if isinstance(state.data.get("strategy_log"), list) else []
-    out = {"reject": 0, "rewrite": 0, "block": 0}
+    out = {"reject": 0, "rewrite": 0, "block": 0, "rework": 0}
     for e in log:
         at = parse_ts(e.get("at")) if isinstance(e, dict) else None
         if at is not None and now_ - at <= timedelta(hours=24) and e.get("what") in out:
@@ -1474,8 +1521,10 @@ def _kill_shell_group(proc: subprocess.Popen) -> None:
 # create files. Absent [[resources]] = none of this runs.
 
 RESOURCE_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,40}")
-RESOURCE_KEYS = ("name", "capacity", "start_cmd", "stop_cmd", "check_cmd", "idle_stop_minutes", "hint")
-RESOURCE_DEFAULTS = {"capacity": 1, "start_cmd": "", "stop_cmd": "", "check_cmd": "", "idle_stop_minutes": 10, "hint": ""}
+RESOURCE_KEYS = ("name", "capacity", "start_cmd", "stop_cmd", "check_cmd", "idle_stop_minutes", "hint", "cleanup_cmd",
+                 "cleanup_minutes", "retry_stop_minutes")
+RESOURCE_DEFAULTS = {"capacity": 1, "start_cmd": "", "stop_cmd": "", "check_cmd": "", "idle_stop_minutes": 10, "hint": "",
+                     "cleanup_cmd": "", "cleanup_minutes": 10, "retry_stop_minutes": 10}
 RESOURCE_HINT_CHARS = 200
 RESOURCE_CAPACITY_MAX = 16
 SLOT_TIMEOUT_MINUTES = 60          # default --timeout of the wait for a place
@@ -1488,14 +1537,17 @@ SLOT_KILL_AFTER = 3                # the third forwarded signal becomes SIGKILL 
 RESOURCE_CHECK_TIMEOUT = 30        # seconds for check_cmd
 RESOURCE_START_TIMEOUT = 900       # seconds for start_cmd
 RESOURCE_STOP_TIMEOUT = 300        # seconds for stop_cmd
+RESOURCE_CLEANUP_TIMEOUT = 120     # seconds for cleanup_cmd (it runs inside the technologist's tick)
 
 
 def load_resources(value: Any) -> list:
-    """[[resources]]: [{name, capacity, start_cmd, stop_cmd, check_cmd, idle_stop_minutes, hint}] with defaults.
+    """[[resources]]: [{name, capacity, start_cmd, stop_cmd, check_cmd, idle_stop_minutes, hint, cleanup_cmd,
+    cleanup_minutes, retry_stop_minutes}] with defaults.
 
     Refuses (code 2) a non-list, an entry that is not a table, unknown keys, a name outside [A-Za-z0-9_-]{1,40} (it
     is a directory name), a duplicate name, capacity outside 1..16, commands and hint that are not strings, a hint
-    longer than 200 characters and idle_stop_minutes that is not a finite number >= 0. Absent = [] (no resources)."""
+    longer than 200 characters and idle_stop_minutes / cleanup_minutes / retry_stop_minutes that are not finite numbers
+    >= 0. Absent = [] (no resources)."""
     if value is None:
         return []
     if not isinstance(value, list) or not all(isinstance(x, dict) for x in value):
@@ -1515,15 +1567,16 @@ def load_resources(value: Any) -> list:
         cap = r["capacity"]
         if type(cap) is not int or not 1 <= cap <= RESOURCE_CAPACITY_MAX:
             raise LeanError(f"resources.{name}.capacity должен быть целым числом от 1 до {RESOURCE_CAPACITY_MAX}, сейчас {cap!r}", 2)
-        for key in ("start_cmd", "stop_cmd", "check_cmd", "hint"):
+        for key in ("start_cmd", "stop_cmd", "check_cmd", "cleanup_cmd", "hint"):
             if not isinstance(r[key], str):
                 raise LeanError(f"resources.{name}.{key} должен быть строкой, сейчас {r[key]!r}", 2)
             r[key] = r[key].strip()
         if len(r["hint"]) > RESOURCE_HINT_CHARS or "\n" in r["hint"]:
             raise LeanError(f"resources.{name}.hint: одна строка до {RESOURCE_HINT_CHARS} знаков", 2)
-        idle = r["idle_stop_minutes"]
-        if isinstance(idle, bool) or not isinstance(idle, (int, float)) or not math.isfinite(idle) or idle < 0:
-            raise LeanError(f"resources.{name}.idle_stop_minutes должен быть числом от 0, сейчас {idle!r}", 2)
+        for key in ("idle_stop_minutes", "cleanup_minutes", "retry_stop_minutes"):
+            x = r[key]
+            if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) or x < 0:
+                raise LeanError(f"resources.{name}.{key} должен быть числом от 0, сейчас {x!r}", 2)
         out.append(r)
     return out
 
@@ -1655,7 +1708,7 @@ def append_event(cfg: Config, kind: str, **payload) -> None:
 def resource_env(cfg: Config, r: dict, base: dict | None = None) -> dict:
     env = dict(base) if base is not None else {k: v for k, v in os.environ.items()
                                                if k in MIN_ENV or k in set(cfg.executors.get("pass_env") or [])}
-    env.update({"LEAN_RESOURCE": r["name"], "LEAN_PROJECT_ROOT": str(cfg.root)})
+    env.update({"LEAN_RESOURCE": r["name"], "LEAN_PROJECT_ROOT": str(cfg.root), "LEAN_PROJECT_ID": cfg.slug})
     return env
 
 
@@ -1978,8 +2031,8 @@ def _close_if_line_stopped(cfg: Config, r: dict, d: Path) -> None:
 def close_idle_resource(cfg: Config, r: dict, rec: dict, now_: datetime, force: bool = False, by: str = "technologist",
                         log=None) -> dict:
     """Close one resource when nobody holds or waits for it: after ``idle_stop_minutes`` of idle (technologist), or
-    at once (``force``: lean.py stop). One stop attempt per idle period (stop.json "for" = the period start; a new
-    acquire or release starts a new period); never while a place is held (re-checked under the lifecycle lock, which a
+    at once (``force``: lean.py stop). One successful stop per idle period (stop.json "for" = the period start; a new
+    acquire or release starts a new period), a failed one retried after ``retry_stop_minutes``; never while a place is held (re-checked under the lifecycle lock, which a
     starting slot also takes). ``rec`` is the caller's memory of this resource (state.json for the technologist): it
     gets idle_seen, up, held, queue. Returns {"action": "" | "stopped" | "stop_failed", ...}."""
     name = r["name"]
@@ -2001,7 +2054,11 @@ def close_idle_resource(cfg: Config, r: dict, rec: dict, now_: datetime, force: 
     period = start.isoformat(timespec="microseconds")
     stop = _read_json_file(d / "stop.json")
     if stop.get("for") == period and not force:
-        return out  # this idle period already had its one attempt: no check_cmd until new activity
+        # This idle period already had its attempt. A successful one is final until new activity; a failed one
+        # (non-zero or a timeout) is retried every retry_stop_minutes, never left up for good.
+        last = parse_ts(stop.get("at"))
+        if stop.get("rc") == 0 or (last is not None and (now_ - last).total_seconds() < float(r["retry_stop_minutes"]) * 60):
+            return out
     up = resource_up(cfg, r, d)
     rec["up"] = up
     due = force or (now_ - start).total_seconds() >= float(r["idle_stop_minutes"]) * 60
@@ -2024,12 +2081,38 @@ def close_idle_resource(cfg: Config, r: dict, rec: dict, now_: datetime, force: 
         if rc == 0:
             _mark_up(d, False)
             rec["up"] = False
-        payload = {"resource": name, "rc": rc, "error": err, "idle_minutes": idle_min, "by": by}
+        payload = {"resource": name, "rc": rc, "error": err, "idle_minutes": idle_min, "by": by,
+                   **({"retry": True} if stop.get("for") == period else {})}
         (log or (lambda kind, **p: append_event(cfg, kind, **p)))("resource_stop", **payload)
         out.update(action="stopped" if rc == 0 else "stop_failed", rc=rc, error=err)
         return out
     finally:
         _unlock(lk)
+
+
+def live_run_ids(state: State) -> list[str]:
+    """Ids of lean runs alive now (state["runs"] with status running): LEAN_RUN_ID values a cleanup must keep."""
+    return sorted(k for k, r in state.data["runs"].items() if isinstance(r, dict) and r.get("status") == "running")
+
+
+def cleanup_resource(cfg: Config, r: dict, rec: dict, now_: datetime, live: list[str], log) -> dict:
+    """The resource's cleanup_cmd (removes what dead runs left behind, e.g. containers labelled
+    lean.project=$LEAN_PROJECT_ID whose lean.run is not in LEAN_LIVE_RUNS: run ids are unique per project only), at most once per cleanup_minutes (rec["cleanup_at"], failures included), not while the
+    resource is known to be closed. Env: the minimal worker environment, LEAN_RESOURCE, LEAN_PROJECT_ROOT, LEAN_PROJECT_ID,
+    LEAN_LIVE_RUNS (space-separated running run ids). Event resource_cleanup. {} when it did not run."""
+    if not r["cleanup_cmd"] or rec.get("up") is False:
+        return {}
+    last = parse_ts(rec.get("cleanup_at"))
+    if last is not None and (now_ - last).total_seconds() < float(r["cleanup_minutes"]) * 60:
+        return {}
+    rec["cleanup_at"] = iso(now_)
+    env = resource_env(cfg, r)
+    env["LEAN_LIVE_RUNS"] = " ".join(live)
+    rc, _o, err = run_shell(r["cleanup_cmd"], cfg.root, env, RESOURCE_CLEANUP_TIMEOUT)
+    rec["cleanup_rc"] = rc
+    payload = {"resource": r["name"], "rc": rc, "error": err, "live_runs": len(live)}
+    log("resource_cleanup", **payload)
+    return payload
 
 
 def resources_tick(cfg: Config, state: State, now_: datetime | None = None) -> list[dict]:
@@ -2046,6 +2129,10 @@ def resources_tick(cfg: Config, state: State, now_: datetime | None = None) -> l
         rec = book.setdefault(r["name"], {})
         try:
             if cfg.enforced("resources"):
+                try:  # first the leftovers of dead runs, then the idle check (a cleaned resource may be idle now)
+                    cleanup_resource(cfg, r, rec, now_, live_run_ids(state), state.event)
+                except Exception as error:  # noqa: BLE001 - a broken cleanup must not keep the resource up
+                    state.event("error", what="resource-cleanup", resource=r["name"], error=f"{type(error).__name__}: {error}")
                 res = close_idle_resource(cfg, r, rec, now_, log=state.event)
             else:
                 d = resource_dir(cfg, r["name"])
@@ -2150,7 +2237,9 @@ def resources_block(cfg: Config) -> str:
                      f"сам и закроется после простоя. Мест {r['capacity']}: при занятых команда ждёт очереди.")
     return ("## Общие ресурсы\n" + "\n".join(lines) + f"\nКод выхода — код твоей команды; {SLOT_TIMEOUT_CODE} — не "
             f"дождался места (--timeout МИН, по умолчанию {SLOT_TIMEOUT_MINUTES}), {SLOT_ERROR_CODE} — ошибка слота "
-            "(причина в stderr). Ресурс напрямую, мимо слота, не запускай и не останавливай.\n")
+            "(причина в stderr). Ресурс напрямую, мимо слота, не запускай и не останавливай. Контейнеры, которые "
+            "запускаешь, помечай `--label lean.project=$LEAN_PROJECT_ID --label lean.run=$LEAN_RUN_ID` и удали их сам до завершения работы (оставленные "
+            "умершим запуском уберёт очистка ресурса).\n")
 
 
 def production_base(cfg: Config, tasks: list, state: State | None = None, bad: set | None = None) -> dict:
@@ -2674,6 +2763,20 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                 violations.append(f"{t['id']}: стратег остановил выпуск {cand}: {clip(t.get('strategy_release_why') or '?', 160)} — "
                                   "решает владелец (выпустить всё же: strategy_release = ok и пустой strategy_release_fp; "
                                   "иначе исправить итог или новость)")
+                hkey = f"strategy-block-hold:{t['id']}:{cand}"
+                if f"strategy-rework:{t['id']}:{cand}" in state.data["returns"] and hkey not in state.data["returns"]:
+                    # Sent back for rework and ready again on the same version and news: the strategist's block stands
+                    # and the line has no second rework — the owner decides (a hold, not a silent wait in the column).
+                    why_b = clip(t.get("strategy_release_why") or "противоречит стратегии", 240)
+                    actions.append({"type": "strategy_hold", "task_id": t["id"], "key": hkey, "candidate": cand,
+                                    "why": f"после доработки по стратегии снова готово на той же версии {cand}",
+                                    "fields": {"status": "hold", "blocker_owner": strategy_owner(cfg), "hold_resolution": "mixed",
+                                               "due": iso(now_ + timedelta(days=1)), "escalated_to_owner": "yes",
+                                               "escalation_reason": clip("Стратег остановил выпуск: " + why_b, 320),
+                                               "blocker": clip(f"Конвейер: стратег остановил выпуск {cand}: {why_b}. Карточку вернули на "
+                                                               "доработку, но она снова готова на той же версии и новости. Решить: исправить "
+                                                               "итог или новость и вернуть в работу (open), выпустить всё же (strategy_release "
+                                                               "= ok, пустой strategy_release_fp, статус ready) или снять карточку.", 500)}})
                 continue
             if sr == "broken":
                 rec["strategy"] = "документ стратегии не читается"
@@ -3375,7 +3478,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                     "strategy_wait_ids": [t["id"] for t in strat_wait][:20],
                     "strategy_waits_release": sum(1 for x in awaiting_now.values() if x.get("strategy") == "ждёт сверки со стратегией"),
                     "strategy_rejected_24h": sc["reject"], "strategy_rewritten_24h": sc["rewrite"],
-                    "strategy_blocked_releases_24h": sc["block"]})
+                    "strategy_blocked_releases_24h": sc["block"], "strategy_reworked_24h": sc["rework"]})
     return Assessment(tasks, in_progress, ready, holds, holds_unparked, deferred, queue, asks, violations, actions,
                       probes_by_task, fails, metrics, ask_groups, awaiting, proposed, bad_releases, news_due)
 
@@ -3570,6 +3673,13 @@ def kind_route_line(cfg: Config) -> str:
             "новости.")
 
 
+def criterion_scope_line() -> str:
+    """One rule every card-writing brief shares: a card's criterion covers only this card's change."""
+    return ("Критерий — только об изменении этой карточки: общие для любого выпуска проверки (лента новостей и объявления, "
+            "маршруты шлюза и nginx, вход, стандартный smoke) — дело шага выпуска; точный образ или коммит в критерии не "
+            "закрепляй — версия живёт в поле candidate (закреплённая устаревает с каждым соседним выпуском).")
+
+
 def executor_steps(cfg: Config, t: dict) -> str:
     """The executor's "Что сделать" for the card's kind: the change route (code → probes → release) or the result
     route of check / doc / ops (result → one verification → done)."""
@@ -3581,7 +3691,7 @@ def executor_steps(cfg: Config, t: dict) -> str:
 Маршрут: результат → одна независимая проверка результата → готово. Выпуска, проб UI/API и новости нет; конвейер закроет карточку сам после PASS проверки.
 
 ## Что сделать
-1. Прочитай критерий карточки и её доказательства (только их). Сформулируй в одном абзаце, какой результат нужен и как его проверить на конкретном артефакте.
+1. Прочитай критерий карточки и её доказательства (только их). Сформулируй в одном абзаце, какой результат нужен и как его проверить на конкретном артефакте. {criterion_scope_line()}
 2. {KIND_WORK_STEP[kind].format(id=tid)} Квитанции — в outputs/lean/{tid}/.
 3. candidate — один идентификатор результата без пробелов: коммит документа, id квитанции или sha256 файла квитанции. После каждой переделки — новый.
 4. Запиши на доску: status "ready", candidate, {f} "{kind}", result (итог против критерия), evidence (пути квитанций), next (что сверить проверяющему). Продукт не меняй: если для критерия нужно изменение, которое надо выпустить, — это карточка {f} = change; опиши её в next. Проверка результата вернула FAIL «это изменение» — поставь {f} = change и веди карточку по маршруту изменения: пробы, выпуск, новость.
@@ -3590,6 +3700,7 @@ def executor_steps(cfg: Config, t: dict) -> str:
     return f"""## Что сделать
 1. Прочитай критерий карточки и её доказательства (только их). Сформулируй в одном абзаце, что изменится для пользователя и как это проверить на конкретном примере.
 1a. {kind_route_line(cfg)} У карточки {"вид не задан — это изменение" if not str(t.get(f) or "").strip() else "вид change"}. Если работа оказалась проверкой, документом или операцией без изменения для выпуска — запиши {f} (check, doc или ops) и иди по маршруту этого вида: ready с candidate = идентификатор результата (квитанция или коммит документа), result и evidence; конвейер запустит одну проверку результата вместо проб и выпуска.
+1b. {criterion_scope_line()} Если критерий требует чужой общей проверки или точной версии — не подгоняй работу под это: проверь своё изменение, а в next отметь, какую часть критерия оставил шагу выпуска.
 2. Сделай изменение в коде/данных проекта по правилам репозитория (AGENTS.md проекта). Собери точную версию: коммит, образ или сборку. Это поле candidate.
 3. Проверь сам затронутый сценарий на точной версии и сохрани квитанцию с кодом выхода в outputs/lean/{tid}/.
 {news_step(cfg, t)}{precheck_step(cfg, t)}4. Запиши на доску: status "ready", candidate, base,{" precheck_candidate," if cfg.release.get("precheck_cmd") else ""} result (что сделано и как проверено), evidence (пути квитанций), next (что проверить пробам). Независимые пробы UI и бэкенда запустит конвейер, не ты.
@@ -3608,7 +3719,7 @@ def brief_executor(cfg: Config, t: dict, actor: str, base: dict | None = None) -
 ## Основа
 {base_line(base)} Начинай от неё: ветка, сборка или образ поверх рабочей версии. Начал от другой точки — запиши причину в lean_note. Версию, от которой начал, запиши в поле base карточки.
 
-## Время
+{strategy_rework_section(t)}## Время
 Лимит запуска {cfg.limits['max_minutes']} мин. Если {cfg.limits['stall_minutes']} мин нет ни записи на доску, ни вывода, запуск снимается. Записывай промежуточный итог в поле timing карточки при долгих шагах.
 
 {executor_steps(cfg, t)}
@@ -3940,6 +4051,7 @@ def brief_decider(cfg: Config, cards: list, asks_by_id: dict, actor: str) -> str
 2. Спорное или дорогое при ошибке — консилиум, если среда его даёт (например, /consilium или 2-3 независимых мнения разных моделей); решение по большинству, с доводами.
 3. Решение пиши в карточку: decision (до 600: что решено и почему), decided_by "{actor}", decided_at (ISO сейчас, с зоной), и переведи карточку в статус, который следует из решения: open — работа исполнителю (обнови criterion/next, blocker опиши как снятый); ready — только повтор выпуска той же версии после сбоя выпуска, когда причина сбоя устранена (не больше одного раза на версию, иначе эскалируй); done — задача больше не нужна и выпускать нечего. Статус released не ставь никогда и поля выпуска (released_at, release_evidence, release_receipt, release_candidate) не пиши: выпуск делает только шаг выпуска конвейера, released без выпуска — ложь на доске. Вопрос о критерии — заполни criterion.
 3a. Переводя карточку в open или переписывая её критерий, задай вид работы. {kind_route_line(cfg)} Проверку, документ или операцию не отправляй на выпуск: для них ready и done без выпуска — штатный путь.
+3b. Переписывая критерий: {criterion_scope_line()}
 4. Эскалация владельцу — только: {"; ".join(ESCALATE_ONLY)}; или не уверен, а консилиума нет. Запиши escalated_to_owner "yes" и escalation_reason (до 320), статус не меняй.
 5. Каждая карточка пакета получает либо решение, либо эскалацию. Не придумывай фактов: нет данных — эскалируй.
 
@@ -4004,7 +4116,7 @@ def brief_strategist(cfg: Config, doc: dict, cards: list, releases: list, base: 
 {chr(10).join(sections)}
 
 ## Как судить
-1. Вход. accept — карточка ведёт к шагу видения (назови его в why). rewrite — цель верная, но критерий ведёт не туда по документу (например, оставляет решение человеку там, где по стратегии его должен делать продукт): дай новый criterion до 320 знаков — что изменится для пользователя и как это проверить; карточка будет принята с ним. reject — работа противоречит миссии или стратегии или не ведёт ни к одному шагу видения: close "deferred" (отложить, может пригодиться) или "done" (не нужна); если автору нужно что-то уточнить — question до 240.
+1. Вход. accept — карточка ведёт к шагу видения (назови его в why). rewrite — цель верная, но критерий ведёт не туда по документу (например, оставляет решение человеку там, где по стратегии его должен делать продукт): дай новый criterion до 320 знаков — что изменится для пользователя и как это проверить; карточка будет принята с ним. rewrite и тогда, когда в критерии чужие общие проверки любого выпуска (лента новостей и объявления, маршруты шлюза и nginx, вход в систему, стандартный smoke) или закреплены точный образ или коммит: убери их из критерия — общие проверки делает шаг выпуска, версия живёт в поле candidate. reject — работа противоречит миссии или стратегии или не ведёт ни к одному шагу видения: close "deferred" (отложить, может пригодиться) или "done" (не нужна); если автору нужно что-то уточнить — question до 240.
 2. Выход. ok — итог (result, изменения версии) соответствует миссии, видению и стратегии, а новость понятна пользователю: что изменилось для него — по меркам документа (например, «продукт делает сам»), без внутренних терминов и без чуши. block — итог или новость идут против стратегии (например, новость «добавили ручное подтверждение инженером», когда стратегия — чтобы продукт решал сам), или новость непонятна; в why — что именно не так и что исправить.
 3. Не придумывай фактов: нет данных — reject на входе с вопросом или block на выходе с причиной. Каждая карточка пакета получает вердикт.
 
@@ -4107,7 +4219,7 @@ def worker_answer(run_dir: Path, keys: tuple = ("cards", "releases", "findings")
 
 
 PLAN_CARDS_LIMIT = 40          # existing cards listed in the planner brief (the rest are counted)
-PLAN_CARDS_CHARS = 2200
+PLAN_CARDS_CHARS = 1800      # room for the rules: the brief stays under ~6000 characters
 
 
 def brief_planner(cfg: Config, data: dict, a: Assessment, actor: str, low: bool = False) -> str:
@@ -4154,6 +4266,7 @@ def brief_planner(cfg: Config, data: dict, a: Assessment, actor: str, low: bool 
 
 ## Правила
 1. Каждая карточка — POST {cfg.url}/api/workspace с JSON {{"kind":"task","id":"<новый латинский id>","actor":"{actor}","version":0,"fields":{{"title":"<ясное название>","status":"open","priority":"P1|P2|P3","workstream":"<если очевидно>","criterion":"<до 320: что изменится для пользователя и как проверить>","{kind_field(cfg)}":"change|check|doc|ops","tags":["{tag}"],"proposed_by":"{actor}","proposed_at":"{stamp}"}}}}. proposed_at — ровно эта строка; version 0 — только создание; занятый id возьми другой.
+1a. {criterion_scope_line()}
 2. Не больше {pl.get('max_cards', 2)} карточек: лишние конвейер не выдаст и отдаст владельцу. Не дублируй смысл существующих карточек и не меняй другие карточки.
 2a. Не всё идёт к выпуску: задай {kind_field(cfg)} каждой карточке — change (изменение к выпуску), check (проверка, репетиция, замер), doc (документ, исследование), ops (операция по процедуре проекта); check/doc/ops закрывает одна проверка результата, без выпуска.
 3. Предлагай шаги, которые исполнитель доводит до результата сам (изменение — до выпуска), примерно за 45 минут, без внешних данных, ответов людей, денег владельца и реальных заявок. Большую или зависимую от людей работу режь: возьми часть, которую можно выпустить сейчас и которая видна пользователю; остаток не предлагай. Работа, которой нужны люди или деньги, — вопрос в заметке lean-plan, не карточка.
@@ -4188,7 +4301,9 @@ def worker_argv(cfg: Config, role: str, brief_path: Path, last_path: Path, run_d
     allowed = set(MIN_ENV) | set(cfg.executors.get("pass_env") or [])
     env = {k: v for k, v in os.environ.items() if k in allowed or k.startswith("LEAN_")}
     env.update({"LEAN_BRIEF": str(brief_path), "LEAN_LAST": str(last_path), "LEAN_RUN_DIR": str(run_dir),
-                "LEAN_BOARD_URL": cfg.url, "LEAN_PROJECT_ROOT": str(cfg.root), "LEAN_ROLE": role})
+                "LEAN_BOARD_URL": cfg.url, "LEAN_PROJECT_ROOT": str(cfg.root), "LEAN_ROLE": role,
+                "LEAN_RUN_ID": run_dir.name,  # = the state["runs"] key: labels of what the run starts (lean.run=<id>)
+                "LEAN_PROJECT_ID": cfg.slug})  # run ids are unique only per project: lean.project=<id> scopes a cleanup
     if role == "release" and cfg.release["mode"] == "cmd":
         # The project's release command, run by a shell that records its exit code: reap() has no wait status.
         # The brief path at the end of the line is the identity alive() checks against pid reuse.
@@ -5490,8 +5605,9 @@ def strategy_log(state: State, tid: str, what: str, why: str = "") -> None:
 def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, data: dict) -> str:
     """Apply a strategist run's JSON answer to the board through lean's own writes, each at the card's current version.
     Input (r["batch"] = {id: strategy_crit at spawn}): accept / rewrite (new criterion, then accepted) / reject
-    (deferred = yes, or done + release_skip). Output (r["releases"] = {id: {candidate, fp}}): ok / block (hold to the
-    owner, escalated). A card whose criterion, status, candidate or news changed since the spawn is skipped (checked
+    (deferred = yes, or done + release_skip). Output (r["releases"] = {id: {candidate, fp}}): ok / block. The first
+    block on a card goes back to work (status open, the why in next and in the executor brief; strategy_rework_due);
+    a second block, or a block with the returns exhausted, is a hold to the owner, escalated. A card whose criterion, status, candidate or news changed since the spawn is skipped (checked
     again later); a card without a verdict counts one try (state["strategy_tries"]); a quota-hit run counts none."""
     batch = r.get("batch") if isinstance(r.get("batch"), dict) else {}
     rels = r.get("releases") if isinstance(r.get("releases"), dict) else {}
@@ -5503,7 +5619,7 @@ def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dic
     by_rel = {str(x.get("id")): x for x in answer_items(answer, "releases")}
     enforce = cfg.enforced("strategy")
     crit_field = cfg.raw["board"]["criterion_fields"][0]
-    done = {"accept": [], "rewrite": [], "reject": [], "ok": [], "block": []}
+    done = {"accept": [], "rewrite": [], "reject": [], "ok": [], "block": [], "rework": []}
     missing, changed, failed = [], [], []
 
     def write(t: dict, fields: dict) -> bool:
@@ -5583,7 +5699,15 @@ def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dic
             continue
         fields = {"strategy_release": verdict, "strategy_release_why": why or ("соответствует стратегии" if verdict == "ok" else "противоречит стратегии"),
                   "strategy_release_candidate": cand, "strategy_release_fp": fp, "strategy_release_at": iso()}
-        if verdict == "block":
+        rework = verdict == "block" and strategy_rework_due(cfg, state, tid, cand)
+        if rework:
+            # The first block on a card is work, not a question: the strategist already said what to fix. Back to the
+            # queue (status open, like fix_candidate), the why as the rework instruction; once per card.
+            fields.update({"status": "open", "next": clip("Доработать по стратегии: " + fields["strategy_release_why"], 320),
+                           "lean_note": clip(f"Конвейер: стратег остановил выпуск {cand} — карточка возвращена на доработку: "
+                                             + fields["strategy_release_why"], 320),
+                           **stale_release_fields(t)})
+        elif verdict == "block":
             fields.update({"status": "hold", "blocker_owner": owner, "hold_resolution": "mixed", "escalated_to_owner": "yes",
                            "due": iso(now() + timedelta(days=1)),
                            "escalation_reason": clip("Стратег остановил выпуск: " + fields["strategy_release_why"], 320),
@@ -5592,15 +5716,25 @@ def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dic
                                            "strategy_release_fp, статус ready) или снять карточку.", 500)})
         if write(t, fields):
             tries.pop(key, None)
+            if rework:
+                state.data["returns"][f"strategy-rework:{tid}:{cand}"] = iso()
+                prev = state.data["dispatched"].get(tid) if isinstance(state.data["dispatched"].get(tid), dict) else {}
+                state.data["dispatched"][tid] = {"retries": 0, "at": iso(), "returned": "strategy",
+                                                 "returns": int(prev.get("returns", 0)) + 1}
+                done["rework"].append(tid)
+                strategy_log(state, tid, "rework", why)
+                continue
             done[verdict].append(tid)
             if verdict == "block":
+                state.data["returns"][f"strategy-block-hold:{tid}:{cand}"] = iso()  # the owner already has this one
                 strategy_log(state, tid, "block", why)
     r.update({k: v for k, v in done.items()})
     parts = []
     if batch:
         parts.append(f"вход: принято {len(done['accept'])}, переписано {len(done['rewrite'])}, отклонено {len(done['reject'])}")
     if rels:
-        parts.append(f"выпуск: допущено {len(done['ok'])}, остановлено {len(done['block'])}")
+        parts.append(f"выпуск: допущено {len(done['ok'])}, остановлено {len(done['block'])}"
+                     + (f", на доработку {len(done['rework'])}" if done["rework"] else ""))
     if answer is None:
         parts.append("ответа JSON нет")
     if missing:
@@ -6218,7 +6352,8 @@ def standing_lines(cfg: Config, a: Assessment, state: State | None = None) -> li
         m = a.metrics
         out.append(f"Стратег: {m.get('strategist')} · ждут сверки: на входе {m.get('strategy_waits_in', 0)}, перед выпуском "
                    f"{m.get('strategy_waits_release', 0)} · за 24 ч отклонено {m.get('strategy_rejected_24h', 0)}, переписано "
-                   f"{m.get('strategy_rewritten_24h', 0)}, остановлено выпусков {m.get('strategy_blocked_releases_24h', 0)}")
+                   f"{m.get('strategy_rewritten_24h', 0)}, остановлено выпусков {m.get('strategy_blocked_releases_24h', 0)}, "
+                   f"на доработку {m.get('strategy_reworked_24h', 0)}")
     if news_line(cfg, a):
         out.append(news_line(cfg, a))
     if state is not None and isinstance(state.data.get("base"), dict) and state.data["base"]:
@@ -6814,6 +6949,27 @@ def news_backfill(cfg: Config, since_raw: str) -> int:
     return 0
 
 
+STRATEGY_AUDIT_BODY_CHARS = 480  # the journal body of lean-strategy: counts, top ids, the report path (boards cap body at 500)
+
+
+def strategy_audit_body(cards: list, picked: list, findings: list, report: str) -> str:
+    """Short journal body of a strategy audit (at most STRATEGY_AUDIT_BODY_CHARS): counts, the first finding ids that
+    fit, the report path. The details live in the report file, never in the note."""
+    more = f" (ещё {len(picked) - len(cards)} не вошли)" if len(picked) > len(cards) else ""
+    head = f"Просмотрено {len(cards)}{more} · противоречат стратегии {len(findings)}."
+    tail = f" Подробно: {report}"
+    ids = [clip(str(x.get("id") or "?"), 40) for x in findings]
+    room = STRATEGY_AUDIT_BODY_CHARS - len(head) - len(tail) - len(" Карточки: ")
+    shown: list = []
+    for i, x in enumerate(ids):
+        left = len(ids) - i - 1
+        if len(", ".join(shown + [x])) + (len(f" и ещё {left}") if left else 0) > room:
+            break
+        shown.append(x)
+    listed = (" Карточки: " + ", ".join(shown) + (f" и ещё {len(ids) - len(shown)}" if len(shown) < len(ids) else "")) if ids else ""
+    return clip(head + listed + tail, STRATEGY_AUDIT_BODY_CHARS)
+
+
 def strategy_audit(cfg: Config, since_raw: str, dry_run: bool = False) -> int:
     """Retrospective: the strategist goes over cards released since ``since`` and lists those that contradict the
     mission, vision or strategy with a proposal (delete / rework) — into the journal note ``lean-strategy`` and
@@ -6885,14 +7041,17 @@ def strategy_audit(cfg: Config, since_raw: str, dry_run: bool = False) -> int:
     rel = str(report.relative_to(cfg.root))
     short = "; ".join(f"{x.get('id')}: {clip(collapse(x.get('problem')), 80)} → {clip(collapse(x.get('proposal')), 20) or 'переделать'}"
                       for x in findings[:5])
-    board.upsert("journal", "lean-strategy", {
-        "title": f"Стратег · ретроспектива с {iso(since)[:10]} · {len(findings)} из {len(cards)}", "timing": iso()[:16],
-        "body": clip("\n".join(lines[2:]), 4000),
-        "result": clip((f"Противоречат стратегии {len(findings)} из {len(cards)} выпущенных: {short}" if findings
-                        else f"Противоречий стратегии среди {len(cards)} выпущенных карточек не найдено.") + (f" {summary}" if summary else ""), 600),
-        "next": clip("Решает владелец: по каждой — удалить или переделать (новая карточка); конвейер сам ничего не менял." if findings
-                     else "Действий не нужно.", 320),
-        "evidence": [rel]})
+    try:
+        board.upsert("journal", "lean-strategy", {
+            "title": f"Стратег · ретроспектива с {iso(since)[:10]} · {len(findings)} из {len(cards)}", "timing": iso()[:16],
+            "body": strategy_audit_body(cards, picked, findings, rel),
+            "result": clip((f"Противоречат стратегии {len(findings)} из {len(cards)} выпущенных: {short}" if findings
+                            else f"Противоречий стратегии среди {len(cards)} выпущенных карточек не найдено.") + (f" {summary}" if summary else ""), 600),
+            "next": clip("Решает владелец: по каждой — удалить или переделать (новая карточка); конвейер сам ничего не менял." if findings
+                         else "Действий не нужно.", 320),
+            "evidence": [rel]})
+    except LeanError as error:  # the report is on disk, the journal is not: a failed write is a failed audit
+        raise LeanError(f"strategy-audit: заметка журнала lean-strategy не записана: {error}; отчёт — {rel}", 1)
     print(json.dumps({"cards": len(cards), "findings": len(findings), "journal": "lean-strategy", "file": rel}, ensure_ascii=False, indent=1))
     return 0
 
@@ -6979,8 +7138,9 @@ def doctor(cfg: Config) -> int:
     if cfg.resources:
         report["resources"] = []
         for r in cfg.resources:
-            item = {"name": r["name"], "capacity": r["capacity"], "idle_stop_minutes": r["idle_stop_minutes"]}
-            for key in ("start_cmd", "stop_cmd", "check_cmd"):
+            item = {"name": r["name"], "capacity": r["capacity"], "idle_stop_minutes": r["idle_stop_minutes"],
+                    "retry_stop_minutes": r["retry_stop_minutes"], "cleanup_minutes": r["cleanup_minutes"]}
+            for key in ("start_cmd", "stop_cmd", "check_cmd", "cleanup_cmd"):
                 cmd = r[key]
                 item[key] = bool(cmd)
                 if not cmd:
@@ -7003,6 +7163,7 @@ def doctor(cfg: Config) -> int:
                 warnings.append(f"resources.{r['name']}: stop_cmd без start_cmd — закрытый после простоя ресурс слот сам не поднимет")
             if not r["hint"]:
                 warnings.append(f"resources.{r['name']}: hint пуст — в брифе не сказано, что запускать через слот")
+
             report["resources"].append(item)
     report["warnings"] = warnings
     print(json.dumps(report, ensure_ascii=False, indent=1))

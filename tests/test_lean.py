@@ -4310,6 +4310,24 @@ def test_kind_briefs_executor_probe_planner_decider(tmp_path):
     assert "3a. Переводя карточку в open или переписывая её критерий, задай вид работы" in de and "check" in de
 
 
+def test_card_criterion_covers_only_its_change_in_every_card_writing_brief(tmp_path):
+    mod, cfg, state = _planner_cfg(tmp_path, planner='enabled = true\nsources = ["roadmap.md"]')
+    rule = mod.criterion_scope_line()
+    assert "шага выпуска" in rule and "nginx" in rule and "smoke" in rule and "поле candidate" in rule
+    t = {"id": "c1", "version": 1, "status": "in_progress", "title": "Кабель", "criterion": "кабель считается"}
+    for kind in ("", "check"):
+        ex = mod.brief_executor(cfg, dict(t, work_kind=kind), "lean-executor")
+        assert rule in ex and len(ex) < 6000, len(ex)
+    assert "1b. " + rule in mod.brief_executor(cfg, t, "lean-executor")
+    data = {"tasks": [], "entries": []}
+    planner = mod.brief_planner(cfg, data, mod.assess(data, cfg, state), "lean-planner")
+    assert "1a. " + rule in planner and planner.index("\n1. ") < planner.index("\n1a. ") < planner.index("\n2. Не больше")
+    de = mod.brief_decider(cfg, [{"id": "h1", "version": 2, "status": "hold", "title": "В"}], {"h1": {"to": "владелец", "need": "решить"}}, "lean-decider")
+    assert "3b. Переписывая критерий: " + rule in de
+    st = mod.brief_strategist(cfg, {"path": "s.md", "text": "# Миссия\nм"}, [dict(t, status="open")], [])
+    assert "rewrite и тогда, когда в критерии чужие общие проверки любого выпуска" in st and "закреплены точный образ или коммит" in st
+
+
 def test_check_card_through_the_line_fail_return_pass_done_without_release(tmp_path):
     h = Harness(tmp_path)
     try:
@@ -4822,29 +4840,120 @@ def test_strategist_without_answer_is_a_violation_and_counts_a_try(tmp_path):
         h.close()
 
 
-def test_strategist_blocks_a_release_into_an_owner_hold(tmp_path):
-    h = _strategy_harness(tmp_path, '[decider]\nowner_names = ["Иван Петров"]', release='mode = "executor"')
+def test_strategist_block_returns_to_work_once_then_goes_to_the_owner(tmp_path):
+    h = _strategy_harness(tmp_path, '[decider]\nowner_names = ["Иван Петров"]', release='mode = "executor"',
+                          strategy=STRATEGY_ON + "\nstrategy_cooldown_minutes = 0.001")
     try:
-        _checked_card(h, news_title="Добавили ручное подтверждение инженером")
-        h.set_scenario(release="released", strategy={"releases": {
-            "r1": {"verdict": "block", "why": "новость про ручное подтверждение инженером против стратегии"}}})
+        _checked_card(h, news_title="Добавили ручное подтверждение инженером", strategy_verdict="accept")
+        why = "новость про ручное подтверждение инженером против стратегии"
+        h.set_scenario(release="released", candidate="v2", news={"news_title": "Продукт сам подтверждает кабель"},
+                       strategy={"releases": {"r1": {"verdict": "block", "why": why}}})
         out = h.tick()
         assert not any(x.startswith("сделано · release r1") for x in out["actions"]), out
         assert any(x.startswith("сделано · strategize") and "выпуск r1 (v1)" in x for x in out["actions"]), out
         brief = (Path(_run_of(h, "strategist")[0]["dir"]) / "brief.md").read_text(encoding="utf-8")
         assert "## Ворота на выходе" in brief and "Добавили ручное подтверждение инженером" in brief
         h.wait_workers()
-        out = h.tick()
+        out = h.tick()  # the first block: back to work with the strategist's why, not to the owner
+        run = _run_of(h, "strategist")[0]
+        assert run["effect"].startswith("выпуск: допущено 0, остановлено 0, на доработку 1"), run
+        assert any(x.startswith("сделано · dispatch r1") for x in out["actions"]), out
         t = h.task("r1")
-        assert t["status"] == "hold" and t["blocker_owner"] == "Иван Петров" and t["escalated_to_owner"] == "yes"
-        assert t["strategy_release"] == "block" and t["strategy_release_candidate"] == "v1" and "против стратегии" in t["blocker"]
+        assert t["status"] == "in_progress" and t["strategy_release"] == "block" and t["strategy_release_candidate"] == "v1"
+        assert t["next"] == "Доработать по стратегии: " + why and not t.get("escalated_to_owner")
+        ex = (Path(_run_of(h, "executor")[0]["dir"]) / "brief.md").read_text(encoding="utf-8")
+        assert "## Доработка по стратегии\nСтратег остановил выпуск v1: " + why in ex, ex
+        m = out["metrics"]
+        assert m["strategy_reworked_24h"] == 1 and m["strategy_blocked_releases_24h"] == 0
+        assert "остановлено выпусков 0, на доработку 1" in (h.root / "outputs" / "lean" / "status.md").read_text(encoding="utf-8")
+        assert "strategy-rework:r1:v1" in h.state()["returns"] and h.state()["dispatched"]["r1"]["returns"] == 1
+        for _ in range(6):  # executor -> v2 -> probes PASS -> the strategist again: block on the next candidate
+            h.wait_workers()
+            out = h.tick()
+            if h.task("r1")["status"] == "hold":
+                break
+        t = h.task("r1")
+        assert t["status"] == "hold" and t["blocker_owner"] == "Иван Петров" and t["escalated_to_owner"] == "yes", t
+        assert t["strategy_release"] == "block" and t["strategy_release_candidate"] == "v2" and "против стратегии" in t["blocker"]
         assert not _run_of(h, "release") and out["metrics"]["strategy_blocked_releases_24h"] == 1
+        assert out["metrics"]["strategy_reworked_24h"] == 1
         h.post("task", "r1", {"status": "ready"}, t["version"], actor="владелец")  # back to ready on the same version
         out = h.tick()
-        assert not any("release r1" in x or "strategize" in x for x in out["actions"]), out
-        assert any(v.startswith("r1: стратег остановил выпуск v1") for v in out["violations"]), out["violations"]
+        assert not any("release r1" in x or "strategize" in x or "strategy_hold" in x for x in out["actions"]), out
+        assert any(v.startswith("r1: стратег остановил выпуск v2") for v in out["violations"]), out["violations"]
     finally:
         h.close()
+
+
+def test_strategy_block_without_returns_left_goes_straight_to_the_owner(tmp_path):
+    mod, cfg, state = _strategy(tmp_path, limits="max_returns = 1", extra='[decider]\nowner_names = ["Иван Петров"]')
+    card = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1", "criterion": "крит"}
+    fp = mod.strategy_release_fp(cfg, card)
+    cfg.enforce = True
+
+    class B:
+        def write(self, kind, key, fields, version=None):
+            return {"record": {"version": (version or 0) + 1}}
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "last.md").write_text(json.dumps({"releases": [{"id": "r1", "candidate": "v1", "verdict": "block", "why": "против"}]}),
+                                     encoding="utf-8")
+    state.data["dispatched"]["r1"] = {"returns": 1}  # a probe FAIL already used the only return
+    r = {"dir": str(run_dir), "batch": {}, "releases": {"r1": {"candidate": "v1", "fp": fp}}}
+    t = dict(card)
+    effect = mod.strategist_effect(cfg, state, B(), "s1", r, {"tasks": [t]})
+    assert effect.startswith("выпуск: допущено 0, остановлено 1") and t["status"] == "hold" and t["blocker_owner"] == "Иван Петров"
+    assert "strategy-block-hold:r1:v1" in state.data["returns"] and not any(k.startswith("strategy-rework:") for k in state.data["returns"])
+    # A rework already used on an earlier version: the next block goes to the owner even with returns left.
+    state.data["dispatched"]["r1"] = {"returns": 0}
+    state.data["returns"] = {"strategy-rework:r1:v0": mod.iso()}
+    t = dict(card)
+    mod.strategist_effect(cfg, state, B(), "s2", r, {"tasks": [t]})
+    assert t["status"] == "hold" and t["escalated_to_owner"] == "yes"
+
+
+def test_strategy_block_on_a_recombined_train_card_goes_to_the_owner_not_to_rework(tmp_path):
+    # A train returned a and b on one combined version m: a rework of a alone would leave b waiting on m forever
+    # (m still carries a's blocked change) with no hold for anyone — the owner decides instead.
+    mod, cfg, state = _strategy(tmp_path, extra='[decider]\nowner_names = ["Иван Петров"]')
+    card = {"id": "a", "version": 1, "status": "ready", "title": "Готово", "candidate": "m", "criterion": "крит"}
+    fp = mod.strategy_release_fp(cfg, card)
+    cfg.enforce = True
+    state.data["releases"] = {"a:m": {"recombined": 1}, "b:m": {"recombined": 1}}
+
+    class B:
+        def write(self, kind, key, fields, version=None):
+            return {"record": {"version": (version or 0) + 1}}
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "last.md").write_text(json.dumps({"releases": [{"id": "a", "candidate": "m", "verdict": "block", "why": "против"}]}),
+                                     encoding="utf-8")
+    assert mod.strategy_rework_due(cfg, state, "a", "") and not mod.strategy_rework_due(cfg, state, "a", "m")
+    t = dict(card)
+    effect = mod.strategist_effect(cfg, state, B(), "s1", {"dir": str(run_dir), "batch": {}, "releases": {"a": {"candidate": "m", "fp": fp}}},
+                                   {"tasks": [t]})
+    assert effect.startswith("выпуск: допущено 0, остановлено 1") and "на доработку" not in effect
+    assert t["status"] == "hold" and t["blocker_owner"] == "Иван Петров" and t["escalated_to_owner"] == "yes"
+    assert "strategy-block-hold:a:m" in state.data["returns"] and not any(k.startswith("strategy-rework:") for k in state.data["returns"])
+
+
+def test_strategy_reworked_card_ready_again_on_the_same_version_is_held_for_the_owner(tmp_path):
+    mod, cfg, state = _strategy(tmp_path)
+    card = {"id": "r1", "version": 3, "status": "ready", "title": "Готово", "candidate": "v1", "criterion": "крит",
+            "strategy_release": "block", "strategy_release_candidate": "v1", "strategy_release_why": "против стратегии"}
+    card["strategy_release_fp"] = mod.strategy_release_fp(cfg, card)
+    audits = _probe_audits("r1", "v1")
+    a = mod.assess({"tasks": [card], "entries": audits}, cfg, state)
+    assert not _types(a, "strategy_hold")  # blocked without a rework: the owner hold was written with the verdict
+    state.data["returns"]["strategy-rework:r1:v1"] = mod.iso()
+    a = mod.assess({"tasks": [card], "entries": audits}, cfg, state)
+    hold = _types(a, "strategy_hold")
+    assert len(hold) == 1 and hold[0]["key"] == "strategy-block-hold:r1:v1" and hold[0]["fields"]["status"] == "hold"
+    assert "снова готова на той же версии" in hold[0]["fields"]["blocker"]
+    state.data["returns"][hold[0]["key"]] = mod.iso()
+    assert not _types(mod.assess({"tasks": [card], "entries": audits}, cfg, state), "strategy_hold")
 
 
 def test_strategist_ok_lets_the_release_start_and_is_not_rechecked(tmp_path):
@@ -4884,6 +4993,40 @@ def test_strategy_audit_dry_run_prints_the_brief_and_audit_writes_the_journal(tm
         assert h.task("r1")["version"] == version  # no automatic changes
         bad = h.line("strategy-audit", "--since", "вчера", check=False)
         assert bad.returncode == 2 and "--since" in bad.stderr
+    finally:
+        h.close()
+
+
+def test_strategy_audit_journal_body_is_short_and_a_failed_write_exits_1(tmp_path, monkeypatch, capsys):
+    mod = _load_module()
+    findings = [{"id": f"card-with-a-long-identifier-{i:02d}", "problem": "п" * 300} for i in range(40)]
+    body = mod.strategy_audit_body(findings, findings, findings, "outputs/lean/strategy-audit-20261128-100000.md")
+    assert len(body) <= 480 and body.startswith("Просмотрено 40 · противоречат стратегии 40. Карточки: card-with-a-long-identifier-00")
+    assert body.endswith("Подробно: outputs/lean/strategy-audit-20261128-100000.md") and " и ещё " in body
+    assert mod.note_fields({"body": "б" * 900, "result": "р" * 900, "title": "т" * 900})["body"] == "б" * 499 + "…"
+    h = _strategy_harness(tmp_path, strategy='path = "docs/strategy.md"')
+    try:
+        _checked_card(h, news_title="Добавили ручное подтверждение инженером")
+        h.post("task", "r1", {"status": "released", "released_at": "2026-11-27T10:00:00+00:00"}, h.task("r1")["version"])
+        h.set_scenario(strategy={"findings": [{"id": "r1", "problem": "ручное подтверждение " * 40, "proposal": "переделать"}]})
+        for k, v in h.env.items():
+            monkeypatch.setenv(k, v)
+        seen = []
+        real = mod.Board.write
+
+        def strict(self, kind, key, fields, version=None, actor=None):  # an external board: body over 500 is HTTP 400
+            if kind == "journal":
+                seen.append(dict(fields))
+                raise mod.LeanError(f"Запись {kind}/{key} отклонена: HTTP 400 {{\"error\": \"Поле body: максимум 500 символов\"}}")
+            return real(self, kind, key, fields, version, actor)
+        monkeypatch.setattr(mod.Board, "write", strict)
+        code = mod.main(["--config", str(h.root / ".claude" / "lean.toml"), "strategy-audit", "--since", "2026-11-01T00:00:00+00:00"])
+        err = capsys.readouterr()
+        assert code == 1 and "lean-strategy не записана" in err.err and "отчёт — outputs/lean/strategy-audit-" in err.err, err
+        assert '"findings"' not in err.out  # no success line after a failed write
+        assert len(seen) == 1 and len(seen[0]["body"]) <= 480 and "Карточки: r1" in seen[0]["body"]
+        report = next((h.root / "outputs" / "lean").glob("strategy-audit-*.md"))
+        assert "ручное подтверждение ручное подтверждение" in report.read_text(encoding="utf-8")  # details in the file
     finally:
         h.close()
 
@@ -5175,15 +5318,100 @@ def test_idle_resource_closed_once_after_idle_minutes_and_never_while_held(tmp_p
     assert (root / "stops.log").read_text().count("stop") == 2
 
 
-def test_failed_stop_is_logged_once_and_shown(tmp_path, monkeypatch):
+def test_failed_stop_is_logged_shown_and_retried_after_retry_stop_minutes(tmp_path, monkeypatch):
     root, cfg_path, env = _res_project(tmp_path, 'check_cmd = "true"\nstop_cmd = "echo x >> stops.log; exit 4"\nidle_stop_minutes = 0')
     monkeypatch.setenv("XDG_STATE_HOME", env["XDG_STATE_HOME"])
     mod = _load_module()
     cfg = mod.load_config(cfg_path)
+    assert cfg.resources[0]["retry_stop_minutes"] == 10
     state = mod.State(cfg.state_dir)
     assert [x["action"] for x in mod.resources_tick(cfg, state)] == ["stop_failed"]
     assert mod.resources_tick(cfg, state) == [] and (root / "stops.log").read_text().count("x") == 1
+    assert mod.resources_tick(cfg, state, mod.now() + mod.timedelta(minutes=9)) == []  # inside the retry window
     assert "vm 0/1, ⚠ не закрылся в" in mod.resource_line(mod.resource_views(cfg, state))
+    done = mod.resources_tick(cfg, state, mod.now() + mod.timedelta(minutes=11))  # not once per idle period forever
+    assert [x["action"] for x in done] == ["stop_failed"] and (root / "stops.log").read_text().count("x") == 2
+    stops = [json.loads(x) for x in state.events.read_text().splitlines() if '"resource_stop"' in x]
+    assert [e.get("retry", False) for e in stops] == [False, True]
+    (cfg.state_dir / "resources" / "vm" / "stop.json").write_text(json.dumps({**json.loads(
+        (cfg.state_dir / "resources" / "vm" / "stop.json").read_text()), "rc": 0}))  # a success ends the retries
+    assert mod.resources_tick(cfg, state, mod.now() + mod.timedelta(minutes=60)) == []
+    assert (root / "stops.log").read_text().count("x") == 2
+
+
+def test_cleanup_cmd_runs_before_the_idle_check_throttled_with_live_run_ids(tmp_path, monkeypatch):
+    clean = ('cleanup_cmd = "printf \'%s|%s\\\\n\' \\"$LEAN_RESOURCE\\" \\"$LEAN_LIVE_RUNS\\" >> cleanups.log; exit 3"\n'
+             'cleanup_minutes = 15\ncheck_cmd = "true"')
+    root, cfg_path, env = _res_project(tmp_path, clean)
+    monkeypatch.setenv("XDG_STATE_HOME", env["XDG_STATE_HOME"])
+    mod = _load_module()
+    cfg = mod.load_config(cfg_path)
+    state = mod.State(cfg.state_dir)
+    state.data["runs"] = {"executor-c1-20261128-100000-1": {"status": "running"}, "probe-ui-c2-20261128-100000-2": {"status": "running"},
+                          "executor-c0-20261128-090000-0": {"status": "done"}}
+    order = []
+    real_cleanup, real_close = mod.cleanup_resource, mod.close_idle_resource
+    monkeypatch.setattr(mod, "cleanup_resource", lambda *a, **k: order.append("cleanup") or real_cleanup(*a, **k))
+    monkeypatch.setattr(mod, "close_idle_resource", lambda *a, **k: order.append("idle") or real_close(*a, **k))
+    t0 = mod.now()
+    mod.resources_tick(cfg, state, t0)
+    assert order == ["cleanup", "idle"]
+    assert (root / "cleanups.log").read_text().splitlines() == ["vm|executor-c1-20261128-100000-1 probe-ui-c2-20261128-100000-2"]
+    mod.resources_tick(cfg, state, t0 + mod.timedelta(minutes=10))  # a failed cleanup counts for the throttle too
+    assert len((root / "cleanups.log").read_text().splitlines()) == 1
+    mod.resources_tick(cfg, state, t0 + mod.timedelta(minutes=16))
+    assert len((root / "cleanups.log").read_text().splitlines()) == 2
+    ev = [json.loads(x) for x in state.events.read_text().splitlines() if '"resource_cleanup"' in x]
+    assert len(ev) == 2 and ev[0]["rc"] == 3 and ev[0]["live_runs"] == 2 and ev[0]["resource"] == "vm"
+    state.data["resources"]["vm"]["up"] = False  # known closed: nothing to clean
+    assert mod.cleanup_resource(cfg, cfg.resources[0], state.data["resources"]["vm"], t0 + mod.timedelta(hours=1), [], state.event) == {}
+    obs = mod.State(tmp_path / "obs")  # observe-only resources: no cleanup either
+    cfg.enforce_overrides = {**cfg.enforce_overrides, "resources": False}
+    assert not cfg.enforced("resources")
+    mod.resources_tick(cfg, obs, t0 + mod.timedelta(hours=2))
+    assert len((root / "cleanups.log").read_text().splitlines()) == 2
+
+
+def test_workers_get_their_run_id_and_the_brief_asks_to_label_and_remove_containers(tmp_path, monkeypatch):
+    root, cfg_path, env = _res_project(tmp_path, FAKE_VM.format(cap=1, idle=10))
+    monkeypatch.setenv("XDG_STATE_HOME", env["XDG_STATE_HOME"])
+    mod = _load_module()
+    cfg = mod.load_config(cfg_path)
+    run_dir = cfg.state_dir / "runs" / "executor-c1-20261128-100000-7"
+    _argv, wenv = mod.worker_argv(cfg, "executor", run_dir / "brief.md", run_dir / "last.md", run_dir)
+    assert wenv["LEAN_RUN_ID"] == "executor-c1-20261128-100000-7" and wenv["LEAN_RUN_DIR"] == str(run_dir)
+    block = mod.resources_block(cfg)
+    assert "--label lean.project=$LEAN_PROJECT_ID --label lean.run=$LEAN_RUN_ID" in block and "удали их сам до завершения работы" in block
+    assert wenv["LEAN_PROJECT_ID"] == cfg.slug and mod.resource_env(cfg, cfg.resources[0])["LEAN_PROJECT_ID"] == cfg.slug
+
+
+def test_documented_cleanup_sample_removes_only_dead_runs_of_its_own_project(tmp_path):
+    # The lean.md sample, run against a fake docker: --format must survive (no -q), the filter is the project label,
+    # a live run's container stays, a dead run's goes, a container without a run label is left alone.
+    import re
+    doc = (Path(__file__).resolve().parents[1] / "templates" / "commands" / "lean.md").read_text(encoding="utf-8")
+    sample = re.search(r"`(docker ps -a[^`]*done)`", doc).group(1)
+    assert " -aq " not in sample and "label=lean.project=$LEAN_PROJECT_ID" in sample
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "docker"
+    fake.write_text('#!/bin/sh\nlog="$FAKE_LOG"\nif [ "$1" = ps ]; then echo "ps $*" >> "$log"\n'
+                    '  case " $* " in *" -q "*|*" -aq "*) exit 0;; esac\n'
+                    '  case "$*" in *"label=lean.project=pA"*) printf "c1 run-live\\nc2 run-dead\\nc3 \\n";; esac; exit 0; fi\n'
+                    'if [ "$1" = rm ]; then echo "rm $*" >> "$log"; fi\n')
+    fake.chmod(0o755)
+    log = tmp_path / "docker.log"
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "FAKE_LOG": str(log), "LEAN_PROJECT_ID": "pA", "LEAN_LIVE_RUNS": "run-x run-live"}
+    proc = subprocess.run(["/bin/sh", "-c", sample], env=env, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    removed = [x for x in log.read_text().splitlines() if x.startswith("rm ")]
+    assert removed == ["rm rm -f c2"], log.read_text()
+    log.write_text("")
+    subprocess.run(["/bin/sh", "-c", sample], env={**env, "LEAN_PROJECT_ID": "pB"}, check=True, timeout=30)
+    assert not [x for x in log.read_text().splitlines() if x.startswith("rm ")]  # another project's containers: untouched
+
+
+
 
 
 def test_line_stop_closes_idle_resources(tmp_path, monkeypatch):
@@ -5330,7 +5558,8 @@ def test_resources_reach_briefs_status_note_and_doctor(tmp_path, monkeypatch):
         mod.doctor(cfg)
     report = json.loads(buf.getvalue())
     assert report["resources"][0] == {"name": "vm", "capacity": 2, "idle_stop_minutes": 10, "start_cmd": True,
-                                      "stop_cmd": True, "check_cmd": False}
+                                      "stop_cmd": True, "check_cmd": False, "cleanup_cmd": False,
+                                      "retry_stop_minutes": 10, "cleanup_minutes": 10}
     assert any("start_cmd без check_cmd" in w for w in report["warnings"])
 
 
@@ -5365,6 +5594,9 @@ def test_without_resources_nothing_changes(tmp_path, monkeypatch):
     ('name = "vm x"', "name"),
     ('name = "../vm"', "name"),
     ('name = "vm"\nidle_stop_minutes = -1', "idle_stop_minutes"),
+    ('name = "vm"\nretry_stop_minutes = -1', "retry_stop_minutes"),
+    ('name = "vm"\ncleanup_minutes = "10"', "cleanup_minutes"),
+    ('name = "vm"\ncleanup_cmd = 1', "cleanup_cmd"),
     ('name = "vm"\nstart_cmd = 1', "start_cmd"),
     ('name = "vm"\nunknown = 1', "неизвестные ключи"),
     ('name = "vm"\n[[resources]]\nname = "vm"', "дважды"),
