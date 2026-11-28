@@ -87,6 +87,32 @@ if "исполнитель" in first:
     fields = {"status": "ready", "candidate": scenario.get("candidate", "v1"), "result": "сделано", "evidence": ["outputs/lean/x/receipt.json"]} if mode == "ready" \
         else {"status": "hold", "blocker": "нужен ответ инженера", "blocker_owner": "инженер", "due": "2026-12-01T10:00:00+01:00"}
     post({"kind": "task", "id": tid, "actor": "fake-exec", "version": task["version"], "fields": fields})
+elif "· выпуск · пачка из" in first:
+    # A release train: scenario["train"] = {"released": {id: version}, "recombine": {id: version},
+    # "rollback": [id], "later": [id], "note": {id: text}}; cards not named stay untouched.
+    from datetime import datetime, timedelta, timezone
+    plan = scenario.get("train", {})
+    ids = re.search(r'карточки (.+)$', first).group(1).split(", ")
+    with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"first": first, "tid": "train", "batch": ids}) + "\n")
+    stamp = datetime.now(timezone.utc)
+    for cid in ids:
+        task = get("/api/workspace?task=" + cid)["task"]
+        if cid in plan.get("released", {}):
+            fields = {"status": "released", "released_at": stamp.isoformat(timespec="seconds"),
+                      "release_candidate": plan["released"][cid], "release_evidence": f"outputs/lean/{ids[0]}/release/receipt.json"}
+        elif cid in plan.get("recombine", {}):
+            fields = {"candidate": plan["recombine"][cid], "release_candidate": plan["recombine"][cid], "lean_note": "собрана общая версия"}
+        elif cid in plan.get("rollback", []):
+            fields = {"status": "hold", "blocker": "дымовая проверка пачки упала, откатано", "blocker_owner": "владелец",
+                      "due": (stamp + timedelta(days=1)).isoformat(timespec="seconds")}
+        elif cid in plan.get("later", []):
+            fields = {"release_not_before": (stamp + timedelta(hours=2)).isoformat(timespec="seconds"), "lean_note": "окно закрыто"}
+        elif cid in plan.get("note", {}):
+            fields = {"lean_note": plan["note"][cid]}
+        else:
+            continue
+        post({"kind": "task", "id": cid, "actor": "fake-release", "version": task["version"], "fields": fields})
 elif "· выпуск ·" in first:
     from datetime import datetime, timedelta, timezone
     mode = scenario.get("release", "released")
@@ -2197,7 +2223,7 @@ def test_release_proof_rules():
 
 def test_owner_mode_keeps_release_to_the_owner(tmp_path):
     mod, cfg, state = _offline(tmp_path, "idle_minutes = 60")
-    assert cfg.release == {"mode": "owner", "cmd": "", "windows_note": "", "defer_minutes": 30}
+    assert cfg.release == {"mode": "owner", "cmd": "", "windows_note": "", "defer_minutes": 30, "batch": 1}
     card = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1", "released_at": "2026-01-01T10:00:00+00:00"}
     a = mod.assess({"tasks": [card], "entries": _probe_audits("r1", "v1")}, cfg, state)
     assert [x["type"] for x in a.actions] == ["release_ok"]
@@ -2818,3 +2844,316 @@ def test_card_in_release_stage_does_not_hold_a_check_place(tmp_path):
     mod2, cfg2, state2 = _offline(tmp_path / "o", "ready = 1")
     a2 = mod2.assess(data, cfg2, state2)
     assert not any(x["type"] == "dispatch" for x in a2.actions)
+
+
+# --- Release train: [release] batch = N ---------------------------------------------------------------------------
+
+def _train_harness(tmp_path, batch=2, limits=""):
+    h = Harness(tmp_path, ready=4)
+    h.edit_toml("max_returns = 2", "max_returns = 2\n" + limits)
+    h.edit_toml("[news]\nenabled = true", f'[news]\nenabled = false\n[release]\nmode = "executor"\nbatch = {batch}')
+    return h
+
+
+def _train_runs(h):
+    return sorted(_run_of(h, "release"), key=lambda r: r["started_at"])
+
+
+def test_release_train_newest_contains_older_ships_all_in_one_run(tmp_path):
+    h = _train_harness(tmp_path)
+    try:
+        _checked_card(h, "a", "v1", priority="P1")
+        _checked_card(h, "b", "v2", priority="P2")
+        h.set_scenario(train={"released": {"a": "v2", "b": "v2"}})
+        out = h.tick()
+        acts = [x for x in out["actions"] if x.startswith("сделано · release ")]
+        assert len(acts) == 1 and "выпуск пачкой a (v1), b (v2)" in acts[0], out
+        run = _train_runs(h)[0]
+        assert run["task_id"] == "a" and [c["task_id"] for c in run["cards"]] == ["a", "b"], run
+        brief = (Path(run["dir"]) / "brief.md").read_text(encoding="utf-8")
+        assert brief.startswith("# Задание конвейера · выпуск · пачка из 2 · карточка a · карточки a, b")
+        assert "probe-ui-a-vv1" in brief and "probe-api-b-vv2" in brief and len(brief) < 12000
+        h.wait_workers()
+        out = h.tick()
+        run = _train_runs(h)[0]
+        assert run["effect"] == "выпущено 2 из 2: a выпущено; b выпущено" and not run.get("violation"), run
+        ta, tb = h.task("a"), h.task("b")
+        assert ta["status"] == tb["status"] == "released" and ta["release_candidate"] == "v2" and ta["candidate"] == "v1"
+        assert h.state()["releases"]["a:v1"]["cover"]["by"] == "b"
+        out = h.tick()  # the gate accepts a's cover: its change shipped inside b's probed version
+        assert not any("gate" in x for x in out["actions"]) and h.task("a")["status"] == "released", out
+        assert not any(v.startswith("a:") for v in out["violations"]), out["violations"]
+        assert len(_train_runs(h)) == 1
+        rows = json.loads(h.line("agents", "--json").stdout)
+        assert any(r["kind"] == "finished" and r["status_text"].startswith("пачка · выпущено 2 из 2") and r["mark"] == "✓" for r in rows), rows
+    finally:
+        h.close()
+
+
+def test_release_train_independent_candidates_reprobe_combined_version_then_ship(tmp_path):
+    h = _train_harness(tmp_path)
+    try:
+        _checked_card(h, "a", "v1", priority="P1")
+        _checked_card(h, "b", "v2", priority="P2")
+        h.set_scenario(train={"recombine": {"a": "m12", "b": "m12"}})
+        h.tick()
+        h.wait_workers()
+        h.set_scenario(train={"released": {"a": "m12", "b": "m12"}})
+        out = h.tick()
+        first = _train_runs(h)[0]
+        assert first["effect"] == "выпущено 0 из 2: a возвращено на перепроверку (m12); b возвращено на перепроверку (m12)", first
+        assert not first.get("violation") and h.task("a")["status"] == "ready" and h.task("a")["candidate"] == "m12"
+        assert any(x.startswith("сделано · probe a: карточка готова на m12") for x in out["actions"]), out
+        seen_actions = list(out["actions"])
+        for _ in range(8):
+            if {h.task("a")["status"], h.task("b")["status"]} == {"released"}:
+                break
+            h.wait_workers()
+            out = h.tick()
+            seen_actions += out["actions"]
+        assert {h.task("a")["status"], h.task("b")["status"]} == {"released"}, seen_actions
+        assert not any("adopt_release" in x for x in seen_actions), seen_actions  # a returned card is never adopted
+        runs = _train_runs(h)
+        assert len(runs) == 2 and runs[-1]["effect"].startswith("выпущено 2 из 2"), runs
+        assert h.task("a")["release_candidate"] == h.task("a")["candidate"] == "m12"
+    finally:
+        h.close()
+
+
+def test_release_train_partial_ships_clean_cards_and_leaves_the_rest_ready(tmp_path):
+    h = _train_harness(tmp_path, batch=3)
+    try:
+        _checked_card(h, "a", "v1", priority="P1")
+        _checked_card(h, "b", "v2", priority="P2")
+        _checked_card(h, "c", "v3", priority="P3")
+        h.set_scenario(train={"released": {"a": "v3", "c": "v3"}, "note": {"b": "изменения b не входят в v3 чисто"}})
+        h.tick()
+        h.wait_workers()
+        h.set_scenario(release="released")
+        out = h.tick()
+        run = _train_runs(h)[0]
+        assert run["effect"] == "выпущено 2 из 3: a выпущено; b не выпущено; c выпущено", run
+        assert h.task("b")["status"] == "ready" and h.task("b")["lean_note"].startswith("изменения b")
+        # The left card is released on its own next: a single card takes the plain one-card brief.
+        acts = [x for x in out["actions"] if x.startswith("сделано · release ")]
+        assert acts == ["сделано · release b: обе пробы PASS на v2: выпуск исполнителем по процедуре проекта"], out
+        single = _train_runs(h)[-1]
+        assert "cards" not in single
+        assert (Path(single["dir"]) / "brief.md").read_text(encoding="utf-8").startswith("# Задание конвейера · выпуск · карточка b · версия v2")
+        h.wait_workers()
+        h.tick()
+        assert h.task("b")["status"] == "released"
+    finally:
+        h.close()
+
+
+def test_release_train_unprobed_version_is_gated(tmp_path):
+    h = _train_harness(tmp_path)
+    try:
+        _checked_card(h, "a", "v1")
+        _checked_card(h, "b", "v2")
+        h.set_scenario(train={"released": {"a": "x9", "b": "v2"}})  # a shipped as a version nobody probed
+        h.tick()
+        h.wait_workers()
+        path = next((h.state_home / "claude-booster" / "lean").glob("*/state.json"))
+        st = json.loads(path.read_text())
+        st["dispatched"]["a"] = {"retries": 0, "at": st["runs"][next(iter(st["runs"]))]["started_at"], "returns": 0}
+        path.write_text(json.dumps(st))  # the conveyor handled a: its gate may act on it
+        out = h.tick()
+        run = _train_runs(h)[0]
+        assert run["effect"] == "выпущено 1 из 2: a выпущено без PASS на x9, удержание; b выпущено", run
+        assert "a: пачка выпустила x9 без PASS проб карточки на этой версии — удержание у владельца" in run["violation"]
+        ta = h.task("a")
+        assert ta["status"] == "hold" and ta["blocker_owner"] == "владелец" and "x9" in ta["blocker"], ta
+        assert h.task("b")["status"] == "released"
+        for _ in range(2):  # never re-released automatically underneath b
+            out = h.tick()
+            assert not any(x.startswith("сделано · release") or x.startswith("сделано · gate") for x in out["actions"]), out
+        assert len(_train_runs(h)) == 1
+    finally:
+        h.close()
+
+
+def test_release_train_rollback_holds_every_card(tmp_path):
+    h = _train_harness(tmp_path)
+    try:
+        _checked_card(h, "a", "v1")
+        _checked_card(h, "b", "v2")
+        h.set_scenario(train={"rollback": ["a", "b"]})
+        h.tick()
+        h.wait_workers()
+        out = h.tick()
+        run = _train_runs(h)[0]
+        assert run["effect"] == "выпущено 0 из 2: a откат, удержание; b откат, удержание", run
+        assert {h.task("a")["status"], h.task("b")["status"]} == {"hold"}
+        assert any(v.startswith("a: выпуск v1 откатан, удержание у владелец; b: выпуск v2 откатан") for v in out["violations"]), out
+        assert not any(x.startswith("сделано · release") for x in out["actions"])
+        rows = json.loads(h.line("agents", "--json").stdout)
+        assert any(r["kind"] == "finished" and r["mark"] == "⚠" and "откат" in r["status_text"] for r in rows), rows
+    finally:
+        h.close()
+
+
+def test_release_train_nothing_written_counts_per_card(tmp_path):
+    h = _train_harness(tmp_path)
+    try:
+        _checked_card(h, "a", "v1")
+        _checked_card(h, "b", "v2")
+        h.set_scenario(train={})
+        h.tick()
+        h.wait_workers()
+        out = h.tick()
+        assert _train_runs(h)[0]["effect"] == "выпущено 0 из 2: a ничего не записано; b ничего не записано"
+        rels = h.state()["releases"]
+        assert rels["a:v1"]["failures"] == rels["b:v2"]["failures"] == 1
+        assert sum(x.startswith("сделано · release a:") for x in out["actions"]) == 1, out  # one retry, still a train
+        h.wait_workers()
+        h.tick()
+        assert {h.task("a")["status"], h.task("b")["status"]} == {"hold"}
+    finally:
+        h.close()
+
+
+def test_release_train_slots_and_no_card_in_two_runs(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "release_slots = 2\nready = 8",
+                               extra_toml='[probes]\nrequired = ["ui", "api"]\n[release]\nmode = "executor"\nbatch = 2')
+    cards = [{"id": f"c{i}", "version": 1, "status": "ready", "title": f"Карточка {i}", "candidate": f"v{i}", "priority": "P2"}
+             for i in range(1, 6)]
+    data = {"tasks": cards, "entries": [e for i in range(1, 6) for e in _probe_audits(f"c{i}", f"v{i}")]}
+    a = mod.assess(data, cfg, state)
+    rel = [x for x in a.actions if x["type"] == "release"]
+    assert [[c["task_id"] for c in x["cards"]] for x in rel] == [["c1", "c2"], ["c3", "c4"]], rel
+    assert [x["task_id"] for x in a.awaiting if x.get("slot")] == ["c5"]
+    # One train is running on c1, c2: they are live, never taken again; one slot left for c3, c4.
+    state.data["runs"]["release-c1-1"] = {"role": "release", "task_id": "c1", "candidate": "v1", "pid": os.getpid(), "status": "running",
+                                         "started_at": mod.iso(), "dir": str(tmp_path), "expect": "",
+                                         "cards": [{"task_id": "c1", "candidate": "v1"}, {"task_id": "c2", "candidate": "v2"}]}
+    a = mod.assess(data, cfg, state)
+    rel = [x for x in a.actions if x["type"] == "release"]
+    assert [[c["task_id"] for c in x["cards"]] for x in rel] == [["c3", "c4"]], rel
+    live = {x["task_id"]: x for x in a.awaiting}
+    assert live["c1"].get("live") and live["c1"]["batch"] == ["c1", "c2"] and live["c5"].get("slot")
+    with pytest.raises(mod.LeanError, match="Для c2 уже работает release"):
+        mod.spawn(cfg, state, "release", cards[2], "бриф", cards=[{"task_id": "c3"}, {"task_id": "c2"}])
+    # A FAIL on a card of the running train waits for the train to end.
+    data["entries"].append({"id": "probe-ui-c2-late", "kind": "audit", "task_id": "c2", "candidate": "v2", "verdict": "FAIL", "probe": "ui"})
+    a = mod.assess(data, cfg, state)
+    assert any(v.startswith("c2: FAIL probe-ui-c2-late пришёл во время выпуска") for v in a.violations), a.violations
+    assert "выпускается пачкой c1, c2" in "\n".join(mod.standing_lines(cfg, a))
+
+
+def test_release_batch_one_keeps_one_card_per_run(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "release_slots = 2",
+                               extra_toml='[probes]\nrequired = ["ui", "api"]\n[release]\nmode = "executor"')
+    assert cfg.release["batch"] == 1
+    cards = [{"id": f"c{i}", "version": 1, "status": "ready", "title": "К", "candidate": f"v{i}"} for i in (1, 2, 3)]
+    data = {"tasks": cards, "entries": [e for i in (1, 2, 3) for e in _probe_audits(f"c{i}", f"v{i}")]}
+    a = mod.assess(data, cfg, state)
+    rel = [x for x in a.actions if x["type"] == "release"]
+    assert [x["task_id"] for x in rel] == ["c1", "c2"] and not any("cards" in x for x in rel)
+    assert rel[0]["why"] == "обе пробы PASS на v1: выпуск исполнителем по процедуре проекта"
+
+
+@pytest.mark.parametrize("toml,needle", [
+    ('[release]\nmode = "executor"\nbatch = 0', "release.batch"),
+    ('[release]\nmode = "executor"\nbatch = 11', "release.batch"),
+    ('[release]\nmode = "executor"\nbatch = "2"', "release.batch"),
+    ('[release]\nmode = "executor"\nbatch = true', "release.batch"),
+    ('[release]\nmode = "cmd"\ncmd = "deploy.sh"\nbatch = 2', "только при mode = \"executor\""),
+    ('[release]\nbatch = 3', "только при mode = \"executor\""),
+])
+def test_release_batch_config_validation(tmp_path, toml, needle):
+    with pytest.raises(Exception) as info:
+        _offline(tmp_path, extra_toml='[probes]\nrequired = ["ui", "api"]\n' + toml)
+    assert type(info.value).__name__ == "LeanError" and needle in str(info.value) and info.value.code == 2, info.value
+
+
+def test_release_train_mate_failing_on_combined_version_blocks_the_other(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "ready = 8", extra_toml='[probes]\nrequired = ["ui", "api"]\n[release]\nmode = "executor"\nbatch = 2')
+    a = {"id": "a", "version": 3, "status": "ready", "title": "А", "candidate": "m12", "release_candidate": "m12"}
+    b = {"id": "b", "version": 3, "status": "ready", "title": "Б", "candidate": "m12", "release_candidate": "m12"}
+    state.data["releases"] = {"a:v1": {"attempts": 1}, "b:v2": {"attempts": 1}, "a:m12": {"recombined": 1}, "b:m12": {"recombined": 1}}
+    data = {"tasks": [a, b], "entries": _probe_audits("b", "m12")}
+    out = mod.assess(data, cfg, state)  # a is still being probed on m12: b waits for it
+    assert not any(x["type"] == "release" for x in out.actions)
+    assert {x["task_id"]: x.get("reprobe") for x in out.awaiting} == {"b": ["a"]}
+    assert "b (m12) ждёт перепроверки общей версии у a" in "\n".join(mod.standing_lines(cfg, out))
+    a.update({"status": "in_progress", "version": 4})  # a FAILed on m12 and went back to work
+    out = mod.assess(data, cfg, state)
+    assert not any(x["type"] == "release" for x in out.actions), out.actions
+    assert any(v.startswith("b: общая версия m12 собрана и с a (in_progress)") for v in out.violations), out.violations
+    a.update({"status": "ready", "version": 5})
+    data["entries"] += _probe_audits("a", "m12")  # both pass on m12: one train for both
+    out = mod.assess(data, cfg, state)
+    rel = [x for x in out.actions if x["type"] == "release"]
+    assert [[c["task_id"] for c in x["cards"]] for x in rel] == [["a", "b"]], rel
+
+
+def _train_run(mod, tmp_path, cards):
+    d = tmp_path / "run"
+    d.mkdir(exist_ok=True)
+    return {"role": "release", "task_id": cards[0][0], "candidate": cards[0][1], "dir": str(d), "status": "exited",
+            "started_at": mod.iso(), "cards": [{"task_id": t, "candidate": c} for t, c in cards]}
+
+
+def test_release_train_recombine_and_skip_are_bounded(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "executor_retries = 1", extra_toml='[probes]\nrequired = ["ui", "api"]\n[release]\nmode = "executor"\nbatch = 2')
+    cfg.enforce = True
+    board = _Writes()
+    state.data["releases"] = {"a:m1": {"recombined": 2}}
+    r = _train_run(mod, tmp_path, [("a", "m1"), ("b", "v2")])
+    data = {"tasks": [{"id": "a", "version": 1, "status": "ready", "candidate": "m2"},
+                      {"id": "b", "version": 1, "status": "ready", "candidate": "v2"}], "entries": []}
+    effect = mod.release_effect_batch(cfg, state, board, "run-1", r, data, "")
+    assert effect == "выпущено 0 из 2: a возвращено на перепроверку (m2) · удержание у владельца; b не выпущено", effect
+    assert state.data["releases"]["a:m2"]["recombined"] == 3 and state.data["releases"]["a:m2"]["exhausted"]
+    assert [w[1] for w in board.writes] == ["a"] and board.writes[0][2]["status"] == "hold"
+    assert state.data["releases"]["b:v2"]["skipped"] == 1 and not state.data["releases"]["b:v2"].get("exhausted")
+    data["tasks"][0].update({"candidate": "m3"})
+    mod.release_effect_batch(cfg, state, board, "run-2", _train_run(mod, tmp_path, [("a", "m2"), ("b", "v2")]), data, "")
+    assert state.data["releases"]["b:v2"]["skipped"] == 2 and state.data["releases"]["b:v2"]["exhausted"]
+    state.data["awaiting_release"] = {"b:v2": {"task_id": "b", "candidate": "v2", "since": mod.iso()}}  # b never left ready
+    out = mod.assess({"tasks": [data["tasks"][1]], "entries": _probe_audits("b", "v2")}, cfg, state)
+    assert any(v.startswith("b: пачки 2 раз не выпустили v2 — нужен владелец") for v in out.violations), out.violations
+
+
+def _running_train(mod, state, tmp_path, cards, rid="release-a-1"):
+    d = tmp_path / rid
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "stdout.log").write_text("x")
+    state.data["runs"][rid] = {"role": "release", "status": "running", "task_id": cards[0][0], "candidate": cards[0][1],
+                               "mode": "executor", "started_at": mod.iso(), "dir": str(d), "pid": 2**22 + 7, "account": "a",
+                               "cards": [{"task_id": t, "candidate": c} for t, c in cards]}
+
+
+def test_release_train_no_news_or_gate_while_the_train_runs(tmp_path):
+    toml = '[release]\nmode = "executor"\nbatch = 2\n[news]\nenabled = true\n'
+    mod, cfg, state = _offline(tmp_path, "ready = 4\nrelease_slots = 1", extra_toml=toml)
+    state.data["dispatched"]["a"] = {"retries": 0, "returns": 0}
+    a1 = {"id": "a", "version": 1, "status": "ready", "candidate": "v1", "title": "A", "criterion": "k"}
+    b1 = {"id": "b", "version": 1, "status": "ready", "candidate": "v2", "title": "B", "criterion": "k"}
+    ent = _probe_audits("a", "v1") + _probe_audits("b", "v2")
+    mod.assess({"tasks": [a1, b1], "entries": ent}, cfg, state)
+    _running_train(mod, state, tmp_path, [("a", "v1"), ("b", "v2")])
+    # Mid-run the agent marks a released on a version nobody probed: the run's effect judges it, not the news loop.
+    a2 = dict(a1, version=2, status="released", release_candidate="x9", released_at=mod.iso())
+    res = mod.assess({"tasks": [a2, b1], "entries": ent}, cfg, state)
+    assert not [x for x in res.actions if x["type"] in {"news", "gate"} and x.get("task_id") == "a"]
+    assert "a" not in state.data["news"]
+
+
+def test_release_train_mates_on_one_combined_version_ship_in_one_run(tmp_path):
+    toml = '[release]\nmode = "executor"\nbatch = 2\n'
+    mod, cfg, state = _offline(tmp_path, "ready = 4\nrelease_slots = 2", extra_toml=toml)
+    st = state.data.setdefault("releases", {})
+    st["a:m"] = {"recombined": 1}
+    st["b:m"] = {"recombined": 1}
+    a = {"id": "a", "version": 3, "status": "ready", "candidate": "m", "priority": "P1"}
+    c = {"id": "c", "version": 1, "status": "ready", "candidate": "c1", "priority": "P2"}
+    b = {"id": "b", "version": 3, "status": "ready", "candidate": "m", "priority": "P3"}
+    d = {"id": "d", "version": 1, "status": "ready", "candidate": "d1", "priority": "P4"}
+    ent = _probe_audits("a", "m") + _probe_audits("b", "m") + _probe_audits("c", "c1") + _probe_audits("d", "d1")
+    res = mod.assess({"tasks": [a, b, c, d], "entries": ent}, cfg, state)
+    runs = [[y["task_id"] for y in x.get("cards", [{"task_id": x["task_id"]}])] for x in res.actions if x["type"] == "release"]
+    # m is deployed once, for exactly its mates; c and d form the second train.
+    assert runs == [["a", "b"], ["c", "d"]]

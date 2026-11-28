@@ -246,8 +246,9 @@ def build_snapshot(lean, cfg, state, data: dict | None, history: list[dict], now
             running_by_task.setdefault(r.get("task_id") or "", []).append(r)
 
     awaiting_ids = {x["task_id"] for x in a.awaiting}
-    release_running = {r.get("task_id") for r in runs.values() if isinstance(r, dict)
-                       and r.get("role") == "release" and r.get("status") == "running"}
+    cards_of = getattr(lean, "release_cards", None) or (lambda r: {r.get("task_id"): r.get("candidate")})  # a release train
+    release_running = {tid for r in runs.values() if isinstance(r, dict)
+                       and r.get("role") == "release" and r.get("status") == "running" for tid in cards_of(r)}
     proposed_ids = {p["task_id"] for p in a.proposed}
     seen = state.data.get("tasks") or {}
 

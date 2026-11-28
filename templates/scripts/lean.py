@@ -13,7 +13,7 @@ executor placed on itself (once), collects every question to people in one
 inbox grouped by addressee with overdue escalation, raises an andon when the
 line stands idle longer than ``limits.idle_minutes`` (and a pace andon below
 ``limits.target_releases_per_hour``), releases checked cards itself when
-``[release] mode`` is executor or cmd, asks a one-off owner-decision agent
+``[release] mode`` is executor or cmd (executor: one card per run, or a train of up to ``[release] batch``), asks a one-off owner-decision agent
 (``[decider]``) to settle questions addressed to the owner within
 ``[authorizations]``, refills the queue through a planner (idle, or below
 ``planner.min_queue``), and triggers the release news. Each executor
@@ -396,18 +396,20 @@ def load_planner(value: Any) -> dict:
     return out
 
 
-RELEASE_DEFAULTS = {"mode": "owner", "cmd": "", "windows_note": "", "defer_minutes": 30}
+RELEASE_DEFAULTS = {"mode": "owner", "cmd": "", "windows_note": "", "defer_minutes": 30, "batch": 1}
 RELEASE_MODES = ("owner", "executor", "cmd")
 RELEASE_DEFER_CODE = 75   # release.cmd exit code "not now" (EX_TEMPFAIL): the window is closed, retry after defer_minutes
 DECIDER_RELEASE_RETRIES = 1  # returns to ready by the owner-decision agent after failed releases of one candidate
+RELEASE_RECOMBINE_LIMIT = 2  # returns of one card for a re-probe of a combined release version before the owner decides
 
 
 def load_release(value: Any) -> dict:
-    """[release]: {mode, cmd, windows_note, defer_minutes}. mode owner (default: the owner releases, the conveyor only
-    reports), executor (a one-off release run per checked card) or cmd (the project's release command). Refuses
-    (code 2) a non-table, unknown keys, an unknown mode, non-string values, mode cmd without a command, windows_note in
-    mode cmd (a command cannot read prose: it keeps the windows itself and exits 75 when closed) and defer_minutes
-    outside 1..1440."""
+    """[release]: {mode, cmd, windows_note, defer_minutes, batch}. mode owner (default: the owner releases, the conveyor
+    only reports), executor (a one-off release run per checked card, or per train of up to ``batch`` cards) or cmd (the
+    project's release command). Refuses (code 2) a non-table, unknown keys, an unknown mode, non-string values, mode cmd
+    without a command, windows_note in mode cmd (a command cannot read prose: it keeps the windows itself and exits 75
+    when closed), defer_minutes outside 1..1440, batch outside 1..10 and batch > 1 in mode cmd (the command receives
+    one LEAN_TASK_ID and one LEAN_CANDIDATE)."""
     if value is None:
         return dict(RELEASE_DEFAULTS)
     if not isinstance(value, dict):
@@ -431,6 +433,11 @@ def load_release(value: Any) -> dict:
                         f"завершается с кодом {RELEASE_DEFER_CODE}, конвейер повторит через release.defer_minutes; уберите windows_note", 2)
     if type(out["defer_minutes"]) is not int or not 1 <= out["defer_minutes"] <= 1440:
         raise LeanError(f"release.defer_minutes должен быть целым числом от 1 до 1440, сейчас {out['defer_minutes']!r}", 2)
+    if type(out["batch"]) is not int or not 1 <= out["batch"] <= 10:
+        raise LeanError(f"release.batch должен быть целым числом от 1 до 10, сейчас {out['batch']!r}", 2)
+    if out["batch"] > 1 and out["mode"] != "executor":
+        raise LeanError(f"release.batch = {out['batch']} действует только при mode = \"executor\": команда выпуска получает одну "
+                        "карточку (LEAN_TASK_ID, LEAN_CANDIDATE), а владелец выпускает сам; уберите batch или смените mode", 2)
     return out
 
 
@@ -829,6 +836,55 @@ def visible_tasks(data: dict, cfg: Config) -> list:
             and t.get("id") not in ignore_ids and (t.get("workstream") or "") not in ignore_streams]
 
 
+def probes_index(entries: list) -> dict:
+    """{task_id: {candidate: {kind: audit}}} of probe audits, attributed by the audit's own fields (the id only names
+    the kind). Shared by assess() and the release train's effect, which judges a fresh board read."""
+    out: dict = {}
+    for a in entries:
+        if not isinstance(a, dict) or a.get("kind", "audit") != "audit":
+            continue
+        aid = str(a.get("id") or "")
+        if not aid.startswith("probe-"):
+            continue
+        kind = aid.split("-", 2)[1]
+        tid = a.get("task_id") or ""
+        cand = str(a.get("candidate") or "").strip()
+        if kind in {"ui", "api"} and tid:
+            out.setdefault(tid, {}).setdefault(cand, {})[kind] = a
+    return out
+
+
+def release_cards(r: dict) -> dict:
+    """{task_id: candidate} of a run: the release train's card list when recorded (run["cards"]), else the run's own
+    card. Every rule that asks "is a release working on this card" reads it, so a train never shares a card."""
+    out = {}
+    for c in r.get("cards") if isinstance(r.get("cards"), list) else []:
+        if isinstance(c, dict) and str(c.get("task_id") or "").strip():
+            out[str(c["task_id"])] = str(c.get("candidate") or "")
+    return out or {str(r.get("task_id") or ""): str(r.get("candidate") or "")}
+
+
+def release_cover(t: dict, probes: dict, required: list, rel: dict | None) -> str:
+    """The version a released card is covered by, or "" when it is not. Covered: all required probes PASS on the
+    card's release_candidate (released_candidate; candidate when neither is named), or — a release train shipped the
+    newest candidate that contains this card's change — the card passed on its own candidate and the conveyor recorded
+    (state releases[card:candidate]["cover"]) that its train deployed a batch-mate's candidate with all probes PASS."""
+    cand = str(t.get("candidate") or "").strip()
+    rc = str(t.get("release_candidate") or t.get("released_candidate") or "").strip() or cand
+    mine = probes.get(t.get("id"), {})
+
+    def passed(tid_probes: dict, version: str) -> bool:
+        have = tid_probes.get(version, {}) if version else {}
+        return bool(version) and all(have.get(k, {}).get("verdict") == "PASS" for k in required)
+    if passed(mine, rc):
+        return rc
+    rel = rel if isinstance(rel, dict) else {}
+    cover = rel.get("cover") if isinstance(rel.get("cover"), dict) else {}
+    if cover and cover.get("version") == rc and passed(mine, cand) and passed(probes.get(cover.get("by"), {}), rc):
+        return rc
+    return ""
+
+
 RELEASE_PROOF_FIELDS = ("release_evidence", "release_receipt")
 RELEASE_MARK_FIELDS = ("released_at",) + RELEASE_PROOF_FIELDS
 
@@ -912,17 +968,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         elif t.get("version") != parked_version and is_deferred(t):
             actions_unpark = True
 
-    # Probes per task per candidate, attributed by the audit's own fields (the id only names the kind).
-    probes_by_task: dict = {}
-    for a in audits:
-        aid = a.get("id", "")
-        if not aid.startswith("probe-"):
-            continue
-        kind = aid.split("-", 2)[1]
-        tid = a.get("task_id") or ""
-        cand = str(a.get("candidate") or "").strip()
-        if kind in {"ui", "api"} and tid:
-            probes_by_task.setdefault(tid, {}).setdefault(cand, {})[kind] = a
+    probes_by_task = probes_index(audits)
 
     violations, actions, asks, executor_waits = [], [], [], []
     lim_ip, lim_ready = int(cfg.limits["in_progress"]), int(cfg.limits["ready"])
@@ -993,7 +1039,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     fails = []
     owner_wait: dict = {}  # ready card id -> "release" (all probes PASS) | "probes" (ran, not confirmed): waits for the owner
     running_release = [r for r in state.data["runs"].values() if isinstance(r, dict) and r.get("role") == "release" and r.get("status") == "running"]
-    releasing = {r.get("task_id") for r in running_release}
+    releasing = {tid for r in running_release for tid in release_cards(r)}
     for a in audits:
         if a.get("verdict") != "FAIL":
             continue
@@ -1044,6 +1090,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     for gone in [k for k in releases if not any(str(k).startswith(f"{tid}:") for tid in by_id)]:
         releases.pop(gone, None)  # the card left the board (or the line's view): its release record goes too
     release_budget = max(0, int(cfg.limits["release_slots"]) - len(running_release))
+    eligible: list = []  # (card, candidate, key, awaiting record): checked cards a free release slot may take
     for t in sorted(ready, key=prio_key):
         cand = str(t.get("candidate") or "").strip()
         bad_cand = "" if cand and not re.search(r"\s", cand) else (
@@ -1109,9 +1156,12 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             nb_raw = str(t.get("release_not_before") or "").strip()
             nb = parse_ts(nb_raw) if nb_raw else None
             proof = release_proof(t, now_, seen.get(t["id"], {}).get("release_mark"))
-            if any(r.get("task_id") == t["id"] for r in running_release):
+            live = next((r for r in running_release if t["id"] in release_cards(r)), None)
+            if live is not None:
                 rec["live"] = True  # a release run works on it: flow
-            elif proof and not rel.get("adopted") and not rel.get("attempts"):
+                if len(release_cards(live)) > 1:
+                    rec["batch"] = list(release_cards(live))
+            elif proof and not rel.get("adopted") and not rel.get("attempts") and not rel.get("recombined"):
                 # Only a release the conveyor did not run itself (e.g. an executor deployed and returned the card to
                 # ready): after a conveyor attempt, the release run's own record decides.
                 actions.append({"type": "adopt_release", "task_id": t["id"], "candidate": cand, "key": key, "proof": proof,
@@ -1128,14 +1178,97 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                 rec["not_before"] = rel["deferred_until"]
             elif rel.get("exhausted"):
                 owner_wait[t["id"]] = "release"
-                violations.append(f"{t['id']}: выпуск {cand} не удался {rel.get('failures', 0)} раз — нужен владелец")
+                violations.append(f"{t['id']}: " + (str(rel["why"]) if rel.get("why") else
+                                                    f"выпуск {cand} не удался {rel.get('failures', 0)} раз") + " — нужен владелец")
             elif release_budget <= 0 or (release_mode == "executor" and not accounts_ok):
                 rec["slot"] = True  # waits for a free release slot (or an account): the andon below tells
             else:
-                release_budget -= 1
-                actions.append({"type": "release", "task_id": t["id"], "candidate": cand, "key": key,
-                                "why": f"обе пробы PASS на {cand}: выпуск "
-                                       + ("исполнителем по процедуре проекта" if release_mode == "executor" else "командой проекта")})
+                eligible.append((t, cand, key, rec))
+    # A card a train returned on a combined version waits while another card returned on the same version is still
+    # being probed there (not all PASS, no FAIL): the train ships them together, never the version half-checked.
+    # Mates are the other cards a train returned on the same version (releases[mate:version]["recombined"]), wherever
+    # they are now: released there or ready with all PASS there — fine; still being probed there — wait; anything else
+    # (FAIL, returned to work, hold, another candidate, probes ran without PASS) — the version is not checked for every
+    # change it carries: no automatic release, the owner decides.
+    def train_mates(t: dict, cand: str) -> tuple[list, list]:
+        mine = releases.get(f"{t['id']}:{cand}")
+        if not isinstance(mine, dict) or not mine.get("recombined"):
+            return [], []
+        waiting, blocked = [], []
+        for k, v in releases.items():
+            mid = str(k)[: -len(cand) - 1] if str(k).endswith(f":{cand}") else ""
+            if not mid or mid == t["id"] or not isinstance(v, dict) or not v.get("recombined"):
+                continue
+            o = by_id.get(mid)
+            if o is None:
+                continue  # left the board (or the line's view): nothing ships on its behalf
+            ocand = str(o.get("candidate") or "").strip()
+            have = probes_by_task.get(mid, {}).get(cand, {})
+            all_pass = bool(required) and all(have.get(x, {}).get("verdict") == "PASS" for x in required)
+            if o.get("status") in {"released", "done"} and (str(o.get("release_candidate") or "").strip() or ocand) == cand:
+                continue
+            if o.get("status") == "ready" and ocand == cand:
+                if all_pass:
+                    continue
+                ran = set(state.data["probes"].get(f"{mid}:{cand}", [])) >= set(required)
+                if not ran and not any(have.get(x, {}).get("verdict") == "FAIL" for x in required):
+                    waiting.append(mid)
+                    continue
+            blocked.append(f"{mid} ({o.get('status')}{', ' + ocand if ocand != cand else ''})")
+        return waiting, blocked
+    kept = []
+    for x in eligible:
+        waiting, blocked = train_mates(x[0], x[1])
+        if blocked:
+            owner_wait[x[0]["id"]] = "release"
+            violations.append(f"{x[0]['id']}: общая версия {x[1]} собрана и с {', '.join(blocked)}, а там она не подтверждена пробами — "
+                              "выпуск не запускаю, нужен владелец")
+        elif waiting:
+            x[3]["reprobe"] = waiting
+        else:
+            kept.append(x)
+    eligible = kept
+    # One release run per free slot, for up to release.batch eligible cards in priority order (a release train);
+    # batch = 1 is one card per run. Cards past the free slots wait for a slot. Cards a train returned on one combined
+    # version (recombined there) form their own run, all together and nothing else: that version is checked for exactly
+    # them, so it is deployed once, and adding another card would force yet another combined version.
+    size = int(cfg.release.get("batch") or 1)
+
+    def recombined_on(x: tuple) -> bool:
+        r = releases.get(x[2])
+        return isinstance(r, dict) and bool(r.get("recombined"))
+    chunks, pending = [], list(eligible)
+    while pending:
+        head = pending.pop(0)
+        if recombined_on(head):
+            group = [head] + [x for x in pending if x[1] == head[1] and recombined_on(x)]
+            pending = [x for x in pending if x not in group]
+            chunks.append(group)
+            continue
+        group = [head]
+        for x in list(pending):
+            if len(group) >= size:
+                break
+            if not recombined_on(x):
+                group.append(x)
+                pending.remove(x)
+        chunks.append(group)
+    for chunk in chunks:
+        if release_budget <= 0:
+            for *_, rec in chunk:
+                rec["slot"] = True
+            continue
+        release_budget -= 1
+        t, cand, key, _ = chunk[0]
+        how = "исполнителем по процедуре проекта" if release_mode == "executor" else "командой проекта"
+        if len(chunk) == 1:
+            actions.append({"type": "release", "task_id": t["id"], "candidate": cand, "key": key,
+                            "why": f"обе пробы PASS на {cand}: выпуск {how}"})
+            continue
+        actions.append({"type": "release", "task_id": t["id"], "candidate": cand, "key": key,
+                        "cards": [{"task_id": x[0]["id"], "candidate": x[1], "key": x[2]} for x in chunk],
+                        "why": f"пробы PASS у {len(chunk)} карточек: выпуск пачкой "
+                               + ", ".join(f"{x[0]['id']} ({x[1]})" for x in chunk) + f" {how}"})
     state.data["awaiting_release"] = awaiting_now  # a card that left ready or changed candidate is dropped here
     # Released by the owner-decision agent without a release (decider_effect): no news, no pace, until someone edits it.
     fake_released = state.data.get("decider_released") if isinstance(state.data.get("decider_released"), dict) else {}
@@ -1147,21 +1280,33 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     for t in tasks:
         if t["status"] not in {"released", "done"}:
             continue
+        if t["id"] in releasing:
+            # A release run is still working on this card: its effect judges what was deployed (a train card on its
+            # release_candidate, possibly into hold) — gate and news wait until the run ends.
+            continue
         if t["status"] == "released" and t["id"] in fake_released:
             violations.append(f"{t['id']}: released поставлен агентом решений без выпуска — новость и темп не считаю, нужен владелец")
             continue
         cand = str(t.get("candidate") or "").strip()
-        have = probes_by_task.get(t["id"], {}).get(cand, {}) if cand else {}
+        # A card a release train shipped is judged on the version it shipped (release_candidate): PASS of every required
+        # probe there, or the conveyor's recorded train cover (release_cover). Any other card keeps the one-card rule:
+        # PASS on its candidate.
+        train_rel = releases.get(f"{t['id']}:{cand}") if isinstance(releases.get(f"{t['id']}:{cand}"), dict) else {}
+        rc = (str(t.get("release_candidate") or t.get("released_candidate") or "").strip() or cand) if train_rel.get("train") else cand
+        have = probes_by_task.get(t["id"], {}).get(rc, {}) if rc else {}
         missing = [k for k in required if have.get(k, {}).get("verdict") != "PASS"]
+        if missing and rc and train_rel.get("train") and release_cover(t, probes_by_task, required, train_rel):
+            missing = []
         observed_release = seen.get(t["id"], {}).get("prev_status") in {"open", "in_progress", "ready", "hold", "not_verified"}
         ours = t["id"] in state.data["dispatched"] or any(k.startswith(f"{t['id']}:") for k in state.data["probes"])
         if required and missing and observed_release:
-            key = f"gate:{t['id']}:{cand or 'none'}"
+            key = f"gate:{t['id']}:{rc or 'none'}"
             if key in state.data["returns"]:
                 pass
             elif ours and t["status"] == "released":
                 actions.append({"type": "gate", "task_id": t["id"], "key": key, "candidate": cand,
-                                "why": "выпущено без PASS проб: " + ", ".join(missing) + (" и без candidate" if not cand else "")})
+                                "why": "выпущено без PASS проб: " + ", ".join(missing) + (" и без candidate" if not cand else "")
+                                       + (f" на выпущенной версии {rc}" if rc != cand else "")})
             else:
                 violations.append(f"{t['id']}: {t['status']} без PASS проб ({', '.join(missing)}) — карточка вне конвейера, статус не меняю")
         # News after release.
@@ -1227,7 +1372,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         ended = parse_ts(r.get("ended_at"))
         if ended is None or ended < recent_cut:
             continue
-        if r.get("role") == "release" and (by_id.get(r.get("task_id") or "") or {}).get("status") in {"released", "done"}:
+        if r.get("role") == "release" and all((by_id.get(x) or {}).get("status") in {"released", "done"} for x in release_cards(r)):
             continue
         violations.append(str(r["violation"]))
     # Definition of ready: a card without an acceptance criterion is a question to its author, not work.
@@ -1707,6 +1852,55 @@ def brief_release(cfg: Config, t: dict, candidate: str, actor: str) -> str:
 """
 
 
+def brief_release_batch(cfg: Config, cards: list, probes: dict, actor: str) -> str:
+    """Brief for a release train (release.batch > 1, mode executor): one release version for up to N checked cards.
+    ``cards`` = [(card, candidate)] in priority order; ``probes`` = Assessment.probes_by_task (the PASS audit ids are
+    listed per card). The run ships only a version every shipped card has PASS probes for; a new combined version is
+    written to the cards as candidate and returned to the conveyor for probes."""
+    if len(cards) < 2:
+        raise LeanError("пачка выпуска — от двух карточек; одна карточка выпускается обычным брифом")
+    first = cards[0][0]["id"]
+    required = list(cfg.probes.get("required") or [])
+    window = cfg.release.get("windows_note") or "В конфигурации окна не заданы: окна и запреты ищи в стандарте и постоянных решениях проекта."
+    rows = []
+    for t, cand in cards:
+        have = probes.get(t["id"], {}).get(cand, {})
+        ids = ", ".join(str(have[k].get("id") or k) for k in required if k in have) or "—"
+        rows.append(f"### {t['id']} · {clip(t.get('title', ''), 120)}\ncandidate: {cand} · пробы PASS: {ids}\n"
+                    f"критерий: {clip(t.get('criterion') or t.get('next') or t.get('title'), 320)}")
+    ids = ", ".join(t["id"] for t, _ in cards)
+    return f"""# Задание конвейера · выпуск · пачка из {len(cards)} · карточка {first} · карточки {ids}
+Проект {cfg.name}, корень {cfg.root}. У каждой карточки ниже все обязательные пробы ({", ".join(required)}) прошли на её версии candidate. Ты одноразовый выпускающий пачки: выпусти одну версию, в которой ровно изменения этих карточек, по процедуре выпуска проекта и завершись. Карточки вне пачки не трогай, код не меняй (сборка версии выпуска из готовых изменений — только если её требует стандарт).
+
+## Карточки пачки (по приоритету)
+{chr(10).join(rows)}
+
+## Окно выпуска
+{window}
+
+## Что сделать
+1. Найди процедуру выпуска проекта (стандарт, AGENTS.md, README, скрипты выпуска) и постоянные решения ниже.
+2. Сначала окно: если выпуск сейчас не разрешён, запиши в каждую карточку пачки release_not_before (ISO 8601 с зоной, ближайшее разрешённое время) и lean_note с причиной, статусы не меняй и завершись.
+3. Выбери версию выпуска V и карточки, которые она выпускает:
+   а) версии — коммиты одной истории, и самая новая содержит остальные (они её предки): посмотри журнал между версией в рабочей среде (последний выпуск) и самой новой. Там только изменения карточек пачки — V = самая новая, выпускаются все;
+   б) в этом журнале есть изменения карточек вне пачки без PASS проб или изменения без карточки: выпусти только карточки, чьи изменения входят чисто (V — самая новая из их версий без постороннего), или одну карточку на её версии; остальным — короткий lean_note с причиной, статус и поля не трогай;
+   в) версии независимы (разные ветки, образы, артефакты): собери V по стандарту проекта (слияние или сборка) из версий выпускаемых карточек.
+4. Выпускать можно только версию, на которой у каждой выпускаемой карточки есть PASS проб: V равна её candidate или (случай а) V — candidate другой карточки пачки с PASS, и изменение этой карточки в V входит.
+5. V не совпадает ни с одной candidate пачки — это новая версия, её никто не проверял: не выкатывай. Каждой карточке, которую выпустишь в V: candidate "V", release_candidate "V", lean_note (из каких версий собрана V), статус ready. released_at, release_evidence и release_receipt не пиши. Конвейер проверит V пробами и снова отдаст пачку на выпуск. Завершись.
+6. Иначе подготовь откат (как вернуть текущую рабочую версию), переключи рабочую среду на V, выполни дымовую проверку сценариев всех выпускаемых карточек. Квитанции с кодом выхода — в outputs/lean/{first}/release/.
+7. Дымовая проверка прошла: каждой выпущенной карточке status "released", released_at (ISO сейчас, с зоной), release_candidate "V", release_evidence (путь квитанции). Поле candidate не меняй. Невыпущенные карточки остаются ready.
+8. Не прошла: откати на прежнюю версию, убедись, что откат работает, и переведи выпускавшиеся карточки в hold: blocker (что сломалось, что откатано, путь квитанции), blocker_owner "владелец", due (ISO, через сутки). Поля released_at и release_evidence не пиши: они означают успешный выпуск.
+9. Выпуск требует того, что решает только владелец ({"; ".join(ESCALATE_ONLY)}) — не выпускай: hold с blocker_owner "владелец" и blocker с причиной.
+
+{authorizations_block(cfg)}
+## Доска
+{board_rules(cfg)} actor: "{actor}".
+
+## Стандарт
+{clip(cfg.standard_text, int(cfg.limits.get('standard_chars') or 4000))}
+"""
+
+
 def brief_release_cmd(cfg: Config, t: dict, candidate: str) -> str:
     """Record of a release by the project's command (release.mode = "cmd"): the command reads LEAN_* variables."""
     return f"""# Задание конвейера · выпуск командой · карточка {t['id']} · версия {candidate}
@@ -1860,9 +2054,10 @@ def worker_argv(cfg: Config, role: str, brief_path: Path, last_path: Path, run_d
 
 
 def spawn(cfg: Config, state: State, role: str, task: dict, brief: str, env_extra: dict | None = None, **meta) -> str:
+    mine = set(release_cards({"task_id": task["id"], "cards": meta.get("cards")}))
     for r in state.data["runs"].values():
-        if r.get("status") == "running" and r.get("task_id") == task["id"] and r.get("role") == role:
-            raise LeanError(f"Для {task['id']} уже работает {role}")
+        if r.get("status") == "running" and r.get("role") == role and mine & set(release_cards(r)):
+            raise LeanError(f"Для {', '.join(sorted(mine & set(release_cards(r))))} уже работает {role}")
     state.data["seq"] = int(state.data.get("seq", 0)) + 1
     run_id = f"{role}-{task['id']}-{now().strftime('%Y%m%d-%H%M%S')}-{state.data['seq']}"
     run_dir = cfg.state_dir / "runs" / run_id
@@ -2255,6 +2450,8 @@ def finished_status(r: dict) -> tuple[str, str]:
         return "✗", "снят технологом" if r.get("kill_requested") else f"остановлен ({r.get('why') or 'вручную'})"
     if r.get("quota"):
         return "⚠", "упёрся в лимит аккаунта"
+    if r.get("role") == "release" and len(release_cards(r)) > 1 and r.get("status") == "exited":
+        return ("⚠" if r.get("violation") else "✓"), "пачка · " + clip(effect, 160)
     if r.get("role") == "release":
         if effect.startswith("выпущено на другой"):
             return "⚠", "выпущено не на той версии"
@@ -2635,8 +2832,12 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
                 effect = f"ничего не записано? доска не перечитана ({clip(error, 80)})"
                 r["violation"] = f"{r['role']}: итог запуска {run_id} не проверен — доска не перечитана"
                 if r["role"] == "release":  # unknown outcome of a production release: never repeat it blindly
-                    rel = state.data.setdefault("releases", {}).setdefault(f"{tid}:{r.get('candidate', '')}", {})
-                    rel.update({"failures": int(rel.get("failures", 0)) + 1, "exhausted": True})
+                    train = len(release_cards(r)) > 1
+                    for ctid, ccand in release_cards(r).items():
+                        rel = state.data.setdefault("releases", {}).setdefault(f"{ctid}:{ccand}", {})
+                        rel.update({"failures": int(rel.get("failures", 0)) + 1, "exhausted": True})
+                        if train:  # whatever the train deployed, the gate judges each card on its release_candidate
+                            rel["train"] = run_id
             if fresh is not None:
                 effect = (release_effect(cfg, state, board, run_id, r, fresh, out) if r["role"] == "release"
                           else decider_effect(cfg, state, board, run_id, r, fresh))
@@ -2663,6 +2864,8 @@ def release_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
     "откат, удержание" / "ничего не записано" (the last two are failures: r["violation"]; repeated nothing-written
     past limits.executor_retries puts the card on hold to the owner). Cmd mode: exit code 0 -> the conveyor writes
     released, released_at, release_evidence (the run log); otherwise hold to the owner with the log tail."""
+    if len(release_cards(r)) > 1:
+        return release_effect_batch(cfg, state, board, run_id, r, data, out)
     tid, cand = r.get("task_id") or "", str(r.get("candidate") or "")
     key = f"{tid}:{cand}"
     if not isinstance(state.data.get("releases"), dict):
@@ -2755,6 +2958,136 @@ def release_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
                 f"Конвейер: выпуск {cand} {rel['failures']} раз завершился без результата на доске. Хвост вывода: {out[-250:]}",
                 "release-exhausted-hold")
     return effect
+
+
+def release_effect_batch(cfg: Config, state: State, board: Any, run_id: str, r: dict, data: dict, out: str) -> str:
+    """Judge a finished release train (run["cards"]) card by card on the fresh board: "выпущено" (released on a version
+    the card has PASS probes for, or its train's batch-mate candidate that passed: recorded as the card's cover), "возвращено
+    на перепроверку (V)" (ready on a new combined candidate: not a failure, bounded by RELEASE_RECOMBINE_LIMIT), "отложено
+    до HH:MM", "откат, удержание", "не выпущено" (the run shipped or returned others and left this one: bounded by
+    limits.executor_retries), "ничего не записано" (the whole run wrote nothing: counted per card as for one card).
+    A card released on a version without its PASS is a violation (the gate in assess() returns it). Returns
+    "выпущено K из N: <per card>"; per-card violations are joined into r["violation"]."""
+    cards = release_cards(r)
+    required = list(cfg.probes.get("required") or [])
+    probes = probes_index(data.get("entries", []) or [])
+    tasks = {t["id"]: t for t in data.get("tasks", []) if isinstance(t, dict) and t.get("id")}
+    if not isinstance(state.data.get("releases"), dict):
+        state.data["releases"] = {}
+    releases = state.data["releases"]
+    act = cfg.enforced("release")
+    now_ = now()
+    log = Path(r["dir"]) / "stdout.log"
+    log_ref = str(log.relative_to(Path.home())) if log.is_relative_to(Path.home()) else str(log)
+    retries = int(cfg.limits["executor_retries"])
+
+    def passed(tid: str, version: str) -> bool:
+        have = probes.get(tid, {}).get(version, {}) if version else {}
+        return bool(version) and bool(required) and all(have.get(k, {}).get("verdict") == "PASS" for k in required)
+
+    def put(t: dict, fields: dict) -> None:
+        rec = board.write("task", t["id"], fields, t.get("version"))
+        t.update(fields)
+        t["version"] = (rec.get("record") or {}).get("version", (t.get("version") or 0) + 1) if isinstance(rec, dict) else t.get("version")
+    outcomes, violations, pending, shipped = {}, [], [], 0
+    for tid, cand in cards.items():
+        rel = releases.setdefault(f"{tid}:{cand}", {})
+        t = tasks.get(tid)
+        if t is None:
+            outcomes[tid] = "карточка не найдена"
+            violations.append(f"{tid}: выпуск пачки {cand} — карточка исчезла с доски")
+            continue
+        status, cur = t.get("status"), str(t.get("candidate") or "").strip()
+        nb = parse_ts(str(t.get("release_not_before") or "").strip())
+        if status in {"released", "done"}:
+            rc = str(t.get("release_candidate") or t.get("released_candidate") or "").strip() or cur
+            mate = None
+            if not passed(tid, rc) and cur == cand and passed(tid, cand):
+                mate = next((m for m, mc in cards.items() if m != tid and mc == rc and passed(m, rc)), None)
+            rel["train"] = run_id  # the gate judges this card on its release_candidate
+            if not passed(tid, rc) and mate is None:
+                # Production may now run a version nobody probed for this card: the owner settles it (never re-released
+                # automatically — the hold takes the card out of ready).
+                outcomes[tid] = f"выпущено без PASS на {rc or '—'}, удержание"
+                violations.append(f"{tid}: пачка выпустила {rc or 'версию без имени'} без PASS проб карточки на этой версии — удержание у владельца")
+                rel.update({"exhausted": True, "failures": int(rel.get("failures", 0)) + 1})
+                if act:
+                    try:
+                        put(t, {"status": "hold", "blocker_owner": "владелец", "due": iso(now() + timedelta(days=1)), "hold_resolution": "mixed",
+                                "blocker": clip(f"Конвейер: поезд выпуска {run_id} перевёл карточку в released на версии {rc or '—'}, "
+                                                f"а пробы карточки PASS только на {cand}. Рабочая среда может быть на непроверенной версии.", 500),
+                                "next": clip(f"Проверить журнал выпуска {log_ref}: откатить или прогнать пробы на {rc or 'выпущенной версии'}.", 320)})
+                    except LeanError as error:
+                        state.event("error", what="release-uncovered-hold", task_id=tid, error=str(error))
+                continue
+            if mate is not None:
+                rel["cover"] = {"version": rc, "by": mate, "run": run_id}  # the gate reads it: a newer batch-mate version
+            rel["released"] = iso()
+            shipped += 1
+            outcomes[tid] = "выпущено"
+            if not str(t.get("released_at") or "").strip() and act:
+                try:  # throughput counts released_at
+                    put(t, {"released_at": iso()})
+                except LeanError as error:
+                    state.event("error", what="release-at", task_id=tid, error=str(error))
+            continue
+        if status == "ready" and cur and cur != cand:
+            # A new combined version: the probes check it on the card's new candidate, then a train ships it.
+            new = releases.setdefault(f"{tid}:{cur}", {})
+            new["recombined"] = int(rel.get("recombined", 0)) + 1
+            outcomes[tid] = f"возвращено на перепроверку ({cur})"
+            if new["recombined"] > RELEASE_RECOMBINE_LIMIT:
+                new.update({"exhausted": True, "failures": new["recombined"],
+                            "why": f"пачки {new['recombined']} раз собирали новую версию выпуска (последняя {cur})"})
+                violations.append(f"{tid}: пачки {new['recombined']} раз собирали новую версию выпуска — удержание у владельца")
+                outcomes[tid] += " · удержание у владельца"
+                if act:
+                    try:
+                        put(t, {"status": "hold", "blocker_owner": "владелец", "due": iso(now() + timedelta(days=1)), "hold_resolution": "mixed",
+                                "blocker": clip(f"Конвейер: поезд выпуска {new['recombined']} раз собирал новую общую версию для карточки "
+                                                f"(последняя {cur}) вместо выпуска проверенной.", 500),
+                                "next": "Решить: выпустить карточку отдельно (вернуть в ready) или разделить изменения."})
+                    except LeanError as error:
+                        state.event("error", what="release-recombine-hold", task_id=tid, error=str(error))
+            continue
+        if status == "ready" and nb is not None and nb > now_:
+            outcomes[tid] = f"отложено до {local_hm(nb, now_)}"
+            continue
+        if r.get("quota") and status == "ready":
+            outcomes[tid] = "лимит аккаунта, повтор"
+            continue
+        if status == "hold":
+            outcomes[tid] = "откат, удержание"
+            violations.append(f"{tid}: выпуск {cand} откатан, удержание у {addressee_text(t.get('blocker_owner')) or 'владельца'}")
+            continue
+        pending.append((tid, cand, t, rel))
+    acted = any(not w.startswith("лимит") for w in outcomes.values())
+    for tid, cand, t, rel in pending:
+        status = t.get("status")
+        if acted and status == "ready":  # the run chose not to ship this card: stays ready, a later train may take it
+            rel["skipped"] = int(rel.get("skipped", 0)) + 1
+            outcomes[tid] = "не выпущено"
+            if rel["skipped"] > retries:
+                rel.update({"exhausted": True, "failures": rel["skipped"],
+                            "why": f"пачки {rel['skipped']} раз не выпустили {cand}" + (f" ({clip(t.get('lean_note'), 120)})" if t.get("lean_note") else "")})
+            continue
+        rel["failures"] = int(rel.get("failures", 0)) + 1
+        violations.append(f"{tid}: выпуск {cand} завершился, ничего не записав (попытка {rel['failures']} из {retries + 1})")
+        outcomes[tid] = "ничего не записано" + (f" (статус {status})" if status != "ready" else "")
+        if rel["failures"] > retries:
+            rel["exhausted"] = True
+            if status == "ready" and act:
+                try:
+                    put(t, {"status": "hold", "blocker_owner": "владелец", "due": iso(now() + timedelta(days=1)), "hold_resolution": "mixed",
+                            "blocker": clip(f"Конвейер: выпуск пачкой {cand} {rel['failures']} раз завершился без результата на доске. "
+                                            f"Хвост вывода: {out[-250:]}", 500),
+                            "next": clip(f"Проверить журнал выпуска {log_ref}; решить: повторить выпуск (вернуть в ready) или вернуть в работу.", 320)})
+                    outcomes[tid] += " · удержание у владельца"
+                except LeanError as error:
+                    state.event("error", what="release-exhausted-hold", task_id=tid, error=str(error))
+    if violations:
+        r["violation"] = clip("; ".join(violations), 600)
+    return f"выпущено {shipped} из {len(cards)}: " + "; ".join(f"{tid} {outcomes.get(tid, '?')}" for tid in cards)
 
 
 def decider_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, data: dict) -> str:
@@ -3081,6 +3414,30 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 state.save()
             elif kind == "release_ok":
                 pass
+            elif kind == "release" and t and act.get("cards"):
+                # A release train: one run for every card of the batch, keyed by the first; each card's record counts.
+                cards = [c for c in act["cards"] if c["task_id"] in by_id]
+                rels = [state.data["releases"].setdefault(c["key"], {}) for c in cards]
+                try:
+                    if len(cards) != len(act["cards"]):
+                        raise LeanError("карточка пачки исчезла с доски до запуска выпуска")
+                    try:
+                        brief = brief_release_batch(cfg, [(by_id[c["task_id"]], c["candidate"]) for c in cards], a.probes_by_task,
+                                                    cfg.actor + "-release")
+                    except Exception as error:  # noqa: BLE001 - an odd card must not abort the tick before the notes
+                        raise LeanError(f"бриф выпуска пачки не собран: {type(error).__name__}: {error}")
+                    spawn(cfg, state, "release", t, brief, candidate=act["candidate"], mode="executor", version_at=t.get("version"),
+                          cards=[{"task_id": c["task_id"], "candidate": c["candidate"], "version": by_id[c["task_id"]].get("version")}
+                                 for c in cards])
+                except LeanError:
+                    for rel in rels:
+                        rel["failures"] = int(rel.get("failures", 0)) + 1
+                        rel["exhausted"] = rel["failures"] > int(cfg.limits["executor_retries"])
+                    state.save()
+                    raise
+                for rel in rels:
+                    rel.update({"attempts": int(rel.get("attempts", 0)) + 1, "last": iso()})
+                state.save()
             elif kind == "release" and t:
                 cand = act["candidate"]
                 rel = state.data["releases"].setdefault(act["key"], {})
@@ -3179,9 +3536,11 @@ def standing_lines(cfg: Config, a: Assessment) -> list[str]:
     elif a.awaiting:
         def where(x: dict) -> str:
             if x.get("live"):
-                return "выпускается"
+                return "выпускается" + (" пачкой " + ", ".join(x["batch"]) if x.get("batch") else "")
             if x.get("not_before"):
                 return f"отложено до {local_hm(parse_ts(x['not_before']), now_)}"
+            if x.get("reprobe"):
+                return "ждёт перепроверки общей версии у " + ", ".join(x["reprobe"])
             return f"ждёт слота с {x['since_hm']}" if x.get("slot") else f"проверено с {x['since_hm']}"
         out.append(f"Выпуск конвейером ({'исполнитель' if cfg.release['mode'] == 'executor' else 'команда'}): "
                    + "; ".join(f"{x['task_id']} ({x['candidate']}) {where(x)}" for x in a.awaiting))
@@ -3614,6 +3973,9 @@ rules = []                       # постоянные решения влад�
 #                                # с хвостом журнала (пример: "scripts/deploy.sh"); окна соблюдает сама команда
 # defer_minutes = 30             # для mode = "cmd": через сколько минут повторить после кода 75
 # windows_note = ""              # для mode = "executor": окна выпуска свободным текстом в бриф (пример: "будни 10:00–18:00 МСК")
+# batch = 1                      # для mode = "executor": поезд выпуска — до N (1..10) проверенных карточек одним запуском и одной
+#                                # версией; советуем 2–4, если выпуск проекта долгий (репетиция, переключение, дымовая проверка).
+#                                # Новая общая версия сначала проходит пробы, выпускается только версия с PASS каждой карточки
 
 # [decider]                      # агент решений: вопросы, адресованные владельцу, решаются в пределах [authorizations]
 # enabled = false
@@ -3704,7 +4066,7 @@ def doctor(cfg: Config) -> int:
         warnings += [f"planner.sources: файла нет — {src}" for src, ok in sources.items() if not ok]
         if not sources:
             warnings.append("planner.sources пуст: планировщик опирается только на карточки доски и README")
-    report["release"] = {"mode": cfg.release["mode"], "slots": cfg.limits["release_slots"]}
+    report["release"] = {"mode": cfg.release["mode"], "slots": cfg.limits["release_slots"], "batch": cfg.release["batch"]}
     if cfg.release["mode"] == "executor" and not cfg.authorizations and not cfg.release.get("windows_note"):
         warnings.append("release.mode = executor без [authorizations] и release.windows_note: выпускающий ищет окна только в стандарте проекта")
     if cfg.release["mode"] == "cmd":
