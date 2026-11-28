@@ -11,8 +11,12 @@ returns a card to work when a probe fails, blocks a release without passing
 probes, parks holds that name neither a human nor a date, reopens holds the
 executor placed on itself (once), collects every question to people in one
 inbox grouped by addressee with overdue escalation, raises an andon when the
-line stands idle longer than ``limits.idle_minutes``, and triggers the release
-news. Each executor
+line stands idle longer than ``limits.idle_minutes`` (and a pace andon below
+``limits.target_releases_per_hour``), releases checked cards itself when
+``[release] mode`` is executor or cmd, asks a one-off owner-decision agent
+(``[decider]``) to settle questions addressed to the owner within
+``[authorizations]``, refills the queue through a planner (idle, or below
+``planner.min_queue``), and triggers the release news. Each executor
 starts with a small brief generated from the card, so no long-lived context
 accumulates.
 
@@ -43,7 +47,7 @@ CLI
     lean.py agents [--json]             agent health table: indicator, last activity, last message
     lean.py run    [--once]             technologist loop in the foreground (used by the LaunchAgent)
     lean.py task   TITLE --criterion TEXT [--id ID] [--priority P1] [--due ISO]
-    lean.py brief  TASK_ID [--role executor|ui|api|news]   print the brief that would be sent
+    lean.py brief  TASK_ID [--role executor|ui|api|news|release]   print the brief that would be sent
     lean.py doctor                      check board, codex, accounts, config
 
 Limitations
@@ -62,7 +66,9 @@ Reads: XDG_STATE_HOME (state root, default ~/.local/state), CODEX_HOME (default
 account when none configured), LEAN_LAUNCH_AGENTS (LaunchAgents dir override for
 tests). Exports to workers: CODEX_HOME (rotated account), LEAN_ACCOUNT,
 LEAN_BRIEF, LEAN_LAST, LEAN_RUN_DIR, LEAN_BOARD_URL, LEAN_PROJECT_ROOT, LEAN_ROLE;
-to the news publisher: LEAN_TASK_ID, LEAN_NEWS_DRAFT, LEAN_CANDIDATE.
+to the news publisher: LEAN_TASK_ID, LEAN_NEWS_DRAFT, LEAN_CANDIDATE; to the release command
+(minimal worker environment): LEAN_TASK_ID, LEAN_CANDIDATE, LEAN_PROJECT_ROOT, LEAN_BOARD_URL; its exit
+code 0 = released, 75 = window closed (retry after release.defer_minutes), other = hold to the owner.
 Files: ``<project>/.claude/lean.toml``; state under
 ``$XDG_STATE_HOME/claude-booster/lean/<sha256(project)>`` (state.json,
 events.jsonl, lock, runs/<id>/{brief.md,stdout.log,last.md});
@@ -221,6 +227,8 @@ class Config:
     authorizations: list
     raw: dict = field(default_factory=dict)
     planner: dict = field(default_factory=dict)
+    release: dict = field(default_factory=lambda: dict(RELEASE_DEFAULTS))
+    decider: dict = field(default_factory=lambda: dict(DECIDER_DEFAULTS))
 
     def enforced(self, action: str) -> bool:
         if action == "notes":
@@ -274,7 +282,8 @@ def load_config(path: Path) -> Config:
               "executor_retries": 1, "max_returns": 2, "probe_slots": 2, "note_minutes": 10, "standard_chars": 4000,
               "idle_minutes": 60, "escalate_hours": 24, "agent_quiet_minutes": 5, "agents_note_minutes": 2,
               "agents_recent_hours": 6, "release_wait_minutes": 60, "plan_cooldown_minutes": 120, "plan_per_day": 4,
-              "plan_grace_minutes": 30}
+              "plan_grace_minutes": 30, "target_releases_per_hour": 0, "release_slots": 1,
+              "decide_cooldown_minutes": 20, "decide_per_day": 24}
     limits.update(raw.get("limits", {}))
     limits.setdefault("plan_after_minutes", limits["idle_minutes"])  # default: plan as soon as the idle andon fires
     for key in ("idle_minutes", "escalate_hours", "agent_quiet_minutes", "agents_recent_hours", "release_wait_minutes",
@@ -282,13 +291,17 @@ def load_config(path: Path) -> Config:
         value = limits[key]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not value > 0:
             raise LeanError(f"limits.{key} должен быть положительным числом, сейчас {value!r}", 2)
-    for key in ("agents_note_minutes", "plan_grace_minutes"):
+    for key in ("agents_note_minutes", "plan_grace_minutes", "target_releases_per_hour"):
         value = limits[key]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
             raise LeanError(f"limits.{key} должен быть неотрицательным числом, сейчас {value!r}", 2)
-    value = limits["plan_per_day"]
-    if type(value) is not int or value < 1:
-        raise LeanError(f"limits.plan_per_day должен быть целым числом от 1, сейчас {value!r}", 2)
+    for key in ("plan_per_day", "release_slots", "decide_per_day"):
+        value = limits[key]
+        if type(value) is not int or value < 1:
+            raise LeanError(f"limits.{key} должен быть целым числом от 1, сейчас {value!r}", 2)
+    value = limits["decide_cooldown_minutes"]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not value > 0:
+        raise LeanError(f"limits.decide_cooldown_minutes должен быть положительным числом, сейчас {value!r}", 2)
     aliases = board.get("executor_aliases", [])
     if not isinstance(aliases, list) or not all(isinstance(x, str) and x.strip() for x in aliases):
         raise LeanError(f"board.executor_aliases должен быть списком непустых строк, сейчас {aliases!r}", 2)
@@ -326,23 +339,28 @@ def load_config(path: Path) -> Config:
             if exec_match.match(form):
                 raise LeanError(f"people.{name}: «{form}» начинается с имени исполнителя — такой адресат считался бы "
                                 "исполнителем; уберите имя из board.executor_aliases или из [people]", 2)
-    return Config(
+    cfg = Config(
         path=path, root=root, name=project.get("name") or root.name, adapter=adapter, url=url, port=port,
         actor=board.get("actor") or ACTOR_DEFAULT, enforce=bool(board.get("enforce", False)),
         enforce_overrides=raw.get("enforce", {}), poll_seconds=int(board.get("poll_seconds", 30)),
         limits=limits, executors=executors, probes=probes, news=news, standard_text=standard_text,
         authorizations=list(raw.get("authorizations", {}).get("rules", [])), raw=cfg_raw,
-        planner=load_planner(raw.get("planner")),
+        planner=load_planner(raw.get("planner")), release=load_release(raw.get("release")),
+        decider=load_decider(raw.get("decider")),
     )
+    if cfg.release["mode"] != "owner" and not list(cfg.probes.get("required") or []):
+        raise LeanError(f"release.mode = \"{cfg.release['mode']}\" при probes.required = []: выпуск стартует только после PASS всех "
+                        "обязательных проб, без проб конвейер никогда не выпустит; задайте probes.required или mode = \"owner\"", 2)
+    return cfg
 
 
-PLANNER_DEFAULTS = {"enabled": False, "sources": [], "max_cards": 2, "tag": "предложено конвейером"}
+PLANNER_DEFAULTS = {"enabled": False, "sources": [], "max_cards": 2, "tag": "предложено конвейером", "min_queue": 0}
 
 
 def load_planner(value: Any) -> dict:
-    """[planner]: {enabled, sources, max_cards, tag}. Refuses (code 2) a non-table, unknown keys, a non-bool enabled,
-    sources that are not project-relative strings (absolute or escaping the root via ".."), max_cards outside 1..5
-    and an empty tag. A missing source file is not an error here: doctor warns, the brief lists it as missing."""
+    """[planner]: {enabled, sources, max_cards, tag, min_queue}. Refuses (code 2) a non-table, unknown keys, a non-bool
+    enabled, sources that are not project-relative strings (absolute or escaping the root via ".."), max_cards outside
+    1..5, an empty tag and min_queue that is not an integer 0..20 (0 = plan only when the line stands idle). A missing source file is not an error here: doctor warns, the brief lists it as missing."""
     if value is None:
         return dict(PLANNER_DEFAULTS)
     if not isinstance(value, dict):
@@ -366,6 +384,72 @@ def load_planner(value: Any) -> dict:
     if not isinstance(out["tag"], str) or not out["tag"].strip():
         raise LeanError(f"planner.tag должен быть непустой строкой, сейчас {out['tag']!r}", 2)
     out["tag"] = out["tag"].strip()
+    if type(out["min_queue"]) is not int or not 0 <= out["min_queue"] <= 20:
+        raise LeanError(f"planner.min_queue должен быть целым числом от 0 до 20, сейчас {out['min_queue']!r}", 2)
+    return out
+
+
+RELEASE_DEFAULTS = {"mode": "owner", "cmd": "", "windows_note": "", "defer_minutes": 30}
+RELEASE_MODES = ("owner", "executor", "cmd")
+RELEASE_DEFER_CODE = 75   # release.cmd exit code "not now" (EX_TEMPFAIL): the window is closed, retry after defer_minutes
+DECIDER_RELEASE_RETRIES = 1  # returns to ready by the owner-decision agent after failed releases of one candidate
+
+
+def load_release(value: Any) -> dict:
+    """[release]: {mode, cmd, windows_note, defer_minutes}. mode owner (default: the owner releases, the conveyor only
+    reports), executor (a one-off release run per checked card) or cmd (the project's release command). Refuses
+    (code 2) a non-table, unknown keys, an unknown mode, non-string values, mode cmd without a command, windows_note in
+    mode cmd (a command cannot read prose: it keeps the windows itself and exits 75 when closed) and defer_minutes
+    outside 1..1440."""
+    if value is None:
+        return dict(RELEASE_DEFAULTS)
+    if not isinstance(value, dict):
+        raise LeanError(f"[release] должен быть таблицей, сейчас {value!r}", 2)
+    unknown = set(value) - set(RELEASE_DEFAULTS)
+    if unknown:
+        raise LeanError(f"[release]: неизвестные ключи {sorted(unknown)} (допустимы {', '.join(RELEASE_DEFAULTS)})", 2)
+    out = {**RELEASE_DEFAULTS, **value}
+    if out["mode"] not in RELEASE_MODES:
+        raise LeanError(f"release.mode должен быть одним из {', '.join(RELEASE_MODES)}, сейчас {out['mode']!r}", 2)
+    for key in ("cmd", "windows_note"):
+        if not isinstance(out[key], str):
+            raise LeanError(f"release.{key} должен быть строкой, сейчас {out[key]!r}", 2)
+        out[key] = out[key].strip()
+    if len(out["windows_note"]) > 600:
+        raise LeanError("release.windows_note: не длиннее 600 символов (подробности — в стандарте проекта)", 2)
+    if out["mode"] == "cmd" and not out["cmd"]:
+        raise LeanError("release.mode = \"cmd\" требует непустой release.cmd (команда выпуска проекта)", 2)
+    if out["mode"] == "cmd" and out["windows_note"]:
+        raise LeanError("release.windows_note не действует при mode = \"cmd\": окна соблюдает сама команда выпуска — вне окна она "
+                        f"завершается с кодом {RELEASE_DEFER_CODE}, конвейер повторит через release.defer_minutes; уберите windows_note", 2)
+    if type(out["defer_minutes"]) is not int or not 1 <= out["defer_minutes"] <= 1440:
+        raise LeanError(f"release.defer_minutes должен быть целым числом от 1 до 1440, сейчас {out['defer_minutes']!r}", 2)
+    return out
+
+
+DECIDER_DEFAULTS = {"enabled": False, "owner_names": [], "batch": 5}
+DECIDER_FALLBACKS = ("владелец", "автор задачи")  # generic addressees the conveyor itself writes
+
+
+def load_decider(value: Any) -> dict:
+    """[decider]: {enabled, owner_names, batch}. Refuses (code 2) a non-table, unknown keys, a non-bool enabled,
+    owner_names that is not a list of non-empty strings, batch outside 1..10."""
+    if value is None:
+        return {**DECIDER_DEFAULTS, "owner_names": []}
+    if not isinstance(value, dict):
+        raise LeanError(f"[decider] должен быть таблицей, сейчас {value!r}", 2)
+    unknown = set(value) - set(DECIDER_DEFAULTS)
+    if unknown:
+        raise LeanError(f"[decider]: неизвестные ключи {sorted(unknown)} (допустимы {', '.join(DECIDER_DEFAULTS)})", 2)
+    out = {**DECIDER_DEFAULTS, **value}
+    if not isinstance(out["enabled"], bool):
+        raise LeanError(f"decider.enabled должен быть true или false, сейчас {out['enabled']!r}", 2)
+    names = out["owner_names"]
+    if not isinstance(names, list) or not all(isinstance(x, str) and re.search(r"\w", x) for x in names):
+        raise LeanError(f"decider.owner_names должен быть списком непустых строк (имена владельца), сейчас {names!r}", 2)
+    out["owner_names"] = [collapse(x) for x in names]
+    if type(out["batch"]) is not int or not 1 <= out["batch"] <= 10:
+        raise LeanError(f"decider.batch должен быть целым числом от 1 до 10, сейчас {out['batch']!r}", 2)
     return out
 
 
@@ -479,6 +563,16 @@ def require_config(path_arg: str | None) -> Config:
 
 # ───────────────────────────── board client ──────────────────────────
 
+CANDIDATE_JOIN_RE = re.compile(r"\s*([/+])\s*")
+
+
+def norm_candidate(value: str) -> str:
+    """One version identifier: "commit / image" (a common release pair) becomes "commit/image".
+
+    Only whitespace around "/" or "+" is removed; any other whitespace stays, so prose is still refused."""
+    return CANDIDATE_JOIN_RE.sub(r"\1", value.strip())
+
+
 class Board:
     def __init__(self, url: str, actor: str, timeout: float = 20.0):
         self.url = url
@@ -496,7 +590,11 @@ class Board:
             raise LeanError(f"Доска недоступна {self.url}{path}: {error}")
 
     def read(self) -> dict:
-        return self._get("/api/workspace")
+        data = self._get("/api/workspace")
+        for record in list(data.get("tasks") or []) + list(data.get("entries") or []):
+            if isinstance(record, dict) and isinstance(record.get("candidate"), str):
+                record["candidate"] = norm_candidate(record["candidate"])
+        return data
 
     def task(self, task_id: str) -> dict | None:
         try:
@@ -550,7 +648,7 @@ class State:
         self.events = self.dir / "events.jsonl"
         self.data = {"schema": SCHEMA, "tasks": {}, "runs": {}, "accounts": {}, "notes": {},
                      "probes": {}, "news": {}, "returns": {}, "dispatched": {}, "parked": {}, "seq": 0,
-                     "idle_since": None, "awaiting_release": {}}
+                     "idle_since": None, "awaiting_release": {}, "releases": {}, "decider_seen": {}}
         if self.path.is_file():
             try:
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
@@ -715,6 +813,48 @@ def visible_tasks(data: dict, cfg: Config) -> list:
             and t.get("id") not in ignore_ids and (t.get("workstream") or "") not in ignore_streams]
 
 
+RELEASE_PROOF_FIELDS = ("release_evidence", "release_receipt")
+RELEASE_MARK_FIELDS = ("released_at",) + RELEASE_PROOF_FIELDS
+
+
+def release_mark(t: dict) -> dict:
+    """The card's release proof fields as the technologist saw them when its current work stint began (it entered
+    open / in_progress / hold / not_verified): a proof is fresh only if it differs from this mark."""
+    out = {}
+    for key in RELEASE_MARK_FIELDS:
+        value = t.get(key)
+        if isinstance(value, list):
+            value = "; ".join(str(x) for x in value if str(x).strip())
+        out[key] = collapse(value) if str(value or "").strip() else ""
+    return out
+
+
+def release_proof(t: dict, now_: datetime, mark: dict | None) -> str:
+    """Card fields that prove a release of its current candidate: released_at (a real past time) or a release receipt
+    (release_evidence / release_receipt). Valid only when release_candidate (released_candidate) names the current
+    candidate, or, without a named version, when the field was written during the current work stint (differs from
+    ``mark``, the fields seen when the stint began). No mark (the technologist never saw the card in work) and no named
+    version = no proof: an old release must not mark a new version released; the card is then released the normal way.
+    The executor's own check receipts (evidence) are never a release proof. "" = no proof."""
+    cand = str(t.get("candidate") or "").strip()
+    named = str(t.get("release_candidate") or t.get("released_candidate") or "").strip()
+    if named and named != cand:
+        return ""
+    current = release_mark(t)
+    if not named and not isinstance(mark, dict):
+        return ""
+
+    def fresh(key: str) -> bool:
+        return bool(current[key]) and (named == cand or current[key] != str(mark.get(key) or ""))
+    at = parse_ts(current["released_at"]) if current["released_at"] else None
+    if at is not None and at <= now_ + timedelta(minutes=5) and fresh("released_at"):
+        return f"released_at {local_hm(at, now_)}"
+    for key in RELEASE_PROOF_FIELDS:
+        if fresh(key):
+            return f"{key} {clip(current[key], 60)}"
+    return ""
+
+
 def assess(data: dict, cfg: Config, state: State) -> Assessment:
     tasks = visible_tasks(data, cfg)
     entries = data.get("entries", [])
@@ -734,6 +874,10 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                 rec["released_at"] = t.get("updated_at") or iso(now_)
             if t.get("status") == "in_progress" and not rec.get("started_at"):
                 rec["started_at"] = t.get("updated_at") or iso(now_)
+            if t.get("status") not in {"ready", "released", "done"}:
+                rec["release_mark"] = release_mark(t)  # a work stint begins: later release proofs must differ from this
+        if t.get("status") in {"released", "done"}:
+            rec["release_mark"] = release_mark(t)  # a closed card's release fields are history for its next stint
         rec["title"] = t.get("title", "")
 
     in_progress = [t for t in tasks if t["status"] == "in_progress"]
@@ -832,6 +976,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     # FAIL audits on ready/released cards -> return to work.
     fails = []
     owner_wait: dict = {}  # ready card id -> "release" (all probes PASS) | "probes" (ran, not confirmed): waits for the owner
+    running_release = [r for r in state.data["runs"].values() if isinstance(r, dict) and r.get("role") == "release" and r.get("status") == "running"]
+    releasing = {r.get("task_id") for r in running_release}
     for a in audits:
         if a.get("verdict") != "FAIL":
             continue
@@ -840,6 +986,11 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             continue
         key = f"{t['id']}:{a['id']}"
         if key in state.data["returns"]:
+            continue
+        if t["id"] in releasing:
+            # A release run is switching production on this card: returning it now would put an executor on a card the
+            # release agent may still write. The FAIL is judged after the release run ends (the key is not recorded).
+            violations.append(f"{t['id']}: FAIL {a['id']} пришёл во время выпуска — возврат в работу после завершения выпуска")
             continue
         first_seen = parse_ts(seen.get(t["id"], {}).get("first_seen"))
         audit_at = parse_ts(a.get("updated_at"))
@@ -867,6 +1018,16 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     probe_budget = max(0, int(cfg.limits["probe_slots"]) - len(running_probes))
     old_awaiting = state.data.get("awaiting_release") if isinstance(state.data.get("awaiting_release"), dict) else {}
     awaiting_now: dict = {}
+    # Release step: owner (report only) | executor | cmd. Production releases are serialized by limits.release_slots.
+    release_mode = cfg.release["mode"]
+    auto_release = release_mode != "owner"
+    decider_actor = cfg.actor + "-decider"
+    if not isinstance(state.data.get("releases"), dict):
+        state.data["releases"] = {}
+    releases = state.data["releases"]
+    for gone in [k for k in releases if not any(str(k).startswith(f"{tid}:") for tid in by_id)]:
+        releases.pop(gone, None)  # the card left the board (or the line's view): its release record goes too
+    release_budget = max(0, int(cfg.limits["release_slots"]) - len(running_release))
     for t in sorted(ready, key=prio_key):
         cand = str(t.get("candidate") or "").strip()
         if not cand:
@@ -898,18 +1059,74 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         if required and all(have.get(k, {}).get("verdict") == "PASS" for k in required):
             # Released-awaiting: remembered per task:candidate; release_ok is an action only when first observed.
             key = f"{t['id']}:{cand}"
-            owner_wait[t["id"]] = "release"
             prev = old_awaiting.get(key) if isinstance(old_awaiting.get(key), dict) else None
             since = parse_ts((prev or {}).get("since")) or now_
-            awaiting_now[key] = {"task_id": t["id"], "candidate": cand, "since": iso(since)}
+            awaiting_now[key] = rec = {"task_id": t["id"], "candidate": cand, "since": iso(since)}
             if prev is None:
                 actions.append({"type": "release_ok", "task_id": t["id"], "candidate": cand,
                                 "why": "обе пробы PASS: карточку можно выпускать"})
+                old = releases.get(key)
+                if isinstance(old, dict):  # back in ready (e.g. after the owner's hold): a fresh try
+                    old.pop("deferred_until", None)
+                    # A return to ready by the decider after a release the conveyor ran (failed, rolled back or
+                    # unknown) is bounded per candidate; past it the owner decides (exhausted). The owner is unbounded.
+                    by_decider = bool(old.get("attempts") or old.get("failures") or old.get("exhausted")) \
+                        and str(t.get("actor") or "") == decider_actor
+                    if by_decider:
+                        old["decider_retries"] = int(old.get("decider_retries", 0)) + 1
+                    if by_decider and old["decider_retries"] > DECIDER_RELEASE_RETRIES:
+                        old["failures"] = max(int(old.get("failures", 0)), int(old.get("attempts", 0)), 1)
+                        old["exhausted"] = True
+                    else:
+                        old.pop("failures", None)
+                        old.pop("exhausted", None)
+            if not auto_release:
+                owner_wait[t["id"]] = "release"
+                continue
+            rel = releases.get(key) if isinstance(releases.get(key), dict) else {}
+            nb_raw = str(t.get("release_not_before") or "").strip()
+            nb = parse_ts(nb_raw) if nb_raw else None
+            proof = release_proof(t, now_, seen.get(t["id"], {}).get("release_mark"))
+            if any(r.get("task_id") == t["id"] for r in running_release):
+                rec["live"] = True  # a release run works on it: flow
+            elif proof and not rel.get("adopted") and not rel.get("attempts"):
+                # Only a release the conveyor did not run itself (e.g. an executor deployed and returned the card to
+                # ready): after a conveyor attempt, the release run's own record decides.
+                actions.append({"type": "adopt_release", "task_id": t["id"], "candidate": cand, "key": key, "proof": proof,
+                                "why": f"выпуск уже подтверждён полями карточки ({proof}): перевожу в released"})
+            elif nb_raw and nb is None:
+                owner_wait[t["id"]] = "window"
+                violations.append(f"{t['id']}: release_not_before не распознано ({clip(nb_raw, 40)}) — выпуск не запускаю, "
+                                  "нужна дата ISO 8601 с зоной")
+            elif nb is not None and nb > now_:
+                owner_wait[t["id"]] = "window"
+                rec["not_before"] = iso(nb)
+            elif (parse_ts(rel.get("deferred_until")) or now_) > now_:
+                owner_wait[t["id"]] = "window"  # the release command answered "window closed" (exit 75)
+                rec["not_before"] = rel["deferred_until"]
+            elif rel.get("exhausted"):
+                owner_wait[t["id"]] = "release"
+                violations.append(f"{t['id']}: выпуск {cand} не удался {rel.get('failures', 0)} раз — нужен владелец")
+            elif release_budget <= 0 or (release_mode == "executor" and not accounts_ok):
+                rec["slot"] = True  # waits for a free release slot (or an account): the andon below tells
+            else:
+                release_budget -= 1
+                actions.append({"type": "release", "task_id": t["id"], "candidate": cand, "key": key,
+                                "why": f"обе пробы PASS на {cand}: выпуск "
+                                       + ("исполнителем по процедуре проекта" if release_mode == "executor" else "командой проекта")})
     state.data["awaiting_release"] = awaiting_now  # a card that left ready or changed candidate is dropped here
+    # Released by the owner-decision agent without a release (decider_effect): no news, no pace, until someone edits it.
+    fake_released = state.data.get("decider_released") if isinstance(state.data.get("decider_released"), dict) else {}
+    for tid in [k for k, v in fake_released.items() if k not in by_id or by_id[k].get("version") != v]:
+        fake_released.pop(tid, None)
+    state.data["decider_released"] = fake_released
 
     # Released without passing probes -> gate our own cards; only report the others.
     for t in tasks:
         if t["status"] not in {"released", "done"}:
+            continue
+        if t["status"] == "released" and t["id"] in fake_released:
+            violations.append(f"{t['id']}: released поставлен агентом решений без выпуска — новость и темп не считаю, нужен владелец")
             continue
         cand = str(t.get("candidate") or "").strip()
         have = probes_by_task.get(t["id"], {}).get(cand, {}) if cand else {}
@@ -979,6 +1196,18 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                           + (external_note if t.get("hold_resolution") == "external" else ""))
         actions.append({"type": "reopen", "task_id": t["id"], "key": f"reopen:{t['id']}:{t.get('version')}",
                         "why": "удержание системное: остаток — работа исполнителя" if systemic else "удержание на себя: остаток — работа исполнителя"})
+    # Finished release/decider runs that broke a rule or achieved nothing stay visible for agents_recent_hours
+    # (a release failure only until the card is released after all).
+    recent_cut = now_ - timedelta(hours=float(cfg.limits["agents_recent_hours"]))
+    for r in state.data["runs"].values():
+        if not isinstance(r, dict) or not r.get("violation"):
+            continue
+        ended = parse_ts(r.get("ended_at"))
+        if ended is None or ended < recent_cut:
+            continue
+        if r.get("role") == "release" and (by_id.get(r.get("task_id") or "") or {}).get("status") in {"released", "done"}:
+            continue
+        violations.append(str(r["violation"]))
     # Definition of ready: a card without an acceptance criterion is a question to its author, not work.
     # A planner card (proposed_by "*-planner", or created during a planner run per reap()) waits
     # limits.plan_grace_minutes after the later of proposed_at and first observation: the owner's veto window cannot be
@@ -1032,8 +1261,16 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         if r.get("status") != "running":
             continue
         _last, minutes, hard = run_signals(r, by_id.get(r.get("task_id") or ""), now_)
-        if r.get("role") in {"executor", "planner"} and (minutes > float(cfg.limits["stall_minutes"]) or hard > float(cfg.limits["max_minutes"])):
-            who = "исполнитель без записи на доску" if r.get("role") == "executor" else "планировщик без вывода"
+        cmd_release = r.get("role") == "release" and r.get("mode") == "cmd"
+        if cmd_release and hard > float(cfg.limits["max_minutes"]):
+            # A deploy may be quiet for long (build, migration): never stall-killed mid-switch, only past max_minutes.
+            actions.append({"type": "kill", "run_id": rid, "task_id": r.get("task_id"),
+                            "why": f"команда выпуска дольше {int(hard)} мин (limits.max_minutes)"})
+        elif cmd_release:
+            pass
+        elif r.get("role") in {"executor", "planner", "release", "decider"} and (minutes > float(cfg.limits["stall_minutes"]) or hard > float(cfg.limits["max_minutes"])):
+            who = {"executor": "исполнитель без записи на доску", "planner": "планировщик без вывода",
+                   "release": "выпуск без вывода и записи", "decider": "агент решений без вывода"}[r["role"]]
             actions.append({"type": "kill", "run_id": rid, "task_id": r.get("task_id"),
                             "why": f"{who} {int(minutes)} мин (всего {int(hard)} мин)"})
         elif r.get("role") != "executor" and hard > float(cfg.limits["max_minutes"]):
@@ -1075,10 +1312,68 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         escalation = (f"Просрочено {len(escalated)} вопросов дольше {escalate_h:g} ч: самый старый {q['task_id']} → {q['addressee']}"
                       f" (срок {q['due']})")
 
+    # Board throughput: released/done cards by their released_at. A card that only carries updated_at counts by it
+    # (for throughput only, never for lead time); a present but unparseable date is unknown and reported.
+    # The hourly pace (throughput andon) counts only a real release time: the card's released_at, else the moment the
+    # technologist saw the card become released (an observed transition) — never updated_at, which a later news write moves.
+    released_24h = released_7d = released_unparsed = released_1h = 0
+    for t in tasks:
+        if t["status"] not in {"released", "done"} or (t["status"] == "released" and t["id"] in fake_released):
+            continue
+        raw_at = str(t.get("released_at") or "").strip()
+        at = parse_ts(raw_at) if raw_at else parse_ts(t.get("updated_at"))
+        if at is None or at > now_ + timedelta(hours=1):
+            released_unparsed += 1
+            continue
+        released_24h += (now_ - at) <= timedelta(hours=24)
+        released_7d += (now_ - at) <= timedelta(days=7)
+        rec = seen.get(t["id"], {})
+        pace_at = at if raw_at else parse_ts(rec.get("released_at")) if rec.get("prev_status") in OPEN_STATUSES else None
+        released_1h += pace_at is not None and (now_ - pace_at) <= timedelta(hours=1)
+    target = float(cfg.limits["target_releases_per_hour"])
+    ticking_since = parse_ts(state.data.get("ticking_since"))
+    pace_on = target > 0 and ticking_since is not None and now_ - ticking_since >= timedelta(minutes=60)
+    andon_pace = pace_on and released_1h < target
+
+    # Owner-decision agent: asks addressed to the owner (decider.owner_names or the generic fallbacks), minus those
+    # already handed to it at their current version (escalated or left alone) until someone else edits the card.
+    decide_ids, owner_asks, escalated_n = [], 0, 0
+    decider_seen = state.data.get("decider_seen") if isinstance(state.data.get("decider_seen"), dict) else {}
+    for tid in [k for k in decider_seen if k not in by_id]:
+        decider_seen.pop(tid, None)
+    state.data["decider_seen"] = decider_seen
+    listed: set = set()
+    for g in ask_groups:
+        for q in g["items"]:
+            t = by_id.get(q["task_id"])
+            if id(q) in listed or t is None or not is_owner_ask(cfg, q):
+                continue
+            listed.add(id(q))
+            owner_asks += 1
+            q["escalated"] = str(t.get("escalated_to_owner") or "").strip().lower() in {"yes", "true", "1", "да"}
+            escalated_n += q["escalated"]
+            if not cfg.decider["enabled"]:
+                continue
+            seen_version = decider_seen.get(t["id"], "absent")
+            if seen_version != "absent" and (seen_version == t.get("version") or str(t.get("actor") or "") == decider_actor):
+                decider_seen[t["id"]] = t.get("version")  # its own later write is not "someone else changed it"
+                continue
+            if seen_version == "absent" and q["escalated"]:
+                decider_seen[t["id"]] = t.get("version")  # escalated before this state knew it: stays with the owner
+                continue
+            decider_seen.pop(t["id"], None)
+            if t["id"] not in decide_ids:
+                decide_ids.append(t["id"])
+    decider_why = decider_gate(cfg, state, now_, decide_ids, accounts_ok)
+    if decider_why is None:
+        batch = decide_ids[: int(cfg.decider["batch"])]
+        actions.append({"type": "decide", "task_ids": batch,
+                        "why": f"вопросов владельцу без решения {len(decide_ids)}: пакет {', '.join(batch)}"})
+
     # Andon: nothing flows (no card in work, no ready card the line still works on, nothing dispatchable, no live run)
     # for longer than idle_minutes. Ready cards waiting only for the owner, planner proposals in their grace window and
     # a live planner run are not flow: the idle clock keeps running (the planner's own guards keep it to one run).
-    running_any = any(r.get("status") == "running" and r.get("role") != "planner" for r in state.data["runs"].values())
+    running_any = any(r.get("status") == "running" and r.get("role") not in {"planner", "decider"} for r in state.data["runs"].values())
     flowing_ready = [t for t in ready if t["id"] not in owner_wait]
     # Queue work counts as flow only while it can be pulled: behind a full check column it stands like everything else.
     ready_full = len(ready) >= lim_ready
@@ -1096,6 +1391,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     idle_for = (now_ - parse_ts(state.data["idle_since"])) if idle_minutes is not None else None
     andon = idle_for is not None and idle_for > timedelta(minutes=float(cfg.limits["idle_minutes"]))
     release_waits = sum(1 for v in owner_wait.values() if v == "release")
+    window_waits = sum(1 for v in owner_wait.values() if v == "window")
     probe_waits = sum(1 for v in owner_wait.values() if v == "probes")
     awaiting = []
     for rec in awaiting_now.values():
@@ -1103,41 +1399,38 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         awaiting.append({**rec, "minutes": max(0, int((now_ - since).total_seconds() // 60)), "since_hm": local_hm(since, now_)})
     awaiting.sort(key=lambda x: (-x["minutes"], x["task_id"]))
     release_wait = float(cfg.limits["release_wait_minutes"])
-    overdue_release = [x for x in awaiting if now_ - parse_ts(x["since"]) > timedelta(minutes=release_wait)]
+    overdue_release = [x for x in awaiting if now_ - parse_ts(x["since"]) > timedelta(minutes=release_wait) and not x.get("live")]
     andon_release = bool(overdue_release)
     head = []
     if andon_release:
-        head.append("АНДОН: проверено и ждёт решения о выпуске: "
+        head.append(("АНДОН: выпуск ждёт слота/окна: " if auto_release else "АНДОН: проверено и ждёт решения о выпуске: ")
                     + "; ".join(f"{x['task_id']} с {x['since_hm']} ({x['minutes']} мин)" for x in overdue_release))
     if andon:
         head.append(f"АНДОН: линия стоит {str(idle_minutes // 60) + ' ч' if idle_minutes >= 60 else 'менее часа'} — {'очередь не может двигаться' if dispatchable else 'нет работы в очереди'}; причины: удержаний у людей {hold_asks}, "
                     f"на себя {len(self_holds)}, без критерия {criterion_asks}, отложено {len(deferred)}, ждут вашего решения о выпуске {release_waits}"
+                    + (f", выпуск ждёт окна {window_waits}" if window_waits else "")
                     + (f", ждут решения по пробам {probe_waits}" if probe_waits else "")
                     + (f", предложено и ждёт паузы {len(proposed)}" if proposed else "")
                     + (f", очередь ждёт места в проверке {len(dispatchable)} (колонка {len(ready)}/{lim_ready})" if dispatchable else ""))
+    if andon_pace:
+        head.append(f"АНДОН темпа: за час выпущено {released_1h} при цели {target:g}")
     # Planner: an empty line asks a one-off planner to propose next cards from the project's sources.
+    min_queue = int(cfg.planner.get("min_queue") or 0)
+    low_queue = min_queue > 0 and len(dispatchable) < min_queue
     planner_why = planner_gate(cfg, state, now_, idle_for, dispatchable, proposed, accounts_ok,
-                               f"{len(ready)}/{lim_ready}" if ready_full else "")
+                               f"{len(ready)}/{lim_ready}" if ready_full else "", low=low_queue)
     if planner_why is None:
-        actions.append({"type": "plan", "why": f"линия стоит {fmt_minutes(idle_for.total_seconds() / 60)}, очередь пуста: "
-                                               f"планировщик предложит до {cfg.planner['max_cards']} карточек"})
+        if low_queue and idle_for is None:
+            why = f"в очереди {len(dispatchable)} при минимуме {min_queue}"
+        elif low_queue and dispatchable:
+            why = f"линия стоит {fmt_minutes(idle_for.total_seconds() / 60)}, в очереди {len(dispatchable)} при минимуме {min_queue}"
+        else:
+            why = f"линия стоит {fmt_minutes(idle_for.total_seconds() / 60)}, очередь пуста"
+        actions.append({"type": "plan", "low": low_queue and bool(dispatchable or idle_for is None), "queue": len(dispatchable),
+                        "why": f"{why}: планировщик предложит до {cfg.planner['max_cards']} карточек"})
     if escalation:
         head.append(escalation)
     violations[:0] = head  # the line-level signals stay visible ahead of per-card violations
-
-    # Board throughput: released/done cards by their released_at. A card that only carries updated_at counts by it
-    # (for throughput only, never for lead time); a present but unparseable date is unknown and reported.
-    released_24h = released_7d = released_unparsed = 0
-    for t in tasks:
-        if t["status"] not in {"released", "done"}:
-            continue
-        raw_at = str(t.get("released_at") or "").strip()
-        at = parse_ts(raw_at) if raw_at else parse_ts(t.get("updated_at"))
-        if at is None or at > now_ + timedelta(hours=1):
-            released_unparsed += 1
-            continue
-        released_24h += (now_ - at) <= timedelta(hours=24)
-        released_7d += (now_ - at) <= timedelta(days=7)
 
     # Metrics.
     released = [(k, v) for k, v in seen.items() if v.get("released_at") and v.get("started_at")]
@@ -1157,18 +1450,24 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         "awaiting_release": len(awaiting), "awaiting_release_minutes": max((x["minutes"] for x in awaiting), default=None),
         "andon_release": andon_release, "awaiting_probes_decision": probe_waits, "proposed": len(proposed),
         "planner": planner_why or "запуск",
+        "released_1h": released_1h, "target": target, "andon_pace": andon_pace,
+        "owner_asks": owner_asks, "escalated": escalated_n, "decider": decider_why or "запуск",
+        "release_mode": release_mode,
+        "pace": ("выключен" if target <= 0 else "разогрев: технолог работает меньше часа" if not pace_on
+                 else f"{released_1h} за час при цели {target:g}"),
     }
     return Assessment(tasks, in_progress, ready, holds, holds_unparked, deferred, queue, asks, violations, actions,
                       probes_by_task, fails, metrics, ask_groups, awaiting, proposed)
 
 
 def planner_gate(cfg: Config, state: State, now_: datetime, idle_for: timedelta | None, dispatchable: list,
-                 proposed: list, accounts_ok: bool, ready_full: str = "") -> str | None:
+                 proposed: list, accounts_ok: bool, ready_full: str = "", low: bool = False) -> str | None:
     """None when a planner run may start now; otherwise why not (shown in metrics["planner"]). One run at a time,
     not before limits.plan_after_minutes of idle, limits.plan_cooldown_minutes after the last run, at most
     limits.plan_per_day runs in 24 h; never while the queue has dispatchable work or proposals in their grace window,
     nor while the check column is full (ready_full = "n/limit"): new cards could not be pulled. A failed start
-    (state.data["plan_failures"]) counts like a run for the cooldown and the daily cap."""
+    (state.data["plan_failures"]) counts like a run for the cooldown and the daily cap. ``low`` (planner.min_queue > 0
+    and the dispatchable queue below it) replaces the "queue has work" and idle-time guards; every other guard stays."""
     if not cfg.planner.get("enabled"):
         return "выключен"
     runs = [r for r in state.data["runs"].values() if isinstance(r, dict) and r.get("role") == "planner"]
@@ -1176,19 +1475,46 @@ def planner_gate(cfg: Config, state: State, now_: datetime, idle_for: timedelta 
         return "уже работает"
     if ready_full:
         return f"колонка проверки полна ({ready_full}): новые карточки некуда тянуть"
-    if dispatchable:
+    if dispatchable and not low:
         return "в очереди есть работа"
     if proposed:
         return "предложенные карточки ждут паузы"
-    if idle_for is None or idle_for < timedelta(minutes=float(cfg.limits["plan_after_minutes"])):
+    if not low and (idle_for is None or idle_for < timedelta(minutes=float(cfg.limits["plan_after_minutes"]))):
         return "линия не стоит достаточно долго"
-    failures = state.data.get("plan_failures") if isinstance(state.data.get("plan_failures"), list) else []
-    starts = [parse_ts(r.get("started_at")) for r in runs] + [parse_ts(f) for f in failures]
-    starts = [s for s in starts if s is not None]
-    if starts and now_ - max(starts) < timedelta(minutes=float(cfg.limits["plan_cooldown_minutes"])):
-        return f"пауза после запуска {local_hm(max(starts), now_)}"
-    if sum(1 for s in starts if now_ - s < timedelta(hours=24)) >= int(cfg.limits["plan_per_day"]):
-        return f"исчерпан лимит {cfg.limits['plan_per_day']} запусков за сутки"
+    budget = run_budget(state, "planner", "plan_failures", cfg.limits["plan_cooldown_minutes"], cfg.limits["plan_per_day"], now_)
+    if budget:
+        return budget
+    if not accounts_ok:
+        return "аккаунты на паузе"
+    return None
+
+
+def is_owner_ask(cfg: Config, q: dict) -> bool:
+    """An ask is the owner's when its addressee or its [people] names one of decider.owner_names (whole word, any
+    case), or the addressee is exactly a generic fallback the conveyor writes ("владелец", "автор задачи")."""
+    to = collapse(q.get("to"))
+    parts = {x.strip().casefold() for x in addressee_name(to).split(",")} | {collapse(p).casefold() for p in q.get("people") or []}
+    if parts & set(DECIDER_FALLBACKS):
+        return True
+    for name in cfg.decider.get("owner_names") or []:
+        body = r"\s+".join(map(re.escape, name.split()))
+        if name.casefold() in parts or re.search(rf"(?<!\w){body}(?!\w)", to, re.I):
+            return True
+    return False
+
+
+def decider_gate(cfg: Config, state: State, now_: datetime, decide_ids: list, accounts_ok: bool) -> str | None:
+    """None when an owner-decision run may start now; otherwise why not (metrics["decider"]): one run at a time,
+    something to decide, limits.decide_cooldown_minutes after the last start, limits.decide_per_day in 24 h."""
+    if not cfg.decider.get("enabled"):
+        return "выключен"
+    if any(r.get("role") == "decider" and r.get("status") == "running" for r in state.data["runs"].values() if isinstance(r, dict)):
+        return "уже работает"
+    if not decide_ids:
+        return "нет новых вопросов владельцу"
+    budget = run_budget(state, "decider", "decide_failures", cfg.limits["decide_cooldown_minutes"], cfg.limits["decide_per_day"], now_)
+    if budget:
+        return budget
     if not accounts_ok:
         return "аккаунты на паузе"
     return None
@@ -1228,6 +1554,16 @@ def authorizations_block(cfg: Config) -> str:
     return "## Постоянные решения владельца\n" + "\n".join(f"- {a}" for a in cfg.authorizations) + "\n"
 
 
+def release_line(cfg: Config) -> str:
+    """Executor brief line when the conveyor releases (release.mode executor/cmd): do not release, but record a
+    release the project procedure forced, so the conveyor can adopt it instead of waiting."""
+    if cfg.release["mode"] == "owner":
+        return ""
+    return ("6. Выпуск в рабочую среду делает конвейер отдельным запуском после проб: сам не выпускай. Если процедура проекта "
+            "всё же заставила выкатить версию, запиши в карточку released_at (ISO с зоной), release_candidate и release_evidence "
+            "(путь квитанции выпуска).\n")
+
+
 def brief_executor(cfg: Config, t: dict, actor: str) -> str:
     return f"""# Задание конвейера · исполнитель · карточка {t['id']}
 Проект {cfg.name}, корень {cfg.root}. Ты одноразовый исполнитель одной карточки. Когда карточка переведена в ready или hold, работа закончена: завершись.
@@ -1244,7 +1580,7 @@ def brief_executor(cfg: Config, t: dict, actor: str) -> str:
 3. Проверь сам затронутый сценарий на точной версии и сохрани квитанцию с кодом выхода в outputs/lean/{t['id']}/.
 4. Запиши на доску: status "ready", candidate, result (что сделано и как проверено), evidence (пути квитанций), next (что проверить пробам). Независимые пробы UI и бэкенда запустит конвейер, не ты.
 5. Если не хватает факта или решения человека: status "hold", blocker (чего не хватает), blocker_owner (кто снимает), due (срок). Не придумывай обходную работу.
-
+{release_line(cfg)}
 {authorizations_block(cfg)}
 {api_block(cfg, t['id'], actor)}
 
@@ -1295,12 +1631,95 @@ def brief_news(cfg: Config, t: dict, actor: str) -> str:
 """
 
 
+ESCALATE_ONLY = ("деньги сверх лимитов постоянных решений", "необратимые изменения данных клиентов или цен",
+                 "юридические обязательства", "реальные платежи")
+
+
+def board_rules(cfg: Config) -> str:
+    u = cfg.url
+    return (f"Карточка: GET {u}/api/workspace?task=<ID> (поле task.version нужно для записи). "
+            f"Запись: POST {u}/api/workspace с JSON {{\"kind\":\"task\",\"id\":\"<ID>\",\"actor\":\"<actor>\",\"version\":<текущая>,\"fields\":{{...}}}}. "
+            "Поля — строки (evidence и tags — списки строк). Лимиты: result и decision 600, blocker 500, next и escalation_reason 320 символов.")
+
+
+def brief_release(cfg: Config, t: dict, candidate: str, actor: str) -> str:
+    """Brief for a one-off release run (release.mode = "executor"): window first, then switch, smoke, rollback."""
+    tid = t["id"]
+    window = cfg.release.get("windows_note") or "В конфигурации окна не заданы: окна и запреты ищи в стандарте и постоянных решениях проекта."
+    return f"""# Задание конвейера · выпуск · карточка {tid} · версия {candidate}
+Проект {cfg.name}, корень {cfg.root}. Обе независимые пробы прошли на версии {candidate}. Ты одноразовый выпускающий: выпусти ровно эту версию по процедуре выпуска проекта и завершись. Другие карточки не трогай, код не меняй.
+
+## Карточка
+{card_block(t)}
+
+## Окно выпуска
+{window}
+
+## Что сделать
+1. Найди процедуру выпуска проекта (стандарт, AGENTS.md, README, скрипты выпуска) и постоянные решения ниже.
+2. Сначала окно: если выпуск сейчас не разрешён, запиши в карточку release_not_before (ISO 8601 с зоной, ближайшее разрешённое время) и lean_note с причиной, статус не меняй и завершись.
+3. Иначе подготовь откат (как вернуть текущую рабочую версию), переключи рабочую среду на {candidate}, выполни дымовую проверку сценария карточки. Квитанции с кодом выхода — в outputs/lean/{tid}/release/.
+4. Дымовая проверка прошла: status "released", released_at (ISO сейчас, с зоной), release_candidate "{candidate}", release_evidence (путь квитанции). Поле candidate не меняй.
+5. Не прошла: откати на прежнюю версию, убедись, что откат работает, и переведи карточку в hold: blocker (что сломалось, что откатано, путь квитанции), blocker_owner "владелец", due (ISO, через сутки). Поля released_at и release_evidence не пиши: они означают успешный выпуск.
+6. Выпуск требует того, что решает только владелец ({"; ".join(ESCALATE_ONLY)}) — не выпускай: hold с blocker_owner "владелец" и blocker с причиной.
+
+{authorizations_block(cfg)}
+## Доска
+{board_rules(cfg)} actor: "{actor}".
+
+## Стандарт
+{clip(cfg.standard_text, int(cfg.limits.get('standard_chars') or 4000))}
+"""
+
+
+def brief_release_cmd(cfg: Config, t: dict, candidate: str) -> str:
+    """Record of a release by the project's command (release.mode = "cmd"): the command reads LEAN_* variables."""
+    return f"""# Задание конвейера · выпуск командой · карточка {t['id']} · версия {candidate}
+Команда выпуска проекта: {cfg.release['cmd']}
+Окружение: LEAN_TASK_ID={t['id']} LEAN_CANDIDATE={candidate} LEAN_PROJECT_ROOT={cfg.root} LEAN_BOARD_URL={cfg.url}
+Код 0 — конвейер переведёт карточку в released; иначе — hold владельцу с хвостом журнала.
+"""
+
+
+DECIDE_CARD_CHARS = 900
+
+
+def brief_decider(cfg: Config, cards: list, asks_by_id: dict, actor: str) -> str:
+    """Brief for a one-off owner-decision run: the batch of asks addressed to the owner, the standing rules and the
+    escalation list. Decide within the rules or escalate; never touch cards outside the batch."""
+    items = []
+    for t in cards:
+        q = asks_by_id.get(t["id"]) or {}
+        items.append(f"### {t['id']} · {clip(collapse(t.get('title')), 100)} · version {t.get('version')}\n"
+                     f"Вопрос ({q.get('to') or 'владелец'}, срок {q.get('due') or '—'}): {q.get('need') or '—'}\n"
+                     f"{clip(card_block(t), DECIDE_CARD_CHARS)}")
+    rules = authorizations_block(cfg) or "## Постоянные решения владельца\n- не заданы: решай только очевидно обратимое и проверяемое, остальное эскалируй\n"
+    return f"""# Задание конвейера · решения владельца · пакет {len(cards)}
+Проект {cfg.name}, корень {cfg.root}. Владелец поручил тебе вопросы, адресованные ему: реши их в пределах его постоянных решений или эскалируй. Работай только с карточками пакета ниже, другие карточки не меняй. Код и рабочую среду не меняй.
+
+## Пакет
+{chr(10).join(items)}
+
+## Как решать
+1. Обратимое и проверяемое в пределах постоянных решений — решай сам.
+2. Спорное или дорогое при ошибке — консилиум, если среда его даёт (например, /consilium или 2-3 независимых мнения разных моделей); решение по большинству, с доводами.
+3. Решение пиши в карточку: decision (до 600: что решено и почему), decided_by "{actor}", decided_at (ISO сейчас, с зоной), и переведи карточку в статус, который следует из решения: open — работа исполнителю (обнови criterion/next, blocker опиши как снятый); ready — только повтор выпуска той же версии после сбоя выпуска, когда причина сбоя устранена (не больше одного раза на версию, иначе эскалируй); done — задача больше не нужна и выпускать нечего. Статус released не ставь никогда и поля выпуска (released_at, release_evidence, release_receipt, release_candidate) не пиши: выпуск делает только шаг выпуска конвейера, released без выпуска — ложь на доске. Вопрос о критерии — заполни criterion.
+4. Эскалация владельцу — только: {"; ".join(ESCALATE_ONLY)}; или не уверен, а консилиума нет. Запиши escalated_to_owner "yes" и escalation_reason (до 320), статус не меняй.
+5. Каждая карточка пакета получает либо решение, либо эскалацию. Не придумывай фактов: нет данных — эскалируй.
+
+{rules}
+## Доска
+{board_rules(cfg)} actor: "{actor}".
+"""
+
+
 PLAN_CARDS_LIMIT = 40          # existing cards listed in the planner brief (the rest are counted)
 PLAN_CARDS_CHARS = 2200
 
 
-def brief_planner(cfg: Config, data: dict, a: Assessment, actor: str) -> str:
-    """Brief for a one-off planner on an empty line: read the sources, propose up to planner.max_cards open cards."""
+def brief_planner(cfg: Config, data: dict, a: Assessment, actor: str, low: bool = False) -> str:
+    """Brief for a one-off planner: read the sources, propose up to planner.max_cards open cards. ``low``: the line
+    still works and the queue fell below planner.min_queue (replenish before it empties)."""
     pl = cfg.planner
     sources = []
     for src in pl.get("sources") or []:
@@ -1326,8 +1745,10 @@ def brief_planner(cfg: Config, data: dict, a: Assessment, actor: str) -> str:
     asks = "; ".join(f"{g['name']} {len(g['items'])}" for g in a.groups[:8]) or "нет"
     tag = pl.get("tag") or PLANNER_DEFAULTS["tag"]
     stamp = iso()  # exact time with its offset: the planner copies it, it does not guess a zone
-    return f"""# Задание конвейера · планировщик · пустая очередь
-Проект {cfg.name}, корень {cfg.root}. Очередь пуста и линия стоит. Ты одноразовый планировщик: предложи до {pl.get('max_cards', 2)} следующих карточек, которые двигают продукт по источникам ниже, и завершись. Код не меняй.
+    head = ("очередь на исходе", f"В очереди меньше {pl.get('min_queue')} карточек, линия ещё работает: пополни очередь, пока она не опустела.") \
+        if low else ("пустая очередь", "Очередь пуста и линия стоит.")
+    return f"""# Задание конвейера · планировщик · {head[0]}
+Проект {cfg.name}, корень {cfg.root}. {head[1]} Ты одноразовый планировщик: предложи до {pl.get('max_cards', 2)} следующих карточек, которые двигают продукт по источникам ниже, и завершись. Код не меняй.
 
 ## Источники (прочитай их)
 {chr(10).join(sources) or "- не заданы: опирайся на README проекта"}
@@ -1374,6 +1795,13 @@ def worker_argv(cfg: Config, role: str, brief_path: Path, last_path: Path, run_d
     env = {k: v for k, v in os.environ.items() if k in allowed or k.startswith("LEAN_")}
     env.update({"LEAN_BRIEF": str(brief_path), "LEAN_LAST": str(last_path), "LEAN_RUN_DIR": str(run_dir),
                 "LEAN_BOARD_URL": cfg.url, "LEAN_PROJECT_ROOT": str(cfg.root), "LEAN_ROLE": role})
+    if role == "release" and cfg.release["mode"] == "cmd":
+        # The project's release command, run by a shell that records its exit code: reap() has no wait status.
+        # The brief path at the end of the line is the identity alive() checks against pid reuse.
+        wrapper = ('/bin/sh -c "$LEAN_RELEASE_CMD"; rc=$?; printf %s "$rc" > "$LEAN_RUN_DIR/exit_code"; exit "$rc" # '
+                   + shlex.quote(str(brief_path)))
+        env["LEAN_RELEASE_CMD"] = cfg.release["cmd"]
+        return ["/bin/sh", "-c", wrapper], env
     if kind == "custom":
         template = (cfg.probes.get("custom_command") if role.startswith("probe") else "") or cfg.executors.get("custom_command") or ""
         if not template:
@@ -1396,7 +1824,7 @@ def worker_argv(cfg: Config, role: str, brief_path: Path, last_path: Path, run_d
     return argv, env
 
 
-def spawn(cfg: Config, state: State, role: str, task: dict, brief: str, **meta) -> str:
+def spawn(cfg: Config, state: State, role: str, task: dict, brief: str, env_extra: dict | None = None, **meta) -> str:
     for r in state.data["runs"].values():
         if r.get("status") == "running" and r.get("task_id") == task["id"] and r.get("role") == role:
             raise LeanError(f"Для {task['id']} уже работает {role}")
@@ -1410,6 +1838,7 @@ def spawn(cfg: Config, state: State, role: str, task: dict, brief: str, **meta) 
         account = pick_account(cfg, state, role)
         argv, env = worker_argv(cfg, role, brief_path, last_path, run_dir)
         env["LEAN_ACCOUNT"] = account
+        env.update(env_extra or {})
         if argv[0] != "claude":
             env["CODEX_HOME"] = account
         with out_path.open("ab") as out, brief_path.open("rb") as stdin:
@@ -1791,6 +2220,23 @@ def finished_status(r: dict) -> tuple[str, str]:
         return "✗", "снят технологом" if r.get("kill_requested") else f"остановлен ({r.get('why') or 'вручную'})"
     if r.get("quota"):
         return "⚠", "упёрся в лимит аккаунта"
+    if r.get("role") == "release":
+        if effect.startswith("выпущено на другой"):
+            return "⚠", "выпущено не на той версии"
+        if effect.startswith("выпущено"):
+            return "✓", "выпущено"
+        if effect.startswith("отложено"):
+            return "✓", "отложено по окну"
+        if effect.startswith("откат") or effect.startswith("сбой"):
+            return "⚠", "откат, удержание" if effect.startswith("откат") else "сбой команды выпуска"
+        if r.get("status") == "exited":
+            return "⚠", "выпуск: ничего не записано" if "ничего не записано" in effect else "выпуск без результата"
+    if r.get("role") == "decider" and r.get("status") == "exited":
+        if "вне пакета" in effect:
+            return "⚠", "нарушил правила решений"
+        if effect.startswith("решено 0, эскалировано 0"):
+            return "⚠", "ничего не записано"
+        return "✓", "завершён"
     if r.get("role") == "planner" and "ничего не записано" in effect:
         return "⚠", "завершился без карточек и заметки"
     if r.get("role") == "planner" and any(x in effect for x in ("сверх лимита", "без proposed_by", "без автора", "изменил существующие", "предложено ?")):
@@ -1986,13 +2432,22 @@ def health_markdown(rows: list[dict], cfg: Config, now_: datetime) -> str:
     return "\n".join(out) + "\n"
 
 
-def agents_note(rows: list[dict], now_: datetime | None = None) -> tuple[dict, str]:
+def agents_note(rows: list[dict], now_: datetime | None = None, beat: tuple | None = None) -> tuple[dict, str]:
     """Journal note lean-agents (fields) and its digest. Lines carry absolute times only, so a throttled note is
-    never stale; the message clip shrinks with the number of agents so as many whole lines as possible fit in 500."""
+    never stale; the message clip shrinks with the number of agents so as many whole lines as possible fit in 500.
+    ``beat`` = (tick time, previous tick on time, bucket minutes): the title shows "технолог ✓ HH:MM" (⚠ after a
+    gap) and the digest carries the tick time bucketed to the note window, so a live technologist rewrites the note
+    at least once per window even when nothing else changed."""
     now_ = now_ or now()
     c = health_counts(rows)
     title = f"Агенты · 🟢 {c['green']} 🟡 {c['yellow']} 🔴 {c['red']}" + (f" ⏸ {c['waiting']}" if c["waiting"] else "") \
         + (f" ⚫ {c['dead']}" if c["dead"] else "") + (f" ⚪ {c['nodata']}" if c["nodata"] else "")
+    beat_key = None
+    if beat is not None:
+        at, on_time, window = beat
+        title += f" · технолог {'✓' if on_time else '⚠'} {local_hm(at, now_)}"
+        step = max(float(window), 1.0) * 60  # agents_note_minutes = 0 is valid: bucket by the minute
+        beat_key = [int(at.timestamp() // step), bool(on_time)]
     live = [r for r in rows if r["kind"] in {"run", "watch"}]  # already in urgency order, waiting first
     heads = [" · ".join([note_label(r, now_), r["role"] if r["kind"] == "run" else r["name"]] + ([r["task_id"]] if r.get("task_id") else []))
              for r in live]
@@ -2023,7 +2478,7 @@ def agents_note(rows: list[dict], now_: datetime | None = None) -> tuple[dict, s
         return int(at.timestamp() // 300) if at else None
     digest = sha(json.dumps([[r["kind"], r["id"], r.get("level"), r.get("indicator"), activity_step(r), r.get("last_message"),
                               r.get("waiting_for"), r.get("since"), r.get("outcome"), r.get("status_text")]
-                             for r in rows if r["kind"] != "technologist"], ensure_ascii=False))
+                             for r in rows if r["kind"] != "technologist"] + [beat_key], ensure_ascii=False))
     return fields, digest
 
 
@@ -2033,8 +2488,13 @@ def write_agents(cfg: Config, state: State, board: Any, rows: list[dict], now_: 
     (cfg.outputs_dir / "agents.md").write_text(health_markdown(rows, cfg, now_), encoding="utf-8")
     if not cfg.enforced("notes"):
         return
-    fields, digest = agents_note(rows, now_)
-    upsert_note(state, board, "lean-agents", fields, float(cfg.limits["agents_note_minutes"]), digest)
+    # At write time state["last_tick"] is still the previous tick: a gap longer than 3 polls (or no previous tick:
+    # a fresh start after downtime) shows "технолог ⚠" until the next on-time write.
+    prev = parse_ts((state.data.get("last_tick") or {}).get("at"))
+    on_time = prev is not None and (now_ - prev).total_seconds() <= 3 * float(cfg.poll_seconds)
+    window = float(cfg.limits["agents_note_minutes"])
+    fields, digest = agents_note(rows, now_, (now_, on_time, window))
+    upsert_note(state, board, "lean-agents", fields, window, digest)
 
 
 def upsert_note(state: State, board: Any, nid: str, fields: dict, minutes: float, digest: str | None = None) -> bool:
@@ -2069,7 +2529,7 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
         r["usage"] = codex_usage(run_dir / "stdout.log")
         r["status"] = "killed" if r.get("kill_requested") else "exited"
         r["ended_at"] = iso()
-        if QUOTA_RE.search(out):
+        if QUOTA_RE.search(out) and not (r.get("role") == "release" and r.get("mode") == "cmd"):  # a deploy log is not an account
             until = now() + timedelta(minutes=int(cfg.executors.get("cooldown_minutes", 120)))
             state.data["accounts"][r["account"]] = {"cooldown_until": iso(until), "why": "лимит аккаунта"}
             r["quota"] = True
@@ -2129,6 +2589,22 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
                 fresh, stale = current, f" · доска не перечитана ({clip(error, 80)}), счёт по чтению такта"
             effect = planner_effect(cfg, state, board, run_id, r, fresh) + stale
             current = fresh
+        elif r["role"] in {"release", "decider"}:
+            try:  # the run wrote at its very end: judge it by a fresh read, and hand that read to the rest of the tick
+                fresh = board.read()
+                if not isinstance(fresh, dict) or not isinstance(fresh.get("tasks"), list):
+                    raise LeanError(f"ответ доски без списка tasks ({type(fresh).__name__})")
+                current = fresh
+            except LeanError as error:
+                fresh = None
+                effect = f"ничего не записано? доска не перечитана ({clip(error, 80)})"
+                r["violation"] = f"{r['role']}: итог запуска {run_id} не проверен — доска не перечитана"
+                if r["role"] == "release":  # unknown outcome of a production release: never repeat it blindly
+                    rel = state.data.setdefault("releases", {}).setdefault(f"{tid}:{r.get('candidate', '')}", {})
+                    rel.update({"failures": int(rel.get("failures", 0)) + 1, "exhausted": True})
+            if fresh is not None:
+                effect = (release_effect(cfg, state, board, run_id, r, fresh, out) if r["role"] == "release"
+                          else decider_effect(cfg, state, board, run_id, r, fresh))
         r["effect"] = effect
         state.event("exit", run_id=run_id, role=r["role"], task_id=tid, effect=effect, quota=bool(r.get("quota")),
                     tail=clip(out.replace("\n", " ")[-200:], 200))
@@ -2136,7 +2612,7 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
         if cfg.enforced("receipts") if "receipts" in cfg.enforce_overrides else cfg.enforce:
             try:
                 board.write("journal", f"lean-run-{run_id}"[:96], {
-                    "title": f"Конвейер · {r['role']} · {clip(task.get('title','') if task else (tid or 'пустая очередь'), 50)}",
+                    "title": f"Конвейер · {r['role']} · {clip(task.get('title','') if task else (tid or ('решения владельца' if r['role'] == 'decider' else 'пустая очередь')), 50)}",
                     "task_id": tid, "timing": f"{r['started_at'][11:16]}–{r['ended_at'][11:16]}",
                     "result": clip(f"Запуск {r['role']} завершён. Эффект: {effect}. Аккаунт {os.path.basename(r['account'])}."
                                    + (f" Токены: вход {r['usage']['input_tokens']}, выход {r['usage']['output_tokens']}, ходов {r['usage']['turns']}." if r.get("usage", {}).get("turns") else ""), 600),
@@ -2145,6 +2621,210 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
             except LeanError as error:
                 state.event("error", what="receipt", error=str(error))
     return current
+
+
+def release_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, data: dict, out: str) -> str:
+    """Judge a finished release run by the fresh board. Executor mode: "выпущено" / "отложено до HH:MM" /
+    "откат, удержание" / "ничего не записано" (the last two are failures: r["violation"]; repeated nothing-written
+    past limits.executor_retries puts the card on hold to the owner). Cmd mode: exit code 0 -> the conveyor writes
+    released, released_at, release_evidence (the run log); otherwise hold to the owner with the log tail."""
+    tid, cand = r.get("task_id") or "", str(r.get("candidate") or "")
+    key = f"{tid}:{cand}"
+    if not isinstance(state.data.get("releases"), dict):
+        state.data["releases"] = {}
+    rel = state.data["releases"].setdefault(key, {})
+    t = next((x for x in data.get("tasks", []) if isinstance(x, dict) and x.get("id") == tid), None)
+    if t is None:
+        r["violation"] = f"{tid}: выпуск {cand} — карточка исчезла с доски"
+        return "карточка не найдена"
+    log = Path(r["dir"]) / "stdout.log"
+    log_ref = str(log.relative_to(Path.home())) if log.is_relative_to(Path.home()) else str(log)
+    act = cfg.enforced("release")
+    due = iso(now() + timedelta(days=1))
+
+    def put(fields: dict) -> None:  # write and keep the fresh read in step: the rest of this tick works on it
+        rec = board.write("task", tid, fields, t.get("version"))
+        t.update(fields)
+        t["version"] = (rec.get("record") or {}).get("version", (t.get("version") or 0) + 1) if isinstance(rec, dict) else t.get("version")
+
+    def hold(blocker: str, what: str) -> str:
+        if not act:
+            return " · наблюдение: удержание не записано"
+        try:
+            put({"status": "hold", "blocker": clip(blocker, 500), "blocker_owner": "владелец", "due": due, "hold_resolution": "mixed",
+                 "next": clip(f"Проверить журнал выпуска {log_ref}; решить: повторить выпуск (вернуть в ready) или вернуть в работу.", 320)})
+            return ""
+        except LeanError as error:
+            state.event("error", what=what, task_id=tid, error=str(error))
+            return f" · удержание не записано ({clip(error, 80)})"
+    if r.get("mode") == "cmd":
+        try:
+            rc: int | None = int((Path(r["dir"]) / "exit_code").read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            rc = None  # killed, or the shell died before it could record the code
+        if rc == 0 and t.get("status") == "ready" and str(t.get("candidate") or "").strip() == cand:
+            if not act:
+                return "команда выпуска прошла · наблюдение: статус не записан"
+            try:
+                put({"status": "released", "released_at": iso(), "release_candidate": cand,
+                     "release_evidence": log_ref, "lean_note": "Конвейер: выпущено командой проекта, код 0."})
+                return "выпущено"
+            except LeanError as error:
+                # The command ran: never run it again for this candidate; the owner settles the board.
+                rel.update({"failures": int(rel.get("failures", 0)) + 1, "exhausted": True})
+                r["violation"] = f"{tid}: команда выпуска {cand} прошла, но статус released не записан: {clip(error, 120)}"
+                return f"команда выпуска прошла, статус не записан ({clip(error, 80)})"
+        if rc == RELEASE_DEFER_CODE:  # "window closed": no failure, no hold; retried after release.defer_minutes
+            until = now() + timedelta(minutes=int(cfg.release["defer_minutes"]))
+            rel["deferred_until"] = iso(until)
+            return f"окно выпуска закрыто (код {RELEASE_DEFER_CODE}), повтор после {local_hm(until, now())}"
+        # Every other cmd outcome stops the command for this candidate until the card leaves ready and comes back.
+        rel.update({"failures": int(rel.get("failures", 0)) + 1, "exhausted": True})
+        if rc == 0:
+            r["violation"] = f"{tid}: команда выпуска {cand} прошла, а карточка уже {t.get('status')} на {t.get('candidate')} — статус не менял"
+            return f"команда выпуска прошла, карточка изменилась ({t.get('status')})"
+        code = "неизвестен (запуск снят или оборвался)" if rc is None else str(rc)
+        r["violation"] = f"{tid}: сбой команды выпуска {cand} (код {code}) — удержание у владельца"
+        return f"сбой команды выпуска (код {code}), удержание" + hold(
+            f"Конвейер: команда выпуска {cand} завершилась, код {code}. Хвост журнала: {out[-300:]}", "release-cmd-hold")
+    status, now_ = t.get("status"), now()
+    nb = parse_ts(str(t.get("release_not_before") or "").strip())
+    if status in {"released", "done"}:
+        if str(t.get("candidate") or "").strip() != cand:
+            r["violation"] = f"{tid}: выпуск запускался на {cand}, а выпущено {t.get('candidate')}"
+            return f"выпущено на другой версии {t.get('candidate')}"
+        rel["released"] = iso()
+        if str(t.get("released_at") or "").strip() or not act:
+            return "выпущено"
+        try:  # throughput counts released_at: a release without it would be invisible to the pace andon
+            put({"released_at": iso()})
+            return "выпущено · released_at проставлен конвейером"
+        except LeanError as error:
+            state.event("error", what="release-at", task_id=tid, error=str(error))
+            return "выпущено · released_at не записан"
+    if status == "ready" and nb is not None and nb > now_:
+        return f"отложено до {local_hm(nb, now_)}"
+    if r.get("quota") and status == "ready":
+        return "упёрся в лимит аккаунта, повтор с другим аккаунтом"  # the account ran dry, not the release
+    if status == "hold":
+        r["violation"] = f"{tid}: выпуск {cand} откатан, удержание у {addressee_text(t.get('blocker_owner')) or 'владельца'}"
+        return "откат, удержание"
+    rel["failures"] = int(rel.get("failures", 0)) + 1
+    retries = int(cfg.limits["executor_retries"])
+    r["violation"] = f"{tid}: выпуск {cand} завершился, ничего не записав (попытка {rel['failures']} из {retries + 1})"
+    effect = "ничего не записано" + (f" (статус {status})" if status != "ready" else "")
+    if rel["failures"] > retries:
+        rel["exhausted"] = True
+        if status == "ready":
+            effect += " · удержание у владельца" + hold(
+                f"Конвейер: выпуск {cand} {rel['failures']} раз завершился без результата на доске. Хвост вывода: {out[-250:]}",
+                "release-exhausted-hold")
+    return effect
+
+
+def decider_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, data: dict) -> str:
+    """"решено N, эскалировано M" for the batch, by version diff against the batch and the spawn-time snapshot.
+    Batch cards are remembered at their current version (state["decider_seen"]), so an escalated or untouched ask is
+    not batched again until someone else edits it. Cards outside the batch that the decider edited or created are a
+    violation (r["violation"]), as are runs that wrote nothing. A quota-hit run is not remembered (retry later)."""
+    actor = str(r.get("actor") or cfg.actor + "-decider")
+    batch = r.get("batch") if isinstance(r.get("batch"), dict) else {}
+    try:
+        raw = json.loads((Path(r["dir"]) / "before_ids.json").read_text(encoding="utf-8"))
+        before = {str(k): v for k, v in raw.items()} if isinstance(raw, dict) else None
+    except (OSError, KeyError, TypeError, ValueError):
+        before = None
+    tasks = {str(t["id"]): t for t in data.get("tasks", []) if isinstance(t, dict) and t.get("id")}
+    if not isinstance(state.data.get("decider_seen"), dict):
+        state.data["decider_seen"] = {}
+    seen = state.data["decider_seen"]
+    decided, escalated, untouched, unmarked, gone = [], [], [], [], []
+    started = parse_ts(r.get("started_at"))
+    for tid, v0 in batch.items():
+        t = tasks.get(tid)
+        if t is None:
+            gone.append(tid)
+            continue
+        if not r.get("quota"):
+            seen[tid] = t.get("version")
+        decided_at = parse_ts(str(t.get("decided_at") or ""))
+        fresh_decision = str(t.get("decision") or "").strip() and str(t.get("decided_by") or "") == actor \
+            and decided_at is not None and started is not None and decided_at >= started - timedelta(minutes=1)
+        if t.get("version") == v0:
+            untouched.append(tid)
+        elif fresh_decision:  # decided in this run, even if an older escalation flag is still on the card
+            decided.append(tid)
+        elif str(t.get("escalated_to_owner") or "").strip().lower() in {"yes", "true", "1", "да"}:
+            escalated.append(tid)
+        elif str(t.get("decision") or "").strip():
+            decided.append(tid)
+            if str(t.get("decided_by") or "") != actor:
+                unmarked.append(tid)
+        else:
+            untouched.append(tid)
+    # The decider never releases: a batch card it left released (or a release proof it wrote) is put back on hold to
+    # the owner; until the owner touches it, assess() gives it no news and no pace count (state["decider_released"]).
+    if not isinstance(state.data.get("decider_released"), dict):
+        state.data["decider_released"] = {}
+    faked = [tid for tid in batch if tid in tasks and tasks[tid].get("version") != batch[tid] and tasks[tid].get("status") == "released"
+             and str(tasks[tid].get("actor") or actor) == actor]
+    # A release proof the decider wrote (e.g. ready + released_at) is never fresh: the marks of the batch cards it
+    # changed are reset to their current fields, so the release step deploys the version the normal way.
+    for tid, v0 in batch.items():
+        if tid in tasks and tasks[tid].get("version") != v0:
+            rec = (state.data.get("tasks") or {}).get(tid)
+            if isinstance(rec, dict):
+                rec["release_mark"] = release_mark(tasks[tid])
+    reverted = []
+    for tid in faked:
+        t = tasks[tid]
+        state.data["decider_released"][tid] = t.get("version")
+        if tid in decided:
+            decided.remove(tid)
+        if not cfg.enforced("decide"):
+            continue
+        try:
+            fields = {**stale_release_fields(t), "status": "hold", "blocker_owner": "владелец", "escalated_to_owner": "yes",
+                      "hold_resolution": "mixed", "due": iso(now() + timedelta(days=1)),
+                      "escalation_reason": "Агент решений поставил released без выпуска; выпуск делает только шаг выпуска конвейера.",
+                      "blocker": clip(f"Конвейер: агент решений перевёл карточку в released без выпуска (решение: {collapse(t.get('decision'))}). "
+                                      "Статус возвращён в hold: верните в ready для выпуска, в open для работы или снимите.", 500)}
+            rec = board.write("task", tid, fields, t.get("version"))
+            version = (rec.get("record") or {}).get("version") if isinstance(rec, dict) else None
+            t.update(fields)
+            t["version"] = version if version is not None else (t.get("version") or 0) + 1
+            t["actor"] = cfg.actor
+            state.data["decider_released"][tid] = t["version"]
+            seen[tid] = t["version"]  # escalated by the conveyor: stays with the owner, not batched again
+            reverted.append(tid)
+        except LeanError as error:
+            state.event("error", what="decider-released-hold", task_id=tid, error=str(error))
+    stray = []
+    if before is not None:
+        stray = sorted(tid for tid, t in tasks.items() if tid not in batch and str(t.get("actor") or "") == actor
+                       and (tid not in before or (before[tid] is not None and t.get("version") != before[tid])))
+    r.update({"decided": decided, "escalated": escalated, "stray": stray})
+    parts = [f"решено {len(decided)}, эскалировано {len(escalated)}"]
+    if untouched:
+        parts.append("без решения: " + ", ".join(untouched[:5]))
+    if unmarked:
+        parts.append("без decided_by: " + ", ".join(unmarked[:5]))
+    if gone:
+        parts.append("исчезли: " + ", ".join(gone[:5]))
+    if before is None:
+        parts.append("снимок доски до запуска не читается: правки вне пакета не проверены")
+    if faked:
+        parts.append("поставил released без выпуска: " + ", ".join(faked[:5])
+                     + (f" — в hold владельцу: {', '.join(reverted[:5])}" if reverted else " — статус не исправлен, новость и темп не считаю"))
+    if stray or faked:
+        bad = (["изменил карточки вне пакета: " + ", ".join(stray[:5])] if stray else []) \
+            + (["поставил released без выпуска: " + ", ".join(faked[:5])] if faked else [])
+        if stray:
+            parts.append("изменил карточки вне пакета: " + ", ".join(stray[:5]))
+        r["violation"] = f"агент решений {'; '.join(bad)} (запуск {run_id})"
+    elif not decided and not escalated and not r.get("quota"):
+        r["violation"] = f"агент решений ничего не записал по пакету {', '.join(list(batch)[:5])} — вопросы остаются у владельца"
+    return " · ".join(parts)
 
 
 def planner_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, data: dict) -> str:
@@ -2220,7 +2900,34 @@ def planner_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
 
 # ───────────────────────────── actions ───────────────────────────────
 
-STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen"}
+STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release"}
+RELEASE_FIELDS = ("released_at", "release_evidence", "release_receipt", "release_not_before", "release_candidate", "released_candidate")
+
+
+def stale_release_fields(t: dict) -> dict:
+    """Release proof and window fields of a card going back to work: emptied, so an old proof never releases a new
+    version. Only fields the card carries (a foreign board keeps its schema)."""
+    return {k: "" for k in RELEASE_FIELDS if str(t.get(k) or "").strip()}
+
+
+def run_budget(state: State, role: str, failures_key: str, cooldown_minutes: float, per_day: int, now_: datetime) -> str | None:
+    """Cooldown and daily cap shared by the one-off planner and decider: starts of ``role`` runs plus failed starts
+    (state[failures_key]) within 24 h. None = a run may start."""
+    runs = [r for r in state.data["runs"].values() if isinstance(r, dict) and r.get("role") == role]
+    failures = state.data.get(failures_key) if isinstance(state.data.get(failures_key), list) else []
+    starts = [s for s in [parse_ts(r.get("started_at")) for r in runs] + [parse_ts(f) for f in failures] if s is not None]
+    if starts and now_ - max(starts) < timedelta(minutes=float(cooldown_minutes)):
+        return f"пауза после запуска {local_hm(max(starts), now_)}"
+    if sum(1 for s in starts if now_ - s < timedelta(hours=24)) >= int(per_day):
+        return f"исчерпан лимит {per_day} запусков за сутки"
+    return None
+
+
+def note_failed_start(state: State, failures_key: str) -> None:
+    cutoff = now() - timedelta(hours=24)
+    fails = [f for f in (state.data.get(failures_key) or []) if (parse_ts(f) or cutoff) > cutoff]
+    state.data[failures_key] = fails + [iso()]
+    state.save()
 
 
 def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) -> list[str]:
@@ -2237,7 +2944,8 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
             continue
         enforce = cfg.enforced({"dispatch": "dispatch", "redispatch": "dispatch", "probe": "probe", "return": "return",
                                 "gate": "gate", "park": "park", "unpark": "park", "news": "news", "kill": "dispatch",
-                                "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "plan": "plan"}.get(kind, kind))
+                                "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "plan": "plan",
+                                "release": "release", "adopt_release": "release", "decide": "decide"}.get(kind, kind))
         if not enforce:
             done.append("наблюдение · " + label)
             continue
@@ -2259,7 +2967,8 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 audit = next((e for e in data.get("entries", []) if e.get("id") == act["audit_id"]), {})
                 board.write("task", tid, {"status": "in_progress",
                                           "blocker": clip(f"Возврат по {act['audit_id']}: {audit.get('result') or audit.get('body')}", 500),
-                                          "next": clip(f"Устранить: {audit.get('next') or 'см. аудит'}", 320)}, t["version"])
+                                          "next": clip(f"Устранить: {audit.get('next') or 'см. аудит'}", 320),
+                                          **stale_release_fields(t)}, t["version"])
                 state.data["returns"][act["key"]] = iso()
                 prev = state.data["dispatched"].get(tid, {})
                 state.data["dispatched"][tid] = {"retries": 0, "at": iso(), "needs_retry": True, "returned": act["audit_id"],
@@ -2269,14 +2978,15 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                     "result": clip(f"Проба {act['audit_id']} дала FAIL. Карточка возвращена в работу.", 600),
                     "next": clip(audit.get("next") or "", 320), "evidence": list(audit.get("evidence") or [])[:5]})
             elif kind == "gate" and t:
-                board.write("task", tid, {"status": "ready", "lean_note": clip("Конвейер: выпуск без PASS проб. " + act["why"] + ". Статус возвращён в ready до прохождения проб.", 320)}, t["version"])
+                board.write("task", tid, {"status": "ready", "lean_note": clip("Конвейер: выпуск без PASS проб. " + act["why"] + ". Статус возвращён в ready до прохождения проб.", 320),
+                                          **stale_release_fields(t)}, t["version"])
                 state.data["returns"][act["key"]] = iso()
             elif kind == "probe" and t:
                 audit_id = probe_audit_id(act["probe"], tid, act["candidate"])
                 brief = brief_probe(cfg, t, act["probe"], act["candidate"], audit_id, cfg.actor + "-probe")
                 spawn(cfg, state, f"probe-{act['probe']}", t, brief, candidate=act["candidate"], audit_id=audit_id)
             elif kind == "dispatch" and t:
-                fields = {"status": "in_progress", "lean_note": "Конвейер выдал карточку исполнителю."}
+                fields = {"status": "in_progress", "lean_note": "Конвейер выдал карточку исполнителю.", **stale_release_fields(t)}
                 if not str(t.get("lead") or "").strip():
                     fields["lead"] = cfg.actor
                 rec = board.write("task", tid, fields, t["version"])
@@ -2309,22 +3019,19 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                                           "blocker_owner": "владелец", "due": iso(now() + timedelta(days=1)), "hold_resolution": "mixed"}, t["version"])
                 state.data["returns"][act["key"]] = iso()
             elif kind == "reopen" and t:
-                board.write("task", tid, {"status": "open", "hold_resolution": "", "lean_note": "Конвейер: удержание на исполнителе возвращено в очередь как незавершённая работа."}, t["version"])
+                board.write("task", tid, {"status": "open", "hold_resolution": "", "lean_note": "Конвейер: удержание на исполнителе возвращено в очередь как незавершённая работа.",
+                                          **stale_release_fields(t)}, t["version"])
                 state.data["returns"][act["key"]] = iso()
             elif kind == "plan":
                 actor = cfg.actor + "-planner"
                 try:
                     try:
-                        brief = brief_planner(cfg, data, a, actor)
+                        brief = brief_planner(cfg, data, a, actor, low=bool(act.get("low")))
                     except Exception as error:  # noqa: BLE001 - an odd card must not abort the tick before the notes
                         raise LeanError(f"бриф планировщика не собран: {type(error).__name__}: {error}")
                     run_id = spawn(cfg, state, "planner", {"id": "plan"}, brief, task_id="", proposed_by=actor)
                 except LeanError:
-                    # A failed start counts like a run for the cooldown and the daily cap: no retry on every tick.
-                    cutoff = now() - timedelta(hours=24)
-                    fails = [f for f in (state.data.get("plan_failures") or []) if (parse_ts(f) or cutoff) > cutoff]
-                    state.data["plan_failures"] = fails + [iso()]
-                    state.save()
+                    note_failed_start(state, "plan_failures")  # counts like a run for the cooldown and the daily cap
                     raise
                 # Card versions as the tick read them, before the worker started: reap() finds new and changed cards.
                 before = {t["id"]: t.get("version") for t in data.get("tasks", []) if isinstance(t, dict) and t.get("id")}
@@ -2335,6 +3042,54 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 state.save()
             elif kind == "release_ok":
                 pass
+            elif kind == "release" and t:
+                cand = act["candidate"]
+                rel = state.data["releases"].setdefault(act["key"], {})
+                try:
+                    if cfg.release["mode"] == "cmd":
+                        spawn(cfg, state, "release", t, brief_release_cmd(cfg, t, cand), candidate=cand, mode="cmd",
+                              version_at=t.get("version"), env_extra={"LEAN_TASK_ID": tid, "LEAN_CANDIDATE": cand})
+                    else:
+                        try:
+                            brief = brief_release(cfg, t, cand, cfg.actor + "-release")
+                        except Exception as error:  # noqa: BLE001 - an odd card must not abort the tick before the notes
+                            raise LeanError(f"бриф выпуска не собран: {type(error).__name__}: {error}")
+                        spawn(cfg, state, "release", t, brief, candidate=cand, mode="executor", version_at=t.get("version"))
+                except LeanError:
+                    rel["failures"] = int(rel.get("failures", 0)) + 1  # bounded: past executor_retries the owner decides
+                    rel["exhausted"] = rel["failures"] > int(cfg.limits["executor_retries"])
+                    state.save()
+                    raise
+                rel.update({"attempts": int(rel.get("attempts", 0)) + 1, "last": iso()})
+                state.save()
+            elif kind == "adopt_release" and t:
+                at = parse_ts(str(t.get("released_at") or "").strip())
+                fields = {"status": "released", "release_candidate": act["candidate"],
+                          "lean_note": clip(f"Конвейер: выпуск {act['candidate']} уже подтверждён полями карточки ({act['proof']}); "
+                                            "статус переведён в released" + ("" if at else ", released_at — время перевода"), 320)}
+                if at is None:
+                    fields["released_at"] = iso()
+                state.data["releases"].setdefault(act["key"], {})["adopted"] = iso()  # once, even if the write is refused
+                board.write("task", tid, fields, t["version"])
+            elif kind == "decide":
+                actor = cfg.actor + "-decider"
+                cards = [by_id[x] for x in act["task_ids"] if x in by_id]
+                try:
+                    try:
+                        brief = brief_decider(cfg, cards, {q["task_id"]: q for q in a.asks}, actor)
+                    except Exception as error:  # noqa: BLE001 - an odd card must not abort the tick before the notes
+                        raise LeanError(f"бриф агента решений не собран: {type(error).__name__}: {error}")
+                    run_id = spawn(cfg, state, "decider", {"id": "decide"}, brief, task_id="", actor=actor,
+                                   batch={t_["id"]: t_.get("version") for t_ in cards})
+                except LeanError:
+                    note_failed_start(state, "decide_failures")
+                    raise
+                before = {x["id"]: x.get("version") for x in data.get("tasks", []) if isinstance(x, dict) and x.get("id")}
+                try:
+                    (Path(state.data["runs"][run_id]["dir"]) / "before_ids.json").write_text(json.dumps(before), encoding="utf-8")
+                except OSError as error:
+                    state.event("error", what="decide-snapshot", error=str(error))
+                state.save()
             done.append("сделано · " + label)
         except LeanError as error:
             state.event("error", what=kind, task_id=tid, error=str(error))
@@ -2378,9 +3133,22 @@ def standing_lines(cfg: Config, a: Assessment) -> list[str]:
     """Standing facts shown every tick (release_ok itself is an action only once): cards waiting for the owner's
     release decision, planner proposals in their grace window, the planner's state when it is enabled."""
     out = []
-    if a.awaiting:
+    now_ = now()
+    if a.awaiting and cfg.release["mode"] == "owner":
         out.append("Ждут вашего решения о выпуске: " + "; ".join(
             f"{x['task_id']} ({x['candidate']}) с {x['since_hm']}, {fmt_minutes(x['minutes'])}" for x in a.awaiting))
+    elif a.awaiting:
+        def where(x: dict) -> str:
+            if x.get("live"):
+                return "выпускается"
+            if x.get("not_before"):
+                return f"отложено до {local_hm(parse_ts(x['not_before']), now_)}"
+            return f"ждёт слота с {x['since_hm']}" if x.get("slot") else f"проверено с {x['since_hm']}"
+        out.append(f"Выпуск конвейером ({'исполнитель' if cfg.release['mode'] == 'executor' else 'команда'}): "
+                   + "; ".join(f"{x['task_id']} ({x['candidate']}) {where(x)}" for x in a.awaiting))
+    if cfg.decider.get("enabled"):
+        out.append(f"Решения владельца: {a.metrics.get('decider')} · вопросов владельцу {a.metrics.get('owner_asks', 0)}"
+                   + (f", эскалировано {a.metrics.get('escalated')}" if a.metrics.get("escalated") else ""))
     for x in a.proposed:
         out.append(f"предложено: {x['task_id']} стартует в {x['starts']}")
     if cfg.planner.get("enabled"):
@@ -2397,7 +3165,8 @@ def write_notes(cfg: Config, state: State, board: Board, a: Assessment, done: li
         f"{mode} · {iso()[:16]}",
         f"В работе {m['in_progress']}/{cfg.limits['in_progress']} · проверка {m['ready']}/{cfg.limits['ready']} · очередь {m['queue']} · удержание {m['holds']} (ждут людей {m['holds_external']}, на себя {m['self_holds']}) · отложено {m['deferred']}",
         *standing_lines(cfg, a),
-        f"Выпуски по доске: 24 ч — {m['released_24h']}, 7 дней — {m['released_7d']}"
+        "Выпуски по доске: " + (f"1 ч — {m['released_1h']} (темп: {m['pace']}), " if m.get("target") else "")
+        + f"24 ч — {m['released_24h']}, 7 дней — {m['released_7d']}"
         + (f" (дата выпуска не распознана: {m['released_unparsed']})" if m["released_unparsed"] else "")
         + f" · под наблюдением {m['released_seen']} · медиана старт→выпуск {m['lead_hours_median'] if m['lead_hours_median'] is not None else '—'} ч · возвратов {m['returns']}",
         f"Вопросы людям {m['asks']} (просрочено {m['asks_overdue']}) · адресатов {m['addressees']}"
@@ -2424,6 +3193,8 @@ def write_notes(cfg: Config, state: State, board: Board, a: Assessment, done: li
         asks_md.append(f"\n## {g['name']} · {len(g['items'])} (просрочено {g['overdue']})\n")
         for q in g["items"]:
             flag = " · СРОК ПРОШЁЛ" if q["overdue"] else (" · срок не распознан" if q.get("due_unparsed") else "")
+            if q.get("escalated"):
+                flag += " · эскалировано владельцу"
             part = f" · {q['to']}" if q["to"] != g["name"] else ""
             asks_md.append(f"- **{q['task_id']}**{part}{flag} (до {q['due'] or '—'}): {q['need']}")
     (cfg.outputs_dir / "asks.md").write_text("\n".join(asks_md) + "\n", encoding="utf-8")
@@ -2434,7 +3205,7 @@ def write_notes(cfg: Config, state: State, board: Board, a: Assessment, done: li
     body_asks = clip(f"Кому: {who or 'никому'}. " + asks_short, 500)
     title = f"Конвейер · {mode.split(': ')[1]}"
     notes = {
-        "lean-status": {"title": ("АНДОН · " + title) if m.get("andon") or m.get("andon_release") else title, "timing": iso()[:16], "body": body_status,
+        "lean-status": {"title": ("АНДОН · " + title) if m.get("andon") or m.get("andon_release") or m.get("andon_pace") else title, "timing": iso()[:16], "body": body_status,
                         "result": result_status, "next": clip(" | ".join(a.violations[:2]) or "Нарушений нет.", 320),
                         "evidence": ["outputs/lean/status.md"]},
         "lean-asks": {"title": f"Вопросы людям · {len(a.asks)} (просрочено {m['asks_overdue']})", "timing": iso()[:16], "body": body_asks,
@@ -2448,7 +3219,17 @@ def write_notes(cfg: Config, state: State, board: Board, a: Assessment, done: li
 
 # ───────────────────────────── loop ──────────────────────────────────
 
+def mark_ticking(cfg: Config, state: State, now_: datetime) -> None:
+    """state["ticking_since"]: start of the current unbroken run of ticks (the throughput andon's warm-up). A gap
+    since the previous tick longer than max(3 polls, 10 min) starts a new run."""
+    prev = parse_ts((state.data.get("last_tick") or {}).get("at"))
+    gap = max(3 * float(cfg.poll_seconds), 600.0)
+    if prev is None or (now_ - prev).total_seconds() > gap or parse_ts(state.data.get("ticking_since")) is None:
+        state.data["ticking_since"] = iso(now_)
+
+
 def tick(cfg: Config, state: State, board: Board) -> Assessment:
+    mark_ticking(cfg, state, now())
     data = board.read()
     data = reap(cfg, state, board, data)
     a = assess(data, cfg, state)
@@ -2710,7 +3491,7 @@ criterion_fields = ["criterion"]  # поля карточки, хотя бы о�
 enforce = {"true" if args.enforce else "false"}            # false = наблюдение: только заметки lean-status и lean-asks; true = действует
 poll_seconds = 30
 
-[enforce]                        # точечные переопределения режима: dispatch, probe, return, gate, park, news, notes, plan
+[enforce]                        # точечные переопределения режима: dispatch, probe, return, gate, park, news, notes, plan, release, decide
 notes = true
 
 [limits]
@@ -2730,6 +3511,10 @@ release_wait_minutes = 60        # карточка с PASS всех проб ж
 plan_cooldown_minutes = 120      # пауза между запусками планировщика
 plan_per_day = 4                 # не больше стольких запусков планировщика за сутки
 plan_grace_minutes = 30          # предложенная карточка ждёт столько минут после proposed_at: окно, чтобы её отменить
+# target_releases_per_hour = 0   # цель темпа: меньше выпусков за час (после часа работы технолога) — «АНДОН темпа»; 0 = выключено
+# release_slots = 1              # одновременных выпусков в рабочую среду (выпуски по одному)
+# decide_cooldown_minutes = 20   # пауза между запусками агента решений
+# decide_per_day = 24            # не больше стольких запусков агента решений за сутки
 
 [executors]
 kind = "codex"                   # codex | claude | custom
@@ -2764,6 +3549,22 @@ rules = []                       # постоянные решения влад�
 # sources = ["docs/SPEC.md", "roadmap.md"]   # пути от корня проекта: ТЗ, дорожная карта; нет файла — предупреждение doctor
 # max_cards = 2                  # 1..5 карточек за запуск
 # tag = "предложено конвейером"  # тег предложенных карточек; поле proposed_by = "<actor>-planner"
+# min_queue = 0                  # >0: пополнять очередь, когда в ней меньше стольких карточек (не дожидаясь простоя)
+
+# [release]                      # кто выпускает проверенную карточку (обе пробы PASS)
+# mode = "owner"                 # owner — владелец (конвейер только сообщает); executor — одноразовый выпускающий по процедуре
+#                                # проекта (окно → переключение → дымовая проверка → откат при сбое); cmd — команда проекта
+# cmd = ""                       # для mode = "cmd": получает LEAN_TASK_ID, LEAN_CANDIDATE, LEAN_PROJECT_ROOT, LEAN_BOARD_URL;
+#                                # код 0 — released; 75 — окно закрыто, повтор через defer_minutes; иначе удержание у владельца
+#                                # с хвостом журнала (пример: "scripts/deploy.sh"); окна соблюдает сама команда
+# defer_minutes = 30             # для mode = "cmd": через сколько минут повторить после кода 75
+# windows_note = ""              # для mode = "executor": окна выпуска свободным текстом в бриф (пример: "будни 10:00–18:00 МСК")
+
+# [decider]                      # агент решений: вопросы, адресованные владельцу, решаются в пределах [authorizations]
+# enabled = false
+# owner_names = []               # как владельца называют в адресатах (blocker_owner, owner, [people]); «владелец» и «автор задачи» — всегда
+# batch = 5                      # 1..10 вопросов за запуск; эскалирует только деньги сверх лимитов, необратимые изменения
+#                                # данных клиентов или цен, юридические обязательства и реальные платежи
 
 # [[agents.watch]]               # интерактивные сеансы Codex, чьё здоровье показывать в lean-agents и outputs/lean/agents.md
 # name = "Ведущий сеанс"         # как подписать строку
@@ -2815,6 +3616,9 @@ def show_brief(cfg: Config, task_id: str, role: str) -> int:
     t = found["task"]
     if role == "executor":
         print(brief_executor(cfg, t, cfg.actor + "-executor"))
+    elif role == "release":
+        cand = str(t.get("candidate") or "<candidate>")
+        print(brief_release_cmd(cfg, t, cand) if cfg.release["mode"] == "cmd" else brief_release(cfg, t, cand, cfg.actor + "-release"))
     elif role in {"ui", "api"}:
         cand = str(t.get("candidate") or "<candidate>")
         print(brief_probe(cfg, t, role, cand, probe_audit_id(role, task_id, cand), cfg.actor + "-probe"))
@@ -2845,6 +3649,25 @@ def doctor(cfg: Config) -> int:
         warnings += [f"planner.sources: файла нет — {src}" for src, ok in sources.items() if not ok]
         if not sources:
             warnings.append("planner.sources пуст: планировщик опирается только на карточки доски и README")
+    report["release"] = {"mode": cfg.release["mode"], "slots": cfg.limits["release_slots"]}
+    if cfg.release["mode"] == "executor" and not cfg.authorizations and not cfg.release.get("windows_note"):
+        warnings.append("release.mode = executor без [authorizations] и release.windows_note: выпускающий ищет окна только в стандарте проекта")
+    if cfg.release["mode"] == "cmd":
+        try:
+            first = (shlex.split(cfg.release["cmd"]) or [""])[0]
+        except ValueError as error:
+            first = ""
+            warnings.append(f"release.cmd не разбирается как команда оболочки: {error}")
+        report["release"]["cmd_found"] = bool(shutil.which(first) or (cfg.root / first).is_file())
+        if not report["release"]["cmd_found"]:
+            warnings.append(f"release.cmd: «{first}» не найден в PATH и в корне проекта")
+    report["decider"] = {"enabled": cfg.decider["enabled"], "owner_names": cfg.decider["owner_names"]}
+    if cfg.decider["enabled"] and not cfg.authorizations:
+        warnings.append("decider включён без [authorizations]: агент решений будет почти всё эскалировать")
+    if cfg.decider["enabled"] and not cfg.decider["owner_names"]:
+        warnings.append("decider.owner_names пуст: решаются только вопросы к «владелец» / «автор задачи»")
+    if float(cfg.limits["target_releases_per_hour"]) > 0 and cfg.release["mode"] == "owner":
+        warnings.append("limits.target_releases_per_hour задан при release.mode = owner: темп зависит от ручного выпуска")
     report["warnings"] = warnings
     print(json.dumps(report, ensure_ascii=False, indent=1))
     return 0 if report.get("board_ok") and report["worker_bin"] else 1
@@ -2889,7 +3712,7 @@ def main(argv=None) -> int:
     p.add_argument("--actor")
     p = sub.add_parser("brief")
     p.add_argument("task_id")
-    p.add_argument("--role", default="executor", choices=["executor", "ui", "api", "news"])
+    p.add_argument("--role", default="executor", choices=["executor", "ui", "api", "news", "release"])
     sub.add_parser("doctor")
     args = ap.parse_args(argv)
     try:

@@ -52,6 +52,28 @@ if "планировщик" in first:
     if n == 0:
         post({"kind": "journal", "id": "lean-plan", "actor": actor, "fields": {"title": "План", "result": "нечего предложить"}})
     sys.exit(0)
+if "решения владельца" in first:
+    actor = re.search(r'decided_by "([^"]+)"', brief).group(1)
+    ids = re.findall(r'^### (\S+) · ', brief, re.M)
+    with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"first": first, "tid": "decide", "batch": ids}) + "\n")
+    plan = scenario.get("decide", {})
+    from datetime import datetime, timezone
+    for tid in ids:
+        mode = plan.get(tid, "none")
+        task = get("/api/workspace?task=" + tid)["task"]
+        if mode == "decide":
+            fields = {"status": "open", "decision": "Решено: делать по варианту А", "decided_by": actor,
+                      "decided_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "criterion": "крит после решения"}
+        elif mode == "escalate":
+            fields = {"escalated_to_owner": "yes", "escalation_reason": "нужны деньги сверх лимита"}
+        else:
+            continue
+        post({"kind": "task", "id": tid, "actor": actor, "version": task["version"], "fields": fields})
+    for tid in scenario.get("stray", []):
+        task = get("/api/workspace?task=" + tid)["task"]
+        post({"kind": "task", "id": tid, "actor": actor, "version": task["version"], "fields": {"lean_note": "чужая правка"}})
+    sys.exit(0)
 tid = re.search(r'карточка (\S+)', first).group(1)
 with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as fh:
     fh.write(json.dumps({"first": first, "tid": tid, "home": os.environ.get("CODEX_HOME", "")}) + "\n")
@@ -65,6 +87,22 @@ if "исполнитель" in first:
     fields = {"status": "ready", "candidate": scenario.get("candidate", "v1"), "result": "сделано", "evidence": ["outputs/lean/x/receipt.json"]} if mode == "ready" \
         else {"status": "hold", "blocker": "нужен ответ инженера", "blocker_owner": "инженер", "due": "2026-12-01T10:00:00+01:00"}
     post({"kind": "task", "id": tid, "actor": "fake-exec", "version": task["version"], "fields": fields})
+elif "· выпуск ·" in first:
+    from datetime import datetime, timedelta, timezone
+    mode = scenario.get("release", "released")
+    task = get("/api/workspace?task=" + tid)["task"]
+    stamp = datetime.now(timezone.utc)
+    if mode == "released":
+        fields = {"status": "released", "released_at": stamp.isoformat(timespec="seconds"), "release_candidate": task["candidate"],
+                  "release_evidence": f"outputs/lean/{tid}/release/receipt.json"}
+    elif mode == "later":
+        fields = {"release_not_before": (stamp + timedelta(hours=2)).isoformat(timespec="seconds"), "lean_note": "окно закрыто"}
+    elif mode == "rollback":
+        fields = {"status": "hold", "blocker": "дымовая проверка упала, откатано", "blocker_owner": "владелец",
+                  "due": (stamp + timedelta(days=1)).isoformat(timespec="seconds")}
+    else:
+        sys.exit(0)
+    post({"kind": "task", "id": tid, "actor": "fake-release", "version": task["version"], "fields": fields})
 elif "проба" in first:
     kind = "ui" if "UI" in first else "api"
     audit_id = re.search(r'"id":"(probe-[^"]+)"', brief).group(1)
@@ -1241,7 +1279,7 @@ def test_agents_note_own_throttle_digest_and_budget(tmp_path):
     board = _Notes()
     mod.write_agents(cfg, state, board, mod.agent_health(cfg, state, mod.now()), mod.now())
     note = board.notes["lean-agents"]
-    assert note["title"] == "Агенты · 🟢 1 🟡 0 🔴 0"
+    assert note["title"].startswith("Агенты · 🟢 1 🟡 0 🔴 0 · технолог ✓ "), note["title"]
     hm = mod.local_hm(mod.now() - mod.timedelta(minutes=1), mod.now())
     assert note["body"] == f"🟢 активен в {hm} · executor · c1: Карточка переведена в ready, версия v7." and note["next"] == "Все агенты на связи."
     assert "назад" not in note["body"]  # a throttled note carries absolute times only, never a stale "N мин назад"
@@ -1258,7 +1296,7 @@ def test_agents_note_own_throttle_digest_and_budget(tmp_path):
     # After the window: the changed colour is written, an unchanged digest is not.
     state.data["notes"]["lean-agents"]["at"] = (mod.now() - mod.timedelta(minutes=6)).isoformat(timespec="seconds")
     mod.write_agents(cfg, state, board, rows, mod.now())
-    assert board.notes["lean-agents"]["title"] == "Агенты · 🟢 0 🟡 0 🔴 1"
+    assert board.notes["lean-agents"]["title"].startswith("Агенты · 🟢 0 🟡 0 🔴 1 · технолог ✓ ")
     silent_hm = mod.local_hm(mod.now() - mod.timedelta(minutes=50), mod.now())
     assert board.notes["lean-agents"]["next"] == f"executor c1: 🔴 молчит с {silent_hm}."
     board.notes.clear()
@@ -1540,7 +1578,7 @@ def test_planner_triggers_only_after_idle_long_enough(tmp_path, monkeypatch):
 
 def test_planner_disabled_by_default(tmp_path, monkeypatch):
     mod, cfg, state = _offline(tmp_path, "idle_minutes = 60")
-    assert cfg.planner == {"enabled": False, "sources": [], "max_cards": 2, "tag": "предложено конвейером"}
+    assert cfg.planner == {"enabled": False, "sources": [], "max_cards": 2, "tag": "предложено конвейером", "min_queue": 0}
     assert cfg.limits["plan_after_minutes"] == 60
     data = _hold_only(mod)
     mod.assess(data, cfg, state)
@@ -1951,3 +1989,771 @@ def test_reap_hands_the_fresh_read_to_the_rest_of_the_tick(tmp_path):
     a = mod.assess(data, cfg, state)
     assert set(state.data["planner_cards"]) == {"late1", "late2", "late3"}  # not pruned as unknown ids
     assert [x["task_id"] for x in a.actions if x["type"] == "dispatch"] == ["late1"]
+
+
+# ───────────── release step, owner-decision agent, pace andon, low watermark, heartbeat ─────────────
+
+def _release_harness(tmp_path, release_toml, limits=""):
+    h = Harness(tmp_path)
+    h.edit_toml("max_returns = 2", "max_returns = 2\n" + limits)
+    h.edit_toml("[news]\nenabled = true", "[news]\nenabled = false\n[release]\n" + release_toml)
+    return h
+
+
+def _checked_card(h, tid="r1", cand="v1", **extra):
+    """A ready card with PASS of both probes on its candidate (the built-in board refuses released without them)."""
+    h.post("task", tid, {"title": "Проверенная карточка", "status": "ready", "candidate": cand, "criterion": "крит", **extra}, 0)
+    for k in ("ui", "api"):
+        h.post("audit", f"probe-{k}-{tid}-v{cand}", {"title": f"Проба {k.upper()}", "task_id": tid, "candidate": cand,
+                                                     "probe": k, "verdict": "PASS"})
+
+
+def _run_of(h, role):
+    return [r for r in h.state()["runs"].values() if r["role"] == role]
+
+
+def test_release_executor_success_releases_and_records(tmp_path):
+    h = _release_harness(tmp_path, 'mode = "executor"\nwindows_note = "будни 10:00–18:00"')
+    try:
+        _checked_card(h)
+        h.set_scenario(release="released")
+        out = h.tick()
+        assert any(a.startswith("сделано · release r1: обе пробы PASS на v1") for a in out["actions"]), out
+        brief = (Path(_run_of(h, "release")[0]["dir"]) / "brief.md").read_text(encoding="utf-8")
+        assert brief.startswith("# Задание конвейера · выпуск · карточка r1 · версия v1") and "будни 10:00–18:00" in brief
+        assert "release_not_before" in brief and len(brief) < 9000
+        h.wait_workers()
+        out = h.tick()
+        run = _run_of(h, "release")[0]
+        assert run["effect"] == "выпущено", run
+        t = h.task("r1")
+        assert t["status"] == "released" and t["released_at"] and t["release_candidate"] == "v1" and t["candidate"] == "v1"
+        assert not any(a.startswith("сделано · release") for a in out["actions"]) and not out["awaiting_release"]
+        rows = json.loads(h.line("agents", "--json").stdout)
+        assert any(r["kind"] == "finished" and r["role"] == "release" and r["status_text"] == "выпущено" for r in rows), rows
+    finally:
+        h.close()
+
+
+def test_release_executor_window_defers_then_rollback_holds(tmp_path):
+    h = _release_harness(tmp_path, 'mode = "executor"')
+    try:
+        _checked_card(h)
+        h.set_scenario(release="later")
+        h.tick()
+        h.wait_workers()
+        out = h.tick()
+        run = _run_of(h, "release")[0]
+        assert run["effect"].startswith("отложено до "), run
+        assert not any("release r1" in a for a in out["actions"]) and h.task("r1")["status"] == "ready"
+        assert "r1 (v1) отложено до " in h.line("status").stdout
+        assert not any("выпуск r1" in v for v in out["violations"])  # a window is not a failure
+        # The window opens (the owner clears the field): the next run rolls back after a failed smoke check.
+        h.post("task", "r1", {"release_not_before": ""}, h.task("r1")["version"])
+        h.set_scenario(release="rollback")
+        out = h.tick()
+        assert any(a.startswith("сделано · release r1") for a in out["actions"]), out
+        h.wait_workers()
+        out = h.tick()
+        runs = sorted(_run_of(h, "release"), key=lambda r: r["started_at"])
+        assert runs[-1]["effect"] == "откат, удержание", runs
+        assert h.task("r1")["status"] == "hold" and any(v.startswith("r1: выпуск v1 откатан, удержание у владелец") for v in out["violations"]), out
+        rows = json.loads(h.line("agents", "--json").stdout)
+        assert any(r["kind"] == "finished" and r["status_text"] == "откат, удержание" and r["mark"] == "⚠" for r in rows), rows
+    finally:
+        h.close()
+
+
+def test_release_executor_nothing_written_retries_once_then_holds(tmp_path):
+    h = _release_harness(tmp_path, 'mode = "executor"')
+    try:
+        _checked_card(h)
+        h.set_scenario(release="silent")
+        h.tick()
+        h.wait_workers()
+        out = h.tick()  # reap the first run (failure 1 of 2) and start one retry
+        first = _run_of(h, "release")
+        assert any(r["effect"] == "ничего не записано" for r in first), first
+        assert any(v.startswith("r1: выпуск v1 завершился, ничего не записав (попытка 1 из 2)") for v in out["violations"]), out
+        assert any(a.startswith("сделано · release r1") for a in out["actions"]), out
+        h.wait_workers()
+        out = h.tick()
+        t = h.task("r1")
+        assert t["status"] == "hold" and t["blocker_owner"] == "владелец" and "2 раз" in t["blocker"], t
+        out = h.tick()
+        assert not any(a.startswith("сделано · release") for a in out["actions"]) and len(_run_of(h, "release")) == 2
+        rows = json.loads(h.line("agents", "--json").stdout)
+        assert any(r["kind"] == "finished" and r["status_text"] == "выпуск: ничего не записано" for r in rows), rows
+    finally:
+        h.close()
+
+
+def test_release_cmd_success_and_failure(tmp_path):
+    h = _release_harness(tmp_path, 'mode = "cmd"\ncmd = \'echo "deploy $LEAN_TASK_ID $LEAN_CANDIDATE $LEAN_BOARD_URL"; test "$LEAN_TASK_ID" != bad || { echo boom; exit 3; }\'',
+                         "release_slots = 2")
+    try:
+        _checked_card(h, "ok")
+        _checked_card(h, "bad")
+        out = h.tick()
+        assert sum(a.startswith("сделано · release ") for a in out["actions"]) == 2, out  # two slots
+        h.wait_workers()
+        out = h.tick()
+        ok, bad = h.task("ok"), h.task("bad")
+        assert ok["status"] == "released" and ok["released_at"] and ok["release_evidence"].endswith("stdout.log"), ok
+        log = Path.home() / ok["release_evidence"] if not ok["release_evidence"].startswith("/") else Path(ok["release_evidence"])
+        assert f"deploy ok v1 {h.url}" in log.read_text(encoding="utf-8")
+        assert bad["status"] == "hold" and bad["blocker_owner"] == "владелец" and "код 3" in bad["blocker"] and "boom" in bad["blocker"], bad
+        assert not str(bad.get("release_evidence") or "")  # a failed release never carries a release proof
+        effects = {r["task_id"]: r["effect"] for r in _run_of(h, "release")}
+        assert effects == {"ok": "выпущено", "bad": "сбой команды выпуска (код 3), удержание"}, effects
+        assert any(v.startswith("bad: сбой команды выпуска v1 (код 3)") for v in out["violations"]), out
+    finally:
+        h.close()
+
+
+def test_release_slots_serialize_production(tmp_path):
+    h = _release_harness(tmp_path, 'mode = "cmd"\ncmd = "sleep 2"')
+    try:
+        _checked_card(h, "a1")
+        _checked_card(h, "a2")
+        out = h.tick()
+        assert sum(a.startswith("сделано · release ") for a in out["actions"]) == 1, out
+        assert "ждёт слота с " in h.line("status").stdout
+        h.wait_workers()
+        out = h.tick()
+        assert sum(a.startswith("сделано · release ") for a in out["actions"]) == 1, out
+        h.wait_workers()
+        h.tick()
+        assert {h.task("a1")["status"], h.task("a2")["status"]} == {"released"}
+    finally:
+        h.close()
+
+
+def test_ready_card_with_release_proof_is_released_once(tmp_path):
+    """The live case: the line watched the card in work, the executor deployed (released_at, no release_candidate)
+    and returned it to ready. That fresh proof is adopted once; an executor's own receipt is no proof."""
+    h = _release_harness(tmp_path, 'mode = "executor"', limits="release_slots = 3")
+    try:
+        _checked_card(h, "live", status="in_progress")
+        h.set_scenario(release="silent")
+        h.tick()  # the technologist sees the work stint begin (no release fields yet)
+        h.post("task", "live", {"status": "ready", "released_at": mod_iso_now(), "evidence": ["outputs/lean/live/receipt.json"]},
+               h.task("live")["version"])
+        _checked_card(h, "plain", evidence=["outputs/lean/plain/receipt.json"])  # an executor's own receipt is no proof
+        out = h.tick()
+        assert any(a.startswith("сделано · adopt_release live: выпуск уже подтверждён полями карточки (released_at ") for a in out["actions"]), out
+        assert not any("release live" in a and "adopt" not in a for a in out["actions"]), out
+        assert any(a.startswith("сделано · release plain") for a in out["actions"]), out
+        t = h.task("live")
+        assert t["status"] == "released" and t["release_candidate"] == "v1" and "уже подтверждён" in t["lean_note"]
+        # A human puts it back to ready: not adopted again; the line releases it the normal way.
+        h.post("task", "live", {"status": "ready"}, t["version"])
+        h.wait_workers()
+        out = h.tick()
+        assert not any("adopt_release" in a for a in out["actions"]), out
+    finally:
+        h.close()
+
+
+def mod_iso_now():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def test_old_release_proof_never_releases_a_new_version(tmp_path):
+    """A card released by hand earlier (released_at, no release_candidate) is reopened straight to work by a human and
+    comes back ready on v2: the old released_at is not a proof of v2. A card first seen already ready with a bare
+    released_at is not adopted either (no stint seen) — both are released the normal way."""
+    h = _release_harness(tmp_path, 'mode = "executor"', limits="release_slots = 3")
+    try:
+        _checked_card(h, "old", status="in_progress", released_at="2026-10-01T10:00:00+00:00", release_evidence="outputs/old.json")
+        h.set_scenario(release="silent")
+        h.tick()
+        h.post("task", "old", {"status": "ready", "candidate": "v2"}, h.task("old")["version"])
+        for k in ("ui", "api"):
+            h.post("audit", f"probe-{k}-old-v2", {"title": f"Проба {k.upper()}", "task_id": "old", "candidate": "v2", "probe": k, "verdict": "PASS"})
+        _checked_card(h, "born", released_at="2026-10-01T10:00:00+00:00")
+        out = h.tick()
+        assert not any("adopt_release" in a for a in out["actions"]), out
+        assert any(a.startswith("сделано · release old") for a in out["actions"]), out
+        assert any(a.startswith("сделано · release born") for a in out["actions"]), out
+        assert h.task("old")["status"] == "ready"
+    finally:
+        h.close()
+
+
+def test_release_proof_rules():
+    mod = _load_module()
+    now_ = mod.now()
+    card = {"candidate": "v2", "released_at": "2026-10-01T10:00:00+00:00"}
+    assert mod.release_proof(card, now_, None) == ""                                   # no stint seen, no named version
+    assert mod.release_proof(card, now_, mod.release_mark(card)) == ""                 # unchanged since the stint began
+    assert mod.release_proof(card, now_, mod.release_mark({})).startswith("released_at")  # written during the stint
+    assert mod.release_proof(dict(card, release_candidate="v2"), now_, None).startswith("released_at")
+    assert mod.release_proof(dict(card, release_candidate="v1"), now_, mod.release_mark({})) == ""
+    assert mod.release_proof({"candidate": "v2", "release_evidence": "r.json"}, now_, mod.release_mark({})).startswith("release_evidence")
+    assert mod.release_proof({"candidate": "v2", "evidence": ["r.json"]}, now_, mod.release_mark({})) == ""
+
+
+def test_owner_mode_keeps_release_to_the_owner(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "idle_minutes = 60")
+    assert cfg.release == {"mode": "owner", "cmd": "", "windows_note": "", "defer_minutes": 30}
+    card = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1", "released_at": "2026-01-01T10:00:00+00:00"}
+    a = mod.assess({"tasks": [card], "entries": _probe_audits("r1", "v1")}, cfg, state)
+    assert [x["type"] for x in a.actions] == ["release_ok"]
+    assert mod.standing_lines(cfg, a)[0].startswith("Ждут вашего решения о выпуске: r1")
+
+
+def test_auto_release_andon_waits_for_slot_or_window(tmp_path, monkeypatch):
+    mod, cfg, state = _offline(tmp_path, "idle_minutes = 60\nrelease_wait_minutes = 30", extra_toml='[release]\nmode = "executor"')
+    state.data["runs"]["release-x-1"] = {"role": "release", "task_id": "x", "pid": os.getpid(), "status": "running",
+                                        "started_at": mod.iso(), "dir": str(tmp_path), "expect": ""}
+    card = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1"}
+    data = {"tasks": [card], "entries": _probe_audits("r1", "v1")}
+    a = mod.assess(data, cfg, state)
+    assert [x["type"] for x in a.actions] == ["release_ok"] and a.awaiting[0].get("slot")  # the only slot is busy
+    _shift(monkeypatch, mod, 40)
+    a = mod.assess(data, cfg, state)
+    assert any(v.startswith("АНДОН: выпуск ждёт слота/окна: r1 с ") for v in a.violations), a.violations
+    assert not any("ждёт решения о выпуске" in v for v in a.violations)
+    # A window in the future: not flow, the idle andon names it; an unparseable window is never released.
+    state.data["runs"].clear()
+    card["release_not_before"] = _at(mod, 5)
+    _shift(monkeypatch, mod, 130)
+    a = mod.assess(data, cfg, state)  # the idle clock starts: the release slot was busy until now
+    assert not any(x["type"] == "release" for x in a.actions)
+    _shift(monkeypatch, mod, 200)
+    a = mod.assess(data, cfg, state)
+    assert any(v.startswith("АНДОН: линия стоит") and "выпуск ждёт окна 1" in v and "ждут вашего решения о выпуске 0" in v for v in a.violations), a.violations
+    card["release_not_before"] = "после обеда"
+    a = mod.assess(data, cfg, state)
+    assert not any(x["type"] == "release" for x in a.actions)
+    assert any(v.startswith("r1: release_not_before не распознано (после обеда)") for v in a.violations)
+    card["release_not_before"] = _at(mod, -1)
+    a = mod.assess(data, cfg, state)
+    assert [x["task_id"] for x in a.actions if x["type"] == "release"] == ["r1"]
+
+
+def test_return_clears_stale_release_proof(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    assert mod.stale_release_fields({"released_at": "x", "release_evidence": "", "release_not_before": "y", "candidate": "v1"}) == \
+        {"released_at": "", "release_not_before": ""}
+    assert mod.release_proof({"candidate": "v2", "release_candidate": "v1", "released_at": "2026-01-01T10:00:00+00:00"}, mod.now(), {}) == ""
+    assert mod.release_proof({"candidate": "v1", "release_evidence": ["outputs/r.json"]}, mod.now(), {}).startswith("release_evidence ")
+    assert mod.release_proof({"candidate": "v1", "evidence": ["outputs/r.json"], "released_at": "завтра"}, mod.now(), {}) == ""
+
+
+@pytest.mark.parametrize("toml,needle", [
+    ('[release]\nmode = "auto"', "release.mode"),
+    ('[release]\nmode = "cmd"', "release.cmd"),
+    ('[release]\nmode = "executor"\ncmd = 5', "release.cmd"),
+    ('[release]\nwindow = "x"', "[release]: неизвестные ключи"),
+    ('[release]\nmode = "cmd"\ncmd = "./deploy.sh"\nwindows_note = "будни 10–18"', "release.windows_note не действует"),
+    ('[release]\nmode = "cmd"\ncmd = "./deploy.sh"\ndefer_minutes = 0', "release.defer_minutes"),
+    ('[release]\nmode = "executor"\ndefer_minutes = true', "release.defer_minutes"),
+    ('[release]\nmode = "executor"\n[probes]\nrequired = []', "probes.required = []"),
+    ('[decider]\nenabled = "yes"', "decider.enabled"),
+    ('[decider]\nowner_names = "Иван"', "decider.owner_names"),
+    ('[decider]\nbatch = 11', "decider.batch"),
+    ('[decider]\nbatch = 0', "decider.batch"),
+    ('[decider]\nowners = []', "[decider]: неизвестные ключи"),
+    ("[planner]\nmin_queue = -1", "planner.min_queue"),
+    ("[planner]\nmin_queue = 1.5", "planner.min_queue"),
+    ("[limits]\nrelease_slots = 0", "limits.release_slots"),
+    ("[limits]\ndecide_per_day = 0", "limits.decide_per_day"),
+    ("[limits]\ndecide_cooldown_minutes = 0", "limits.decide_cooldown_minutes"),
+    ("[limits]\ntarget_releases_per_hour = -1", "limits.target_releases_per_hour"),
+    ('[limits]\ntarget_releases_per_hour = "2"', "limits.target_releases_per_hour"),
+])
+def test_release_decider_pace_config_validation(tmp_path, toml, needle):
+    with pytest.raises(Exception) as info:
+        if toml.startswith("[limits]"):
+            _offline(tmp_path, toml.split("\n", 1)[1])
+        else:
+            _offline(tmp_path, extra_toml=toml)
+    assert type(info.value).__name__ == "LeanError" and needle in str(info.value) and info.value.code == 2, info.value
+
+
+def _decider_harness(tmp_path, decider='enabled = true\nowner_names = ["Иван Петров"]', limits="decide_cooldown_minutes = 0.001"):
+    h = Harness(tmp_path)
+    h.edit_toml("max_returns = 2", "max_returns = 2\n" + limits)
+    h.edit_toml("[news]\nenabled = true", "[news]\nenabled = true\n[authorizations]\nrules = [\"Обратимые изменения интерфейса решает агент\"]\n[decider]\n" + decider)
+    return h
+
+
+def _hold(h, tid, owner):
+    h.post("task", tid, {"title": f"Вопрос {tid}", "status": "hold", "blocker": f"нужно решение по {tid}", "blocker_owner": owner,
+                         "due": "2030-01-01T10:00:00+01:00", "criterion": "крит"}, 0)
+
+
+def test_decider_decides_escalates_and_excludes_until_changed(tmp_path):
+    h = _decider_harness(tmp_path)
+    try:
+        h.set_scenario(decide={"h1": "decide", "h2": "escalate"}, executor="silent", sleep=0)
+        _hold(h, "h1", "владелец")
+        _hold(h, "h2", "Иван Петров — бюджет")
+        _hold(h, "h3", "Инженер")  # not the owner's question
+        out = h.tick()
+        decide = [a for a in out["actions"] if a.startswith("сделано · decide")]
+        assert decide and "h1" in decide[0] and "h2" in decide[0] and "h3" not in decide[0], out
+        brief = (Path(_run_of(h, "decider")[0]["dir"]) / "brief.md").read_text(encoding="utf-8")
+        assert brief.startswith("# Задание конвейера · решения владельца · пакет 2")
+        assert "Обратимые изменения интерфейса решает агент" in brief and "реальные платежи" in brief and "консилиум" in brief
+        h.wait_workers()
+        out = h.tick()
+        run = _run_of(h, "decider")[0]
+        assert run["effect"] == "решено 1, эскалировано 1", run
+        t1, t2 = h.task("h1"), h.task("h2")
+        assert t1["status"] in {"open", "in_progress"} and t1["decided_by"] == "lean-decider" and t1["decision"]
+        assert t2["status"] == "hold" and t2["escalated_to_owner"] == "yes"
+        assert not any(a.startswith("сделано · decide") for a in out["actions"]) and out["metrics"]["decider"] == "нет новых вопросов владельцу", out
+        asks = (h.root / "outputs" / "lean" / "asks.md").read_text(encoding="utf-8")
+        assert "**h2** · Иван Петров — бюджет · эскалировано владельцу" in asks, asks
+        assert out["metrics"]["escalated"] == 1
+        # Someone else edits the escalated card: it is the decider's again.
+        h.post("task", "h2", {"blocker": "бюджет утверждён до 10 000", "escalated_to_owner": ""}, t2["version"], actor="владелец")
+        time.sleep(0.1)
+        out = h.tick()
+        decide = [a for a in out["actions"] if a.startswith("сделано · decide")]
+        assert decide and "h2" in decide[0] and "h1" not in decide[0], out
+        h.wait_workers()
+    finally:
+        h.close()
+
+
+def test_decider_stray_edit_outside_batch_is_reported(tmp_path):
+    h = _decider_harness(tmp_path)
+    try:
+        h.set_scenario(decide={"h1": "decide"}, stray=["other"], executor="silent", sleep=0)
+        h.post("task", "other", {"title": "Чужая", "status": "hold", "blocker": "x", "blocker_owner": "Инженер",
+                                 "due": "2030-01-01T10:00:00+01:00"}, 0)
+        _hold(h, "h1", "владелец")
+        h.tick()
+        h.wait_workers()
+        out = h.tick()
+        run = _run_of(h, "decider")[0]
+        assert run["effect"] == "решено 1, эскалировано 0 · изменил карточки вне пакета: other", run
+        assert any(v.startswith("агент решений изменил карточки вне пакета: other") for v in out["violations"]), out
+        rows = json.loads(h.line("agents", "--json").stdout)
+        assert any(r["kind"] == "finished" and r["role"] == "decider" and r["status_text"] == "нарушил правила решений" for r in rows), rows
+    finally:
+        h.close()
+
+
+def test_decider_nothing_written_is_a_violation_and_not_rebatched(tmp_path):
+    h = _decider_harness(tmp_path)
+    try:
+        h.set_scenario(decide={}, executor="silent", sleep=0)
+        _hold(h, "h1", "владелец")
+        h.tick()
+        h.wait_workers()
+        out = h.tick()
+        assert _run_of(h, "decider")[0]["effect"] == "решено 0, эскалировано 0 · без решения: h1"
+        assert any(v.startswith("агент решений ничего не записал по пакету h1") for v in out["violations"]), out
+        assert not any(a.startswith("сделано · decide") for a in out["actions"]), out
+    finally:
+        h.close()
+
+
+def _owner_holds(mod, n, owner="владелец"):
+    return [{"id": f"q{i}", "version": 1, "status": "hold", "title": f"В{i}", "blocker": "x", "blocker_owner": owner,
+             "due": _at(mod, 24 + i)} for i in range(n)]
+
+
+def test_decider_batch_size_cooldown_daily_cap_and_disabled(tmp_path, monkeypatch):
+    mod, cfg, state = _offline(tmp_path, "decide_cooldown_minutes = 20\ndecide_per_day = 2",
+                               extra_toml='[decider]\nenabled = true\nbatch = 2\nowner_names = ["Иван Петров"]')
+    data = {"tasks": _owner_holds(mod, 3) + _owner_holds(mod, 1, "Петров Иван")[:0] + [
+        {"id": "p1", "version": 1, "status": "hold", "title": "П", "blocker": "x", "blocker_owner": "иван петров", "due": _at(mod, 30)},
+        {"id": "e1", "version": 1, "status": "hold", "title": "Э", "blocker": "x", "blocker_owner": "Инженер", "due": _at(mod, 1)}],
+        "entries": []}
+    a = mod.assess(data, cfg, state)
+    dec = [x for x in a.actions if x["type"] == "decide"]
+    assert len(dec) == 1 and len(dec[0]["task_ids"]) == 2 and "e1" not in dec[0]["task_ids"], dec
+    assert a.metrics["owner_asks"] == 4 and a.metrics["decider"] == "запуск"
+    d = tmp_path / "runs" / "decider-1"
+    d.mkdir(parents=True)
+    state.data["runs"]["decider-1"] = {"role": "decider", "task_id": "", "status": "exited", "dir": str(d),
+                                       "started_at": (mod.now() - mod.timedelta(minutes=5)).isoformat(timespec="seconds")}
+    a = mod.assess(data, cfg, state)
+    assert not any(x["type"] == "decide" for x in a.actions) and a.metrics["decider"].startswith("пауза после запуска")
+    state.data["runs"]["decider-1"]["started_at"] = (mod.now() - mod.timedelta(minutes=300)).isoformat(timespec="seconds")
+    state.data["decide_failures"] = [(mod.now() - mod.timedelta(minutes=200)).isoformat(timespec="seconds")]
+    a = mod.assess(data, cfg, state)
+    assert a.metrics["decider"] == "исчерпан лимит 2 запусков за сутки"
+    state.data["runs"]["decider-1"]["status"] = "running"
+    assert mod.assess(data, cfg, state).metrics["decider"] == "уже работает"
+    # A live decider is not flow: the idle clock is not reset by it.
+    assert mod.assess(data, cfg, state).metrics["idle_minutes"] is not None
+    mod2, cfg2, state2 = _offline(tmp_path / "off")
+    a = mod2.assess({"tasks": _owner_holds(mod2, 2), "entries": []}, cfg2, state2)
+    assert not any(x["type"] == "decide" for x in a.actions) and a.metrics["decider"] == "выключен"
+    assert cfg2.decider == {"enabled": False, "owner_names": [], "batch": 5}
+
+
+def test_is_owner_ask_matches_names_and_generic_fallbacks_only(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[decider]\nenabled = true\nowner_names = ["Иван Петров", "ГИП"]')
+    yes = [{"to": "владелец"}, {"to": "автор задачи"}, {"to": "Иван Петров — бюджет"}, {"to": "инженер; гип"},
+           {"to": "Анна", "people": ["Иван Петров"]}]
+    no = [{"to": "владелец проекта соседей"}, {"to": "Инженер"}, {"to": "Иванов"}, {"to": "Петрова"}]
+    assert all(mod.is_owner_ask(cfg, q) for q in yes) and not any(mod.is_owner_ask(cfg, q) for q in no)
+
+
+def test_throughput_andon_on_off_and_warmup(tmp_path, monkeypatch):
+    mod, cfg, state = _offline(tmp_path, "idle_minutes = 60\ntarget_releases_per_hour = 2")
+    tasks = [{"id": "x1", "version": 1, "status": "released", "title": "В", "released_at": _at(mod, -0.2)},
+             {"id": "x2", "version": 1, "status": "released", "title": "Старый", "released_at": _at(mod, -3)},
+             {"id": "x3", "version": 1, "status": "released", "title": "Без даты", "updated_at": _at(mod, -0.1)}]  # news write: not a release time
+    data = {"tasks": tasks, "entries": []}
+    state.data["ticking_since"] = mod.iso(mod.now() - mod.timedelta(minutes=30))
+    a = mod.assess(data, cfg, state)
+    assert not a.metrics["andon_pace"] and a.metrics["pace"] == "разогрев: технолог работает меньше часа" and a.metrics["released_1h"] == 1
+    state.data["ticking_since"] = mod.iso(mod.now() - mod.timedelta(minutes=61))
+    _shift(monkeypatch, mod, 0)
+    state.data["idle_since"] = mod.iso(mod.now() - mod.timedelta(minutes=120))
+    a = mod.assess(data, cfg, state)
+    assert a.metrics["andon_pace"] and a.metrics["target"] == 2
+    idx = next(i for i, v in enumerate(a.violations) if v.startswith("АНДОН темпа"))
+    assert a.violations[idx] == "АНДОН темпа: за час выпущено 1 при цели 2" and a.violations[idx - 1].startswith("АНДОН: линия стоит"), a.violations
+    _, notes = _notes(mod, cfg, state, a)
+    assert notes["lean-status"]["title"].startswith("АНДОН · ") and "1 ч — 1 (темп: 1 за час при цели 2)" in notes["lean-status"]["body"]
+    tasks.append({"id": "x4", "version": 1, "status": "done", "title": "Ещё", "released_at": _at(mod, -0.5)})
+    a = mod.assess(data, cfg, state)
+    assert not a.metrics["andon_pace"] and not any(v.startswith("АНДОН темпа") for v in a.violations)
+    mod2, cfg2, state2 = _offline(tmp_path / "off")
+    state2.data["ticking_since"] = mod2.iso(mod2.now() - mod2.timedelta(hours=5))
+    a = mod2.assess({"tasks": [], "entries": []}, cfg2, state2)
+    assert not a.metrics["andon_pace"] and a.metrics["pace"] == "выключен"
+
+
+def test_ticking_since_resets_after_a_gap(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    t0 = mod.now()
+    mod.mark_ticking(cfg, state, t0)
+    first = state.data["ticking_since"]
+    state.data["last_tick"] = {"at": mod.iso(t0)}
+    mod.mark_ticking(cfg, state, t0 + mod.timedelta(minutes=5))
+    assert state.data["ticking_since"] == first
+    mod.mark_ticking(cfg, state, t0 + mod.timedelta(minutes=30))
+    assert state.data["ticking_since"] != first
+
+
+def test_planner_low_watermark_triggers_with_guards(tmp_path, monkeypatch):
+    mod, cfg, state = _planner_cfg(tmp_path, planner="enabled = true\nmin_queue = 2")
+    work = {"id": "w0", "version": 1, "status": "in_progress", "title": "В работе", "criterion": "крит", "lead": "кто-то"}
+    queued = {"id": "w1", "version": 1, "status": "open", "title": "Очередь", "criterion": "крит"}
+    data = {"tasks": [work, queued], "entries": []}
+    a = mod.assess(data, cfg, state)
+    plans = _plans(a)
+    assert len(plans) == 1 and plans[0]["low"] and plans[0]["why"].startswith("в очереди 1 при минимуме 2"), plans
+    assert a.metrics["idle_minutes"] is None  # the line works: no idle wait for the watermark
+    brief = mod.brief_planner(cfg, data, a, "lean-planner", low=True)
+    assert brief.splitlines()[0] == "# Задание конвейера · планировщик · очередь на исходе" and "меньше 2 карточек" in brief
+    # Guards still apply: cooldown, live run, proposals in grace, full check column.
+    _planner_run(mod, state, tmp_path, "planner-1", 30)
+    assert not _plans(mod.assess(data, cfg, state))
+    state.data["runs"].clear()
+    data["tasks"].append({"id": "pc", "version": 1, "status": "open", "title": "П", "criterion": "к", "proposed_by": "lean-planner",
+                          "proposed_at": mod.iso()})
+    assert mod.assess(data, cfg, state).metrics["planner"] == "предложенные карточки ждут паузы"
+    data["tasks"].pop()
+    data["tasks"] += [{"id": f"rd{i}", "version": 1, "status": "ready", "title": "Г", "candidate": "v1"} for i in range(2)]
+    assert "колонка проверки полна" in mod.assess(data, cfg, state).metrics["planner"]
+    data["tasks"] = data["tasks"][:2]
+    data["tasks"].append({"id": "w2", "version": 1, "status": "open", "title": "Ещё", "criterion": "крит"})
+    a = mod.assess(data, cfg, state)
+    assert not _plans(a) and a.metrics["planner"] == "в очереди есть работа"  # at the watermark: nothing to do
+    mod2, cfg2, state2 = _planner_cfg(tmp_path / "zero")
+    a = mod2.assess({"tasks": [dict(work), dict(queued)], "entries": []}, cfg2, state2)
+    assert not _plans(a) and a.metrics["planner"] == "в очереди есть работа"  # min_queue = 0: only when idle
+
+
+def test_heartbeat_in_agents_title_rewrite_per_window_and_warning(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "agents_note_minutes = 5")
+    cfg.root.joinpath("outputs").mkdir(exist_ok=True)
+    board = _Notes()
+    now_ = mod.now()
+    mod.write_agents(cfg, state, board, mod.agent_health(cfg, state, now_), now_)
+    assert board.notes["lean-agents"]["title"].endswith(f" · технолог ⚠ {mod.local_hm(now_, now_)}")  # first tick: no previous one
+    state.data["last_tick"] = {"at": mod.iso(now_)}
+    board.notes.clear()
+    state.data["notes"]["lean-agents"]["at"] = (mod.now() - mod.timedelta(minutes=6)).isoformat(timespec="seconds")
+    mod.write_agents(cfg, state, board, mod.agent_health(cfg, state, now_), now_)
+    assert board.notes["lean-agents"]["title"].endswith(f" · технолог ✓ {mod.local_hm(now_, now_)}")  # ✓/⚠ is in the digest
+    # Nothing changed, same window: not rewritten; the next window: rewritten although nothing else changed.
+    board.notes.clear()
+    state.data["notes"]["lean-agents"]["at"] = (mod.now() - mod.timedelta(minutes=6)).isoformat(timespec="seconds")
+    mod.write_agents(cfg, state, board, mod.agent_health(cfg, state, now_), now_)
+    assert "lean-agents" not in board.notes
+    later = now_ + mod.timedelta(minutes=5)
+    state.data["last_tick"] = {"at": mod.iso(later - mod.timedelta(seconds=30))}
+    mod.write_agents(cfg, state, board, mod.agent_health(cfg, state, later), later)
+    assert board.notes["lean-agents"]["title"].endswith(f" · технолог ✓ {mod.local_hm(later, later)}")
+    # A stale previous tick (> 3 polls) shows the warning.
+    board.notes.clear()
+    state.data["notes"]["lean-agents"]["at"] = (mod.now() - mod.timedelta(minutes=6)).isoformat(timespec="seconds")
+    state.data["last_tick"] = {"at": mod.iso(later - mod.timedelta(minutes=3))}
+    mod.write_agents(cfg, state, board, mod.agent_health(cfg, state, later), later)
+    assert " · технолог ⚠ " in board.notes["lean-agents"]["title"]
+    # agents_note_minutes = 0 is valid: no division by zero.
+    cfg.limits["agents_note_minutes"] = 0
+    mod.write_agents(cfg, state, board, mod.agent_health(cfg, state, later), later)
+
+
+def _release_run(mod, tmp_path, name, mode, rc=None, quota=False):
+    d = tmp_path / "runs" / name
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "stdout.log").write_text("deploy log\n", encoding="utf-8")
+    if rc is not None:
+        (d / "exit_code").write_text(str(rc), encoding="utf-8")
+    return {"role": "release", "task_id": "r1", "candidate": "v1", "mode": mode, "status": "exited", "dir": str(d),
+            "started_at": mod.iso(), "ended_at": mod.iso(), **({"quota": True} if quota else {})}
+
+
+def test_release_never_repeats_blindly_and_adopt_is_once(tmp_path, monkeypatch):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[release]\nmode = "cmd"\ncmd = "true"')
+    cfg.enforce = True
+    card = {"id": "r1", "version": 3, "status": "ready", "title": "Г", "candidate": "v1"}
+    data = {"tasks": [card], "entries": _probe_audits("r1", "v1")}
+    assert [x["task_id"] for x in mod.assess(data, cfg, state).actions if x["type"] == "release"] == ["r1"]
+    # Exit 0, but the board refuses released: the command is never run again for this candidate.
+    r = _release_run(mod, tmp_path, "release-1", "cmd", rc=0)
+    effect = mod.release_effect(cfg, state, _Writes(fail=mod.LeanError), "release-1", r, {"tasks": [dict(card)]}, "log")
+    assert effect.startswith("команда выпуска прошла, статус не записан") and r["violation"]
+    a = mod.assess(data, cfg, state)
+    assert not any(x["type"] == "release" for x in a.actions)
+    assert any(v.startswith("r1: выпуск v1 не удался 1 раз — нужен владелец") for v in a.violations), a.violations
+    # The card leaves ready and comes back (the owner's decision): a fresh try.
+    card["status"] = "hold"
+    mod.assess(data, cfg, state)
+    card["status"] = "ready"
+    assert [x["task_id"] for x in mod.assess(data, cfg, state).actions if x["type"] == "release"] == ["r1"]
+    # Non-zero exit with a refused hold write: also stops the command.
+    r = _release_run(mod, tmp_path, "release-2", "cmd", rc=2)
+    assert mod.release_effect(cfg, state, _Writes(fail=mod.LeanError), "release-2", r, {"tasks": [dict(card)]}, "boom") \
+        .startswith("сбой команды выпуска (код 2), удержание · удержание не записано")
+    assert not any(x["type"] == "release" for x in mod.assess(data, cfg, state).actions)
+    # Executor mode: a quota-hit run is not a release failure.
+    mod2, cfg2, state2 = _offline(tmp_path / "ex", extra_toml='[release]\nmode = "executor"')
+    r = _release_run(mod2, tmp_path, "release-3", "executor", quota=True)
+    assert mod2.release_effect(cfg2, state2, _Writes(), "release-3", r, {"tasks": [dict(card)]}, "").startswith("упёрся в лимит")
+    assert "failures" not in state2.data["releases"]["r1:v1"] and "violation" not in r
+    # Adopt: recorded even when the write is refused, so it is tried once.
+    proof = dict(card, released_at="2026-01-01T10:00:00+00:00", release_candidate="v1")
+    pdata = {"tasks": [proof], "entries": _probe_audits("r1", "v1")}
+    a = mod2.assess(pdata, cfg2, state2)
+    assert [x["type"] for x in a.actions if x["type"] in {"adopt_release", "release"}] == ["adopt_release"]
+    cfg2.enforce = True
+
+    class Refuse(_Writes):
+        def upsert(self, *args, **kw):
+            pass
+    done = mod2.apply(cfg2, state2, Refuse(fail=mod2.LeanError), pdata, a)
+    assert any(x.startswith("ошибка · adopt_release r1") for x in done), done
+    assert not any(x["type"] == "adopt_release" for x in mod2.assess(pdata, cfg2, state2).actions)
+
+
+def test_executor_brief_mentions_release_only_when_the_conveyor_releases(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    card = {"id": "c1", "version": 1, "status": "in_progress", "title": "Т", "criterion": "к"}
+    assert "release_evidence" not in mod.brief_executor(cfg, card, "lean-executor")
+    mod2, cfg2, _ = _offline(tmp_path / "x", extra_toml='[release]\nmode = "executor"')
+    brief = mod2.brief_executor(cfg2, card, "lean-executor")
+    assert "сам не выпускай" in brief and "released_at" in brief and "release_evidence" in brief
+
+
+def test_cmd_release_log_with_rate_limit_words_does_not_cool_an_account(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[release]\nmode = "cmd"\ncmd = "true"')
+    cfg.enforce = True
+    r = _release_run(mod, tmp_path, "release-q", "cmd", rc=0)
+    (Path(r["dir"]) / "stdout.log").write_text("CDN answered HTTP 429 once, retried\n", encoding="utf-8")
+    r.update({"status": "running", "pid": 2 ** 22 + 4242, "account": "acct", "expect": "no-such"})
+    state.data["runs"]["release-q"] = r
+
+    class B(_Writes):
+        def read(self):
+            return {"tasks": [{"id": "r1", "version": 1, "status": "ready", "title": "Г", "candidate": "v1"}], "entries": []}
+    mod.reap(cfg, state, B(), {"tasks": [], "entries": []})
+    assert state.data["accounts"] == {} and not r.get("quota") and r["effect"] == "выпущено"
+
+
+def test_decider_released_without_release_goes_back_to_hold_and_gets_no_news(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[decider]\nenabled = true')
+    cfg.enforce = True
+    d = tmp_path / "runs" / "decider-1"
+    d.mkdir(parents=True)
+    (d / "before_ids.json").write_text(json.dumps({"h1": 1, "h2": 1}), encoding="utf-8")
+    r = {"role": "decider", "status": "exited", "dir": str(d), "actor": "lean-decider", "batch": {"h1": 1, "h2": 1},
+         "started_at": "2026-01-01T10:00:00+00:00"}
+    faked = {"id": "h1", "version": 2, "status": "released", "actor": "lean-decider", "candidate": "v1", "title": "Ф",
+             "decision": "работа сделана", "decided_by": "lean-decider", "decided_at": mod.iso(), "released_at": mod.iso()}
+    honest = {"id": "h2", "version": 2, "status": "open", "actor": "lean-decider", "title": "Ч",
+              "decision": "делать А", "decided_by": "lean-decider", "decided_at": mod.iso()}
+    board = _Writes()
+    effect = mod.decider_effect(cfg, state, board, "decider-1", r, {"tasks": [faked, honest]})
+    assert effect.startswith("решено 1, эскалировано 0") and "released без выпуска: h1" in effect, effect
+    assert "released без выпуска" in r["violation"]
+    (_, key, fields, _v), = board.writes
+    assert key == "h1" and fields["status"] == "hold" and fields["escalated_to_owner"] == "yes" and fields["released_at"] == ""
+    # The board refused that hold (or the line only watches): the card stays released but earns no news and no pace.
+    mod2, cfg2, state2 = _offline(tmp_path / "x", extra_toml='[decider]\nenabled = true')
+    cfg2.enforce = True
+    faked2 = dict(faked, version=2, status="released", actor="lean-decider", released_at=mod.iso())
+    mod2.decider_effect(cfg2, state2, _Writes(fail=mod2.LeanError), "decider-1", r, {"tasks": [faked2]})
+    state2.data["tasks"]["h1"] = {"first_seen": mod2.iso(), "status": "hold", "status_since": mod2.iso()}
+    a = mod2.assess({"tasks": [faked2], "entries": _probe_audits("h1", "v1")}, cfg2, state2)
+    assert not any(x["type"] == "news" for x in a.actions), a.actions
+    assert any("released поставлен агентом решений без выпуска" in v for v in a.violations), a.violations
+    assert a.metrics["released_1h"] == 0
+    # The owner edits it (new version): the flag drops and the card is an ordinary release again.
+    a = mod2.assess({"tasks": [dict(faked2, version=3, actor="владелец")], "entries": _probe_audits("h1", "v1")}, cfg2, state2)
+    assert not any("агентом решений без выпуска" in v for v in a.violations)
+
+
+def test_decider_retries_a_failed_release_once_then_the_owner_decides(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[release]\nmode = "cmd"\ncmd = "true"')
+    cfg.enforce = True
+    card = {"id": "r1", "version": 3, "status": "ready", "title": "Г", "candidate": "v1"}
+    data = {"tasks": [card], "entries": _probe_audits("r1", "v1")}
+
+    def releases():
+        return [x for x in mod.assess(data, cfg, state).actions if x["type"] == "release"]
+
+    def fail_once(name):
+        r = _release_run(mod, tmp_path, name, "cmd", rc=2)
+        mod.release_effect(cfg, state, _Writes(), name, r, {"tasks": [dict(card)]}, "boom")
+        card["status"] = "hold"
+        mod.assess(data, cfg, state)
+    assert releases()
+    fail_once("release-a")
+    card.update(status="ready", actor="lean-decider")  # the decider: "the cause is fixed, retry the release"
+    assert releases(), "one retry by the decider is allowed"
+    fail_once("release-b")
+    card.update(status="ready", actor="lean-decider")
+    a = mod.assess(data, cfg, state)
+    assert not any(x["type"] == "release" for x in a.actions)
+    assert any(v.startswith("r1: выпуск v1 не удался") and "нужен владелец" in v for v in a.violations), a.violations
+    card["status"] = "hold"
+    mod.assess(data, cfg, state)
+    card.update(status="ready", actor="владелец")  # the owner may always retry
+    assert releases()
+
+
+def test_fail_audit_during_a_live_release_waits_for_the_release_run(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[release]\nmode = "executor"')
+    card = {"id": "r1", "version": 3, "status": "ready", "title": "Г", "candidate": "v1"}
+    fail = {"id": "a-fail", "kind": "audit", "task_id": "r1", "candidate": "v1", "verdict": "FAIL", "result": "регрессия",
+            "updated_at": mod.iso()}
+    data = {"tasks": [card], "entries": _probe_audits("r1", "v1") + [fail]}
+    state.data["runs"]["release-1"] = {"role": "release", "status": "running", "task_id": "r1", "candidate": "v1",
+                                       "started_at": mod.iso(), "dir": str(tmp_path / "nodir")}
+    a = mod.assess(data, cfg, state)
+    assert not any(x["type"] in {"return", "release"} for x in a.actions), a.actions
+    assert any("FAIL a-fail пришёл во время выпуска" in v for v in a.violations), a.violations
+    state.data["runs"]["release-1"]["status"] = "exited"
+    assert any(x["type"] == "return" for x in mod.assess(data, cfg, state).actions)
+
+
+def test_cmd_release_exit_75_defers_without_failure_and_quiet_deploy_is_not_stall_killed(tmp_path, monkeypatch):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[release]\nmode = "cmd"\ncmd = "true"\ndefer_minutes = 20')
+    cfg.enforce = True
+    card = {"id": "r1", "version": 3, "status": "ready", "title": "Г", "candidate": "v1"}
+    data = {"tasks": [card], "entries": _probe_audits("r1", "v1")}
+    assert any(x["type"] == "release" for x in mod.assess(data, cfg, state).actions)
+    r = _release_run(mod, tmp_path, "release-w", "cmd", rc=75)
+    board = _Writes()
+    assert mod.release_effect(cfg, state, board, "release-w", r, {"tasks": [dict(card)]}, "closed").startswith("окно выпуска закрыто (код 75)")
+    assert not board.writes and "violation" not in r and "failures" not in state.data["releases"]["r1:v1"]
+    a = mod.assess(data, cfg, state)
+    assert not any(x["type"] == "release" for x in a.actions) and a.awaiting[0].get("not_before"), a.awaiting
+    _shift(monkeypatch, mod, 21)
+    assert any(x["type"] == "release" for x in mod.assess(data, cfg, state).actions)
+    # A quiet deploy (no output for 60 min, stall_minutes 45) runs on; past max_minutes it is stopped.
+    d = tmp_path / "runs" / "release-q"
+    d.mkdir(parents=True)
+    run = {"role": "release", "mode": "cmd", "status": "running", "task_id": "r1", "candidate": "v1", "dir": str(d),
+           "started_at": mod.iso(mod.now() - mod.timedelta(minutes=60))}
+    state.data["runs"]["release-q"] = run
+    assert not any(x["type"] == "kill" for x in mod.assess(data, cfg, state).actions)
+    run["started_at"] = mod.iso(mod.now() - mod.timedelta(minutes=200))
+    kills = [x for x in mod.assess(data, cfg, state).actions if x["type"] == "kill"]
+    assert kills and kills[0]["why"].startswith("команда выпуска дольше"), kills
+
+
+def test_decider_brief_never_offers_released(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[decider]\nenabled = true')
+    brief = mod.brief_decider(cfg, [{"id": "h1", "version": 2, "status": "hold", "title": "В"}], {"h1": {"to": "владелец", "need": "решить"}}, "lean-decider")
+    assert "Статус released не ставь никогда" in brief and "ready — только повтор выпуска" in brief
+    assert "released или done" not in brief
+
+
+def test_release_proof_after_a_hand_release_and_reopen_to_ready_is_stale(tmp_path):
+    """Seen in work, released by hand (bare released_at), reopened straight to ready on v2: v2 is not adopted."""
+    mod, cfg, state = _offline(tmp_path, extra_toml='[release]\nmode = "executor"')
+    card = {"id": "r1", "version": 1, "status": "in_progress", "title": "Г", "candidate": "v1"}
+    data = {"tasks": [card], "entries": _probe_audits("r1", "v1") + _probe_audits("r1", "v2")}
+    mod.assess(data, cfg, state)
+    card.update(status="ready", version=2)
+    mod.assess(data, cfg, state)
+    card.update(status="released", version=3, released_at="2026-10-01T10:00:00+00:00")
+    mod.assess(data, cfg, state)
+    card.update(status="ready", version=4, candidate="v2")
+    types = [x["type"] for x in mod.assess(data, cfg, state).actions]
+    assert "adopt_release" not in types and "release" in types, types
+
+
+def test_decider_retry_cap_counts_executor_rollbacks_and_ignores_proofs_it_writes(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[release]\nmode = "executor"')
+    card = {"id": "r1", "version": 3, "status": "ready", "title": "Г", "candidate": "v1"}
+    data = {"tasks": [card], "entries": _probe_audits("r1", "v1")}
+    assert any(x["type"] == "release" for x in mod.assess(data, cfg, state).actions)
+    state.data["releases"]["r1:v1"] = {"attempts": 1}  # the conveyor ran it; the release agent rolled back to hold
+    for n, allowed in ((1, True), (2, False)):
+        card.update(status="hold", version=card["version"] + 1, actor="lean-release")
+        mod.assess(data, cfg, state)
+        card.update(status="ready", version=card["version"] + 1, actor="lean-decider")
+        a = mod.assess(data, cfg, state)
+        assert any(x["type"] == "release" for x in a.actions) is allowed, (n, a.actions, a.violations)
+        state.data["releases"]["r1:v1"]["attempts"] = n + 1
+    assert any("нужен владелец" in v for v in a.violations), a.violations
+    # The decider returns a held card to ready with a released_at of its own: no adopt, a normal release.
+    mod2, cfg2, state2 = _offline(tmp_path / "x", extra_toml='[release]\nmode = "executor"\n[decider]\nenabled = true')
+    held = {"id": "h1", "version": 1, "status": "hold", "title": "В", "candidate": "v1", "blocker": "b", "blocker_owner": "владелец",
+            "due": "2030-01-01T10:00:00+00:00"}
+    hdata = {"tasks": [held], "entries": _probe_audits("h1", "v1")}
+    mod2.assess(hdata, cfg2, state2)
+    d = tmp_path / "runs" / "decider-r"
+    d.mkdir(parents=True)
+    (d / "before_ids.json").write_text(json.dumps({"h1": 1}), encoding="utf-8")
+    held.update(status="ready", version=2, actor="lean-decider", released_at=mod2.iso(), decision="выпустить",
+                decided_by="lean-decider", decided_at=mod2.iso())
+    r = {"role": "decider", "status": "exited", "dir": str(d), "actor": "lean-decider", "batch": {"h1": 1}, "started_at": mod2.iso()}
+    mod2.decider_effect(cfg2, state2, _Writes(), "decider-r", r, hdata)
+    types = [x["type"] for x in mod2.assess(hdata, cfg2, state2).actions]
+    assert "adopt_release" not in types and "release" in types, types
+
+
+def test_release_cmd_exit_75_through_the_real_wrapper_defers(tmp_path):
+    h = _release_harness(tmp_path, 'mode = "cmd"\ncmd = "echo window closed; exit 75"')
+    try:
+        _checked_card(h, "w")
+        out = h.tick()
+        assert any(a.startswith("сделано · release w") for a in out["actions"]), out
+        h.wait_workers()
+        out = h.tick()
+        (run,) = _run_of(h, "release")
+        assert run["effect"].startswith("окно выпуска закрыто (код 75), повтор после "), run
+        assert h.task("w")["status"] == "ready" and not any(a.startswith("сделано · release w") for a in out["actions"]), out
+        assert not any("сбой команды выпуска" in v for v in out["violations"]), out
+    finally:
+        h.close()
+
+
+def test_candidate_pair_commit_slash_image_is_one_identifier():
+    import importlib.util, sys as _s
+    spec = importlib.util.spec_from_file_location("lean_norm", str(Path(__file__).resolve().parents[1] / "templates" / "scripts" / "lean.py"))
+    m = importlib.util.module_from_spec(spec); _s.modules["lean_norm"] = m; spec.loader.exec_module(m)
+    assert m.norm_candidate("02475e10 / sha256:7bd1") == "02475e10/sha256:7bd1"
+    assert m.norm_candidate("  abc123  ") == "abc123"
+    assert m.norm_candidate("abc + def") == "abc+def"
+    assert m.norm_candidate("готово на abc") == "готово на abc"
