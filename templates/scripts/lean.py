@@ -16,7 +16,12 @@ line stands idle longer than ``limits.idle_minutes`` (and a pace andon below
 ``[release] mode`` is executor or cmd (executor: one card per run, or a train of up to ``[release] batch``), asks a one-off owner-decision agent
 (``[decider]``) to settle questions addressed to the owner within
 ``[authorizations]``, refills the queue through a planner (idle, or below
-``planner.min_queue``), and triggers the release news. Each executor
+``planner.min_queue``), and makes news part of done (``[news] mode``: ``in_release`` — the news entry ships
+inside the released version and the probes check it; ``after_release`` — a news text published after the release
+by the release run or ``news.publish_cmd`` with retries and an andon; ``draft`` — the legacy draft file only). A
+card released through the line without news gets a violation and one catch-up card ``news-<id>``. Executors start
+from the production version (``[release] base_cmd``, else the newest released card); a release run whose candidate
+lacks it rebuilds on top and returns the card for probes (bounded per base) instead of holding. Each executor
 starts with a small brief generated from the card, so no long-lived context
 accumulates.
 
@@ -49,6 +54,7 @@ CLI
     lean.py task   TITLE --criterion TEXT [--id ID] [--priority P1] [--due ISO]
     lean.py brief  TASK_ID [--role executor|ui|api|news|release]   print the brief that would be sent
     lean.py doctor                      check board, codex, accounts, config
+    lean.py news-backfill --since ISO   catch-up news cards for cards released since ISO without news
 
 Limitations
 -----------
@@ -66,9 +72,12 @@ Reads: XDG_STATE_HOME (state root, default ~/.local/state), CODEX_HOME (default
 account when none configured), LEAN_LAUNCH_AGENTS (LaunchAgents dir override for
 tests). Exports to workers: CODEX_HOME (rotated account), LEAN_ACCOUNT,
 LEAN_BRIEF, LEAN_LAST, LEAN_RUN_DIR, LEAN_BOARD_URL, LEAN_PROJECT_ROOT, LEAN_ROLE;
-to the news publisher: LEAN_TASK_ID, LEAN_NEWS_DRAFT, LEAN_CANDIDATE; to the release command
-(minimal worker environment): LEAN_TASK_ID, LEAN_CANDIDATE, LEAN_PROJECT_ROOT, LEAN_BOARD_URL; its exit
-code 0 = released, 75 = window closed (retry after release.defer_minutes), other = hold to the owner.
+to the news publisher (one call per tick for every card due): LEAN_TASK_ID (first), LEAN_TASK_IDS
+(space-separated), LEAN_NEWS_DRAFT (first file), LEAN_NEWS_FILES (newline-separated), LEAN_CANDIDATE; to
+release.base_cmd: LEAN_PROJECT_ROOT, LEAN_BOARD_URL (stdout = production version); to the release command
+(minimal worker environment): LEAN_TASK_ID, LEAN_CANDIDATE, LEAN_BASE, LEAN_PROJECT_ROOT, LEAN_BOARD_URL; its exit
+code 0 = released, 75 = window closed (retry after release.defer_minutes), 76 = the candidate lacks the
+production version (back to an executor, bounded per base), other = hold to the owner.
 Files: ``<project>/.claude/lean.toml``; state under
 ``$XDG_STATE_HOME/claude-booster/lean/<sha256(project)>`` (state.json,
 events.jsonl, lock, runs/<id>/{brief.md,stdout.log,last.md});
@@ -88,6 +97,7 @@ if sys.version_info < (3, 11):  # tomllib
 import argparse
 import fcntl
 import hashlib
+import html
 import json
 import math
 import os
@@ -314,8 +324,8 @@ def load_config(path: Path) -> Config:
     probes.update(raw.get("probes", {}))
     if probes.get("extra_args") is None:
         probes["extra_args"] = list(executors.get("extra_args") or [])
-    news = {"enabled": True, "publish_cmd": "", "verify_url": "", "template": ""}
-    news.update(raw.get("news", {}))
+    release = load_release(raw.get("release"))
+    news = load_news(raw.get("news"), release)
     standard = raw.get("standard", {})
     standard_text = DEFAULT_STANDARD
     if standard.get("path"):
@@ -352,7 +362,7 @@ def load_config(path: Path) -> Config:
         enforce_overrides=raw.get("enforce", {}), poll_seconds=int(board.get("poll_seconds", 30)),
         limits=limits, executors=executors, probes=probes, news=news, standard_text=standard_text,
         authorizations=list(raw.get("authorizations", {}).get("rules", [])), raw=cfg_raw,
-        planner=load_planner(raw.get("planner")), release=load_release(raw.get("release")),
+        planner=load_planner(raw.get("planner")), release=release,
         decider=load_decider(raw.get("decider")),
     )
     if cfg.release["mode"] != "owner" and not list(cfg.probes.get("required") or []):
@@ -396,15 +406,19 @@ def load_planner(value: Any) -> dict:
     return out
 
 
-RELEASE_DEFAULTS = {"mode": "owner", "cmd": "", "windows_note": "", "defer_minutes": 30, "batch": 1}
+RELEASE_DEFAULTS = {"mode": "owner", "cmd": "", "windows_note": "", "defer_minutes": 30, "batch": 1, "base_cmd": ""}
 RELEASE_MODES = ("owner", "executor", "cmd")
 RELEASE_DEFER_CODE = 75   # release.cmd exit code "not now" (EX_TEMPFAIL): the window is closed, retry after defer_minutes
 DECIDER_RELEASE_RETRIES = 1  # returns to ready by the owner-decision agent after failed releases of one candidate
 RELEASE_RECOMBINE_LIMIT = 2  # returns of one card for a re-probe of a combined release version before the owner decides
+#                              (also bounds rebuilds of one card on top of one production base: state["rebased"])
+RELEASE_BASE_CODE = 76    # release.cmd exit code "the candidate lacks the production version": back to an executor
+BASE_CMD_TIMEOUT = 20     # seconds for release.base_cmd (prints the production version), once per tick
 
 
 def load_release(value: Any) -> dict:
-    """[release]: {mode, cmd, windows_note, defer_minutes, batch}. mode owner (default: the owner releases, the conveyor
+    """[release]: {mode, cmd, windows_note, defer_minutes, batch, base_cmd}. base_cmd (optional, any mode) prints the
+    production version; it overrides the base derived from the board (resolve_base). mode owner (default: the owner releases, the conveyor
     only reports), executor (a one-off release run per checked card, or per train of up to ``batch`` cards) or cmd (the
     project's release command). Refuses (code 2) a non-table, unknown keys, an unknown mode, non-string values, mode cmd
     without a command, windows_note in mode cmd (a command cannot read prose: it keeps the windows itself and exits 75
@@ -420,7 +434,7 @@ def load_release(value: Any) -> dict:
     out = {**RELEASE_DEFAULTS, **value}
     if out["mode"] not in RELEASE_MODES:
         raise LeanError(f"release.mode должен быть одним из {', '.join(RELEASE_MODES)}, сейчас {out['mode']!r}", 2)
-    for key in ("cmd", "windows_note"):
+    for key in ("cmd", "windows_note", "base_cmd"):
         if not isinstance(out[key], str):
             raise LeanError(f"release.{key} должен быть строкой, сейчас {out[key]!r}", 2)
         out[key] = out[key].strip()
@@ -438,6 +452,59 @@ def load_release(value: Any) -> dict:
     if out["batch"] > 1 and out["mode"] != "executor":
         raise LeanError(f"release.batch = {out['batch']} действует только при mode = \"executor\": команда выпуска получает одну "
                         "карточку (LEAN_TASK_ID, LEAN_CANDIDATE), а владелец выпускает сам; уберите batch или смените mode", 2)
+    return out
+
+
+NEWS_MODES = ("draft", "in_release", "after_release")
+NEWS_DEFAULTS = {"enabled": True, "mode": "draft", "feed_path": "", "template": "", "publish_cmd": "", "verify_url": "",
+                 "verify_tries": 3, "skip_limit": 5}
+NEWS_PUBLISH_TIMEOUT = 120        # seconds for one news.publish_cmd call (the tick waits for it)
+NEWS_VERIFY_TIMEOUT = 20          # seconds to fetch news.verify_url
+NEWS_BACKOFF_MINUTES = (1, 5, 15)  # pause before the 2nd, 3rd, later publish/verify attempt
+NEWS_TITLE_CHARS, NEWS_TEXT_CHARS, NEWS_SKIP_CHARS = 120, 600, 200
+
+
+def load_news(value: Any, release: dict | None = None) -> dict:
+    """[news]: {enabled, mode, feed_path, template, publish_cmd, verify_url, verify_tries, skip_limit}.
+
+    mode: draft (default, legacy: a draft file after release — does not ship news with the release), in_release (the
+    executor adds the entry to the project's feed inside the candidate; probes check it; the release carries it) or
+    after_release (the executor writes the text; after the release it is published by the release run in
+    release.mode = executor, or by publish_cmd). Refuses (code 2) a non-table, unknown keys, a non-bool enabled, an
+    unknown mode, non-string text keys, a feed_path that is absolute or escapes the root, a verify_url that is not
+    http(s), verify_tries outside 1..10, skip_limit outside 0..50, and after_release without publish_cmd unless the
+    release run publishes (release.mode = executor)."""
+    if value is None:
+        return dict(NEWS_DEFAULTS)
+    if not isinstance(value, dict):
+        raise LeanError(f"[news] должен быть таблицей, сейчас {value!r}", 2)
+    unknown = set(value) - set(NEWS_DEFAULTS)
+    if unknown:
+        raise LeanError(f"[news]: неизвестные ключи {sorted(unknown)} (допустимы {', '.join(NEWS_DEFAULTS)})", 2)
+    out = {**NEWS_DEFAULTS, **value}
+    if not isinstance(out["enabled"], bool):
+        raise LeanError(f"news.enabled должен быть true или false, сейчас {out['enabled']!r}", 2)
+    if out["mode"] not in NEWS_MODES:
+        raise LeanError(f"news.mode должен быть одним из {', '.join(NEWS_MODES)}, сейчас {out['mode']!r}", 2)
+    for key in ("feed_path", "template", "publish_cmd", "verify_url"):
+        if not isinstance(out[key], str):
+            raise LeanError(f"news.{key} должен быть строкой, сейчас {out[key]!r}", 2)
+        out[key] = out[key].strip() if key != "template" else out[key]
+    if out["feed_path"]:
+        rel = Path(out["feed_path"])
+        if rel.is_absolute() or ".." in rel.parts:
+            raise LeanError(f"news.feed_path: «{out['feed_path']}» должен быть путём внутри проекта (относительным, без ..)", 2)
+    if out["verify_url"] and not re.match(r"https?://\S+$", out["verify_url"]):
+        raise LeanError(f"news.verify_url должен начинаться с http:// или https://, сейчас {out['verify_url']!r}", 2)
+    if type(out["verify_tries"]) is not int or not 1 <= out["verify_tries"] <= 10:
+        raise LeanError(f"news.verify_tries должен быть целым числом от 1 до 10, сейчас {out['verify_tries']!r}", 2)
+    if type(out["skip_limit"]) is not int or not 0 <= out["skip_limit"] <= 50:
+        raise LeanError(f"news.skip_limit должен быть целым числом от 0 до 50, сейчас {out['skip_limit']!r}", 2)
+    release_mode = (release or {}).get("mode", "owner")
+    if out["enabled"] and out["mode"] == "after_release" and not out["publish_cmd"] and release_mode != "executor":
+        raise LeanError("news.mode = \"after_release\" требует news.publish_cmd (команда публикации проекта): выпуск "
+                        f"(release.mode = \"{release_mode}\") новость не публикует; задайте publish_cmd, release.mode = "
+                        "\"executor\" или news.mode = \"in_release\"", 2)
     return out
 
 
@@ -671,7 +738,8 @@ class State:
         self.events = self.dir / "events.jsonl"
         self.data = {"schema": SCHEMA, "tasks": {}, "runs": {}, "accounts": {}, "notes": {},
                      "probes": {}, "news": {}, "returns": {}, "dispatched": {}, "parked": {}, "seq": 0,
-                     "idle_since": None, "awaiting_release": {}, "releases": {}, "decider_seen": {}}
+                     "idle_since": None, "awaiting_release": {}, "releases": {}, "decider_seen": {},
+                     "news_publish": {}, "news_catchup": {}, "base": {}, "rebased": {}}
         if self.path.is_file():
             try:
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
@@ -825,6 +893,8 @@ class Assessment:
     groups: list = field(default_factory=list)  # asks grouped by addressee, most overdue first
     awaiting: list = field(default_factory=list)  # ready cards with all probes PASS waiting for the owner's release
     proposed: list = field(default_factory=list)  # planner cards inside their grace window (not dispatchable yet)
+    bad_releases: set = field(default_factory=set)  # released/done cards without PASS probes (never a production base)
+    news_due: list = field(default_factory=list)    # released card ids whose news lean publishes/verifies (publish_news)
 
 
 def visible_tasks(data: dict, cfg: Config) -> list:
@@ -927,6 +997,237 @@ def release_proof(t: dict, now_: datetime, mark: dict | None) -> str:
     return ""
 
 
+# ───────────────────────────── news and production base ─────────────
+
+def news_on(cfg: Config) -> bool:
+    """News is part of done (mode in_release / after_release); draft keeps the legacy draft-after-release step."""
+    return bool(cfg.news.get("enabled")) and cfg.news.get("mode") in {"in_release", "after_release"}
+
+
+def news_card_id(task_id: str) -> str:
+    return f"news-{task_id}"[:96]
+
+
+def news_declared(t: dict) -> str:
+    """"title" (the card names its news entry), "skip" (the change is not user-visible) or ""."""
+    if str(t.get("news_title") or "").strip():
+        return "title"
+    if str(t.get("news_skip") or "").strip():
+        return "skip"
+    return ""
+
+
+def news_done(cfg: Config, t: dict) -> bool:
+    """A released card has its news: published (news_published_at), declared not user-visible (news_skip), or — in
+    in_release — it names its entry (news_title): the probes confirmed the entry inside the released version."""
+    if str(t.get("news_published_at") or "").strip() or str(t.get("news_skip") or "").strip():
+        return True
+    return cfg.news.get("mode") == "in_release" and bool(str(t.get("news_title") or "").strip())
+
+
+def news_verifier(cfg: Config) -> bool:
+    """Someone can confirm a news entry is live after the release: lean (publish_cmd / verify_url) or the release run
+    (release.mode = executor). Without one, an in_release entry inside the released version is the confirmation."""
+    return bool(cfg.news.get("publish_cmd") or cfg.news.get("verify_url")) or cfg.release["mode"] == "executor"
+
+
+NEWS_FILE_HASH_LIMIT = 1024 * 1024  # bytes of an after_release news text hashed into the news fingerprint
+
+
+def news_fp(cfg: Config, t: dict) -> str:
+    """Fingerprint of what the news checks judge on card ``t``: its news fields and version, plus — in after_release,
+    where the text lives outside the version (news_path, e.g. outputs/lean/<id>/news.md) — the text file itself. A
+    changed fingerprint means the probes' or the publish attempts' old verdicts no longer judge this news. Never raises."""
+    parts = [str(t.get(k) or "") for k in ("news_title", "news_path", "news_text", "news_skip", "candidate")]
+    path = str(t.get("news_path") or "").strip()
+    if cfg.news.get("mode") == "after_release" and path:
+        try:
+            f = (cfg.root / path).resolve()
+            if f.is_relative_to(cfg.root.resolve()) and f.is_file() and f.stat().st_size <= NEWS_FILE_HASH_LIMIT:
+                parts.append(sha(f.read_text(encoding="utf-8", errors="replace")))
+        except (OSError, ValueError):
+            parts.append("unreadable")
+    return sha(json.dumps(parts, ensure_ascii=False))
+
+
+def news_publish_digest(cfg: Config) -> str:
+    """Digest of the publish setup: a change of command, feed page or tries gives exhausted cards a fresh round."""
+    return sha(json.dumps([str(cfg.news.get("publish_cmd") or ""), str(cfg.news.get("verify_url") or ""), cfg.news.get("verify_tries")]))
+
+
+def news_exhausted(cfg: Config, p: dict, t: dict) -> bool:
+    """The card's publish attempts are used up for its current news and the current publish setup (state
+    news_publish[id]). A changed news (news_fp) or setup (news_publish_digest) makes it due again; lean's own
+    "publish-failed" mark does not touch the fingerprinted fields, so it never resets the round by itself."""
+    return bool(p.get("exhausted")) and p.get("fp") == news_fp(cfg, t) and p.get("cfg") == news_publish_digest(cfg)
+
+
+def news_only_card(cfg: Config, t: dict) -> bool:
+    """A catch-up news card (news_for) in after_release whose text lean publishes (publish_cmd): there is no code to
+    ship, so after both probes PASS it goes straight to publishing (no production release, no release slot)."""
+    return news_text_card(cfg, t) and bool(cfg.news.get("publish_cmd")) and cfg.enforced("news")
+
+
+def news_text_card(cfg: Config, t: dict) -> bool:
+    """A catch-up news card (news_for) in after_release: its change is a text outside the version, never code — it
+    is not a production version (production_base) and not a release in the pace, however it gets published."""
+    return bool(str(t.get("news_for") or "").strip()) and news_on(cfg) and cfg.news.get("mode") == "after_release"
+
+
+def news_catchup_fields(cfg: Config, t: dict) -> dict:
+    """Fields of the catch-up card for released card ``t`` (news_catchup): an ordinary open P1 card the line works,
+    probes and releases; news_for links it to ``t`` (no catch-up of its own, its news is copied back)."""
+    title = clip(collapse(t.get("title")) or t["id"], 140)
+    if cfg.news.get("mode") == "after_release":  # published after the probes: they judge the text, not the channel
+        criterion = clip(f"готов точный текст новости о выпуске {t['id']} ({title}) в news_path; после проб он опубликован "
+                         "в канале проекта", 320)
+    else:
+        criterion = clip(f"в ленте есть новость о выпуске {t['id']} ({title}), видна на проде", 320)
+    fields = {"title": clip(f"Новость: {title}", 160), "status": "open", "priority": "P1", "criterion": criterion,
+              "news_for": str(t["id"]), "tags": ["новость"], "proposed_by": cfg.actor + "-news", "proposed_at": iso()}
+    for name in cfg.raw.get("board", {}).get("criterion_fields") or []:
+        if isinstance(name, str) and name and name not in fields:
+            fields[name] = criterion  # the board's own criterion field, so dispatch sees a criterion
+    if str(t.get("workstream") or "").strip():
+        fields["workstream"] = str(t["workstream"])
+    return fields
+
+
+def run_shell(cmd: str, cwd: Path, env: dict, timeout: float) -> tuple[int | None, str, str]:
+    """(exit code, stdout, error) of one shell command in its own process group; never raises. On a timeout the whole
+    group is killed (a grandchild holding the pipe cannot hang the tick); code None = timed out or did not start."""
+    try:
+        proc = subprocess.Popen(["/bin/sh", "-c", cmd], cwd=str(cwd), env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+    except OSError as error:
+        return None, "", f"не запустилась: {error}"
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            pass
+        return None, "", f"не ответила за {timeout:g} с"
+    return proc.returncode, stdout or "", ("" if proc.returncode == 0 else
+                                           f"код {proc.returncode}: {clip(collapse((stderr or '')[-300:] or (stdout or '')[-300:]), 160) or 'без вывода'}")
+
+
+def production_base(cfg: Config, tasks: list, state: State | None = None, bad: set | None = None) -> dict:
+    """The production version as the board shows it: the version of the newest released card (by a real, not future
+    released_at) among ``tasks``; version = release_candidate, else released_candidate, else candidate. Skipped:
+    cards the owner-decision agent marked released without a release (state["decider_released"]), cards in ``bad``
+    (released without PASS: assess()), cards without a version. {} when none qualifies."""
+    now_ = now()
+    fake = state.data.get("decider_released") if state is not None and isinstance(state.data.get("decider_released"), dict) else {}
+    best: tuple | None = None
+    for t in tasks:
+        if not isinstance(t, dict) or t.get("status") not in {"released", "done"} or t.get("id") in fake or t.get("id") in (bad or set()) \
+                or news_text_card(cfg, t):
+            continue
+        at = parse_ts(str(t.get("released_at") or "").strip())
+        if at is None or at > now_ + timedelta(minutes=5):
+            continue
+        version = next((norm_candidate(str(t.get(k) or "")) for k in ("release_candidate", "released_candidate", "candidate")
+                        if str(t.get(k) or "").strip()), "")
+        if not version or re.search(r"\s", version) or (best is not None and at <= best[0]):
+            continue
+        best = (at, version, str(t.get("id")))
+    if best is None:
+        return {}
+    return {"version": best[1], "source": f"доска, выпуск {best[2]}", "task_id": best[2], "at": iso(best[0])}
+
+
+def resolve_base(cfg: Config, state: State, data: dict, bad: set | None = None, run_cmd: bool = True) -> dict:
+    """Production version for this tick's briefs: release.base_cmd when set and it answers (first non-empty stdout line,
+    through norm_candidate, within BASE_CMD_TIMEOUT), else production_base(). A base_cmd failure is logged as an event,
+    kept in "error" and the board's base is used. Never raises. Stored in state["base"] by tick()."""
+    base = production_base(cfg, visible_tasks(data, cfg), state, bad)
+    cmd = str(cfg.release.get("base_cmd") or "").strip()
+    if not cmd or not run_cmd:
+        return {**base, "at": iso()} if base else {}
+    env = {**os.environ, "LEAN_PROJECT_ROOT": str(cfg.root), "LEAN_BOARD_URL": cfg.url}
+    rc, out, error = run_shell(cmd, cfg.root, env, BASE_CMD_TIMEOUT)
+    line = next((x.strip() for x in out.splitlines() if x.strip()), "") if rc == 0 else ""
+    version = norm_candidate(line) if line else ""
+    if version and not re.search(r"\s", version):
+        return {"version": clip(version, 120), "source": "release.base_cmd", "at": iso()}
+    error = error or ("код 0, но вывод пуст" if not line else f"вывод не похож на версию: {clip(line, 60)}")
+    state.event("error", what="base_cmd", error=error)
+    return {**base, "at": iso(), "error": error} if base else {"at": iso(), "error": error}
+
+
+def base_line(base: dict | None) -> str:
+    """The production-version line of an executor or release brief."""
+    base = base or {}
+    err = f"(release.base_cmd не сработала: {clip(base['error'], 80)}; основа по доске.) " if base.get("error") else ""
+    if not base.get("version"):
+        return err + "Рабочая версия: основа неизвестна — бери основную ветку проекта по стандарту."
+    return err + f"Рабочая версия (в рабочей среде): {base['version']} ({base.get('source') or 'доска'})."
+
+
+def news_gate(cfg: Config, state: State, t: dict, by_id: dict, rec: dict, ours: bool, since: datetime | None,
+              now_: datetime, actions: list, violations: list, counts: dict, due: list) -> None:
+    """News part of done for one released/done card whose probes passed (news.mode in_release / after_release).
+
+    Only cards released through the line (observed transition, sticky, or handled by the conveyor). Outcomes:
+    news_skip counted for the 24 h limit; a news card (news_for) that shipped copies its news into the original card
+    (news_link) and never gets a catch-up of its own; an entry lean publishes or verifies (publish_cmd / verify_url)
+    goes to ``due`` until news_published_at, an exhausted publish is a violation; in_release with news_title whose
+    release run should have confirmed it live and did not is a violation; no news at all is a violation plus one
+    catch-up card (news_catchup, once per card, only for releases after news became part of done)."""
+    tid = t["id"]
+    if not (ours or rec.get("observed_release")):
+        return
+    rel_at = parse_ts(str(t.get("released_at") or "").strip()) or parse_ts(rec.get("released_at")) or parse_ts(rec.get("observed_release_at"))
+    recent = rel_at is not None and now_ - rel_at <= timedelta(hours=24)
+    if str(t.get("news_skip") or "").strip():
+        counts["skips"] += recent
+        return
+    published = bool(str(t.get("news_published_at") or "").strip())
+    title = bool(str(t.get("news_title") or "").strip())
+    lean_checks = bool(cfg.news.get("publish_cmd") or cfg.news.get("verify_url"))
+    origin = str(t.get("news_for") or "").strip()
+    if origin:
+        o = by_id.get(origin)
+        if o is not None and news_done(cfg, t) and not str(o.get("news_published_at") or "").strip() \
+                and not (state.data["news_catchup"].get(origin) or {}).get("linked"):
+            actions.append({"type": "news_link", "task_id": origin, "source": tid,
+                            "why": f"новость о {origin} выпущена карточкой {tid}"})
+    if since is None or rel_at is None or rel_at < since - timedelta(minutes=5):
+        return  # released before news became part of done: history (lean news-backfill catches it up on request)
+    pub = state.data["news_publish"].get(tid) if isinstance(state.data["news_publish"].get(tid), dict) else {}
+    if not published and title and lean_checks:
+        counts["publishing"] += 1
+        if news_exhausted(cfg, pub, t):
+            violations.append(f"{tid}: новость не опубликована: {clip(pub.get('last_error') or '?', 120)}")
+        else:
+            due.append(tid)
+        return
+    if news_done(cfg, t):
+        if not published and cfg.release["mode"] == "executor" and title and not origin:
+            # Until someone confirms it: no expiry (an unconfirmed entry must not pass silently after a day).
+            violations.append(f"{tid}: новость в выпущенной версии, но выпуск не подтвердил её на проде — проверьте ленту и "
+                              "запишите news_published_at (или задайте news.verify_url, конвейер проверит сам)")
+        return
+    if title:  # after_release: the release run had to publish the text and did not
+        counts["missing"] += 1
+        violations.append(f"{tid}: выпущено, новость не опубликована выпуском — опубликуйте {clip(t.get('news_path') or 'текст новости', 80)}")
+        return
+    if origin:
+        return  # a news card never gets a news card (no recursion)
+    counts["missing"] += 1
+    cu = state.data["news_catchup"].get(tid)
+    violations.append(f"{tid}: выпущено без новости" + (f" — догоняет карточка {cu.get('card')}" if isinstance(cu, dict) and cu.get("card") else ""))
+    if cu is None:
+        actions.append({"type": "news_catchup", "task_id": tid, "key": f"news-catchup:{tid}",
+                        "why": f"выпущено без новости: карточка {news_card_id(tid)}"})
+
+
 def assess(data: dict, cfg: Config, state: State) -> Assessment:
     tasks = visible_tasks(data, cfg)
     entries = data.get("entries", [])
@@ -944,6 +1245,9 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             rec["status_since"] = t.get("updated_at") or iso(now_)
             if t.get("status") == "released" and not rec.get("released_at"):
                 rec["released_at"] = t.get("updated_at") or iso(now_)
+            if t.get("status") in {"released", "done"} and rec.get("prev_status") in OPEN_STATUSES:
+                rec["observed_release"] = True  # sticky: released -> done must not lose "released through the line"
+                rec.setdefault("observed_release_at", t.get("released_at") or t.get("updated_at") or iso(now_))  # news scope only
             if t.get("status") == "in_progress" and not rec.get("started_at"):
                 rec["started_at"] = t.get("updated_at") or iso(now_)
             if t.get("status") not in {"ready", "released", "done"}:
@@ -969,6 +1273,59 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             actions_unpark = True
 
     probes_by_task = probes_index(audits)
+    # A card returned to work and back to ready on the SAME version, but with a changed acceptance criterion, needs
+    # fresh probes: verdicts written before the criterion changed no longer judge this card.
+    probe_crit = state.data.get("probe_crit") if isinstance(state.data.get("probe_crit"), dict) else {}
+    state.data["probe_crit"] = probe_crit
+    crit_fields = cfg.raw["board"]["criterion_fields"]
+    live_keys = set()
+    # News judged by the probes, per task:candidate (kept while the card is away from ready, unlike probe_crit): a news
+    # fix on the SAME version (after_release: the text lives outside the version; or news_skip -> news_title) is a
+    # rework the old verdicts never judged, so it gets fresh probes instead of a same-version hold.
+    probe_news = state.data.get("probe_news") if isinstance(state.data.get("probe_news"), dict) else {}
+    state.data["probe_news"] = probe_news
+    for ck in [k for k in probe_news if str(k).split(":", 1)[0] not in by_id]:
+        probe_news.pop(ck, None)
+    for t in ready:
+        cand_t = str(t.get("candidate") or "").strip()
+        if not cand_t:
+            continue
+        ck = f"{t['id']}:{cand_t}"
+        live_keys.add(ck)
+        digest = sha(json.dumps([t.get(f) for f in crit_fields], ensure_ascii=False, sort_keys=True, default=str))
+        if news_on(cfg):
+            fp = news_fp(cfg, t)
+            old_fp, probe_news[ck] = probe_news.get(ck), fp
+            if old_fp and old_fp != fp:
+                probe_crit[ck] = {"digest": digest, "since": iso(now_)}
+                state.data["probes"].pop(ck, None)
+                state.data["returns"].pop(f"probe-blocked:{ck}", None)
+                probes_by_task.setdefault(t["id"], {})[cand_t] = {}
+                continue
+        rec_c = probe_crit.get(ck)
+        if not isinstance(rec_c, dict):
+            # First sight: if the card was edited after the newest verdict on this version and its probes are stuck
+            # (all ran, none confirmed it), the edit is a rework the old verdicts never judged.
+            verdicts = probes_by_task.get(t["id"], {}).get(cand_t, {})
+            newest = max((parse_ts(a.get("updated_at")) for a in verdicts.values() if parse_ts(a.get("updated_at"))), default=None)
+            edited = parse_ts(t.get("updated_at"))
+            stuck = f"probe-blocked:{ck}" in state.data["returns"]
+            probe_crit[ck] = {"digest": digest, "since": iso(now_) if (stuck and newest and edited and edited > newest) else None}
+            if probe_crit[ck]["since"]:
+                state.data["probes"].pop(ck, None)
+                state.data["returns"].pop(f"probe-blocked:{ck}", None)
+                probes_by_task[t["id"]][cand_t] = {}
+            continue
+        if rec_c.get("digest") != digest:
+            probe_crit[ck] = rec_c = {"digest": digest, "since": iso(now_)}
+            state.data["probes"].pop(ck, None)
+            state.data["returns"].pop(f"probe-blocked:{ck}", None)
+        since = parse_ts(rec_c.get("since"))
+        if since and ck.split(":", 1)[1] in probes_by_task.get(t["id"], {}):
+            have_c = probes_by_task[t["id"]][cand_t]
+            probes_by_task[t["id"]][cand_t] = {k: a for k, a in have_c.items() if (parse_ts(a.get("updated_at")) or since) >= since}
+    for ck in [k for k in probe_crit if k not in live_keys]:
+        probe_crit.pop(ck, None)
 
     violations, actions, asks, executor_waits = [], [], [], []
     lim_ip, lim_ready = int(cfg.limits["in_progress"]), int(cfg.limits["ready"])
@@ -1091,6 +1448,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         releases.pop(gone, None)  # the card left the board (or the line's view): its release record goes too
     release_budget = max(0, int(cfg.limits["release_slots"]) - len(running_release))
     eligible: list = []  # (card, candidate, key, awaiting record): checked cards a free release slot may take
+    news_due: list = []  # cards whose news lean publishes or verifies this tick (publish_news)
+    news_counts = {"missing": 0, "publishing": 0, "skips": 0}
     for t in sorted(ready, key=prio_key):
         cand = str(t.get("candidate") or "").strip()
         bad_cand = "" if cand and not re.search(r"\s", cand) else (
@@ -1106,6 +1465,32 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                 violations.append(f"{t['id']}: готово {bad_cand}")
             continue
         have = probes_by_task.get(t["id"], {}).get(cand, {})
+        # No news gate for a card already in production (an executor deployed it: adopt_release keeps the release
+        # proof, and the released-without-news gate raises the catch-up) or already all-PASS on this version (probed
+        # before news became part of done: no probe cycle left to save; the catch-up covers the news).
+        news_bypass = bool(release_proof(t, now_, seen.get(t["id"], {}).get("release_mark"))) \
+            or bool(required and all(have.get(k, {}).get("verdict") == "PASS" for k in required))
+        if not news_on(cfg) or news_declared(t) or t["id"] in releasing or news_bypass:
+            pass
+        elif cfg.enforced("probe") and not cfg.enforced("news"):  # observe mode stays a report of fix_news
+            violations.append(f"{t['id']}: готово без новости (нет news_title и news_skip) — [enforce] news выключен, пробы идут")
+        else:
+            # News is part of done: no probe cycle on a version without its news entry (or a reason it needs none).
+            key = f"fix-news:{t['id']}:{cand}"
+            tries = sum(1 for k in state.data["returns"] if k.startswith(f"fix-news:{t['id']}:"))
+            if key not in state.data["returns"] and tries < 2:
+                actions.append({"type": "fix_news", "task_id": t["id"], "key": key, "candidate": cand,
+                                "why": "готово без новости: нет ни news_title, ни news_skip — возврат исполнителю"})
+            else:
+                owner_wait[t["id"]] = "probes"
+                bkey = f"news-blocked:{t['id']}:{cand}"
+                violations.append(f"{t['id']}: снова готово без новости и без news_skip — нужен владелец")
+                if bkey not in state.data["returns"]:
+                    actions.append({"type": "probe_blocked", "task_id": t["id"], "key": bkey, "candidate": cand,
+                                    "why": "карточка повторно готова без новости",
+                                    "blocker": "Конвейер: карточка повторно готова без новости (нет news_title и news_skip). "
+                                               "Решить: какая новость нужна этому изменению или почему она не нужна."})
+            continue
         pending = [k for k in required if k not in have]
         running = [r for r in running_probes if r.get("task_id") == t["id"] and r.get("candidate") == cand]
         attempted = state.data["probes"].get(f"{t['id']}:{cand}", [])
@@ -1149,6 +1534,18 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                     else:
                         old.pop("failures", None)
                         old.pop("exhausted", None)
+            if news_only_card(cfg, t) and str(t.get("news_title") or "").strip():
+                # A catch-up news card in after_release: nothing to deploy — lean publishes it (publish_news) and closes
+                # it as done; no release run, no release slot, no production version of its own.
+                rec["news_only"] = True
+                news_counts["publishing"] += 1
+                pub = state.data["news_publish"].get(t["id"]) if isinstance(state.data["news_publish"].get(t["id"]), dict) else {}
+                if news_exhausted(cfg, pub, t):
+                    owner_wait[t["id"]] = "release"
+                    violations.append(f"{t['id']}: новость не опубликована: {clip(pub.get('last_error') or '?', 120)}")
+                else:
+                    news_due.append(t["id"])
+                continue
             if not auto_release:
                 owner_wait[t["id"]] = "release"
                 continue
@@ -1161,7 +1558,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                 rec["live"] = True  # a release run works on it: flow
                 if len(release_cards(live)) > 1:
                     rec["batch"] = list(release_cards(live))
-            elif proof and not rel.get("adopted") and not rel.get("attempts") and not rel.get("recombined"):
+            elif proof and not rel.get("adopted") and not rel.get("attempts") and not rel.get("recombined") and not rel.get("rebased"):
                 # Only a release the conveyor did not run itself (e.g. an executor deployed and returned the card to
                 # ready): after a conveyor attempt, the release run's own record decides.
                 actions.append({"type": "adopt_release", "task_id": t["id"], "candidate": cand, "key": key, "proof": proof,
@@ -1277,6 +1674,16 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     state.data["decider_released"] = fake_released
 
     # Released without passing probes -> gate our own cards; only report the others.
+    bad_releases: set = set()
+    news_since = None
+    if news_on(cfg):
+        # News became part of done at this moment: only releases after it owe a catch-up (no flood of old releases).
+        news_since = parse_ts(state.data.get("news_since"))
+        if news_since is None:
+            state.data["news_since"] = iso(now_)
+            news_since = now_
+    else:
+        state.data.pop("news_since", None)
     for t in tasks:
         if t["status"] not in {"released", "done"}:
             continue
@@ -1299,6 +1706,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             missing = []
         observed_release = seen.get(t["id"], {}).get("prev_status") in {"open", "in_progress", "ready", "hold", "not_verified"}
         ours = t["id"] in state.data["dispatched"] or any(k.startswith(f"{t['id']}:") for k in state.data["probes"])
+        if required and missing and (observed_release or ours):
+            bad_releases.add(t["id"])
         if required and missing and observed_release:
             key = f"gate:{t['id']}:{rc or 'none'}"
             if key in state.data["returns"]:
@@ -1310,11 +1719,18 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             else:
                 violations.append(f"{t['id']}: {t['status']} без PASS проб ({', '.join(missing)}) — карточка вне конвейера, статус не меняю")
         # News after release.
-        if t["status"] == "released" and cfg.news.get("enabled", True) and not t.get("news") and t["id"] not in state.data["news"] \
-                and observed_release:
-            if not required or not missing:
-                actions.append({"type": "news", "task_id": t["id"], "candidate": cand, "why": "выпуск без новости"})
+        if cfg.news.get("mode") == "draft":
+            if t["status"] == "released" and cfg.news.get("enabled", True) and not t.get("news") and t["id"] not in state.data["news"] \
+                    and observed_release:
+                if not required or not missing:
+                    actions.append({"type": "news", "task_id": t["id"], "candidate": cand, "why": "выпуск без новости"})
+        elif news_on(cfg) and (not required or not missing):
+            news_gate(cfg, state, t, by_id, seen.get(t["id"], {}), observed_release or ours, news_since, now_,
+                      actions, violations, news_counts, news_due)
 
+    if news_on(cfg) and news_counts["skips"] > int(cfg.news["skip_limit"]):
+        violations.append(f"news_skip за 24 ч: {news_counts['skips']} при лимите news.skip_limit {cfg.news['skip_limit']} — "
+                          "проверьте, что изменения действительно не видны пользователям")
     # Redispatch within the WIP slot: our in_progress cards with no live executor (bounded by executor_retries).
     running_exec = [r for r in state.data["runs"].values() if r.get("role") == "executor" and r.get("status") == "running"]
     exec_budget = max(0, lim_ip - len(running_exec))
@@ -1492,6 +1908,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         if t["status"] not in {"released", "done"} or (t["status"] == "released" and t["id"] in fake_released):
             continue
         raw_at = str(t.get("released_at") or "").strip()
+        if news_text_card(cfg, t) or (not raw_at and str(t.get("news_for") or "").strip()):
+            continue  # a catch-up news text (no code shipped): not a release in throughput or pace
         at = parse_ts(raw_at) if raw_at else parse_ts(t.get("updated_at"))
         if at is None or at > now_ + timedelta(hours=1):
             released_unparsed += 1
@@ -1633,11 +2051,13 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         "released_1h": released_1h, "target": target, "andon_pace": andon_pace,
         "owner_asks": owner_asks, "escalated": escalated_n, "decider": decider_why or "запуск",
         "release_mode": release_mode,
+        "news_mode": cfg.news.get("mode") if cfg.news.get("enabled") else "выключены",
+        "news_missing": news_counts["missing"], "news_publishing": news_counts["publishing"], "news_skips_24h": news_counts["skips"],
         "pace": ("выключен" if target <= 0 else "разогрев: технолог работает меньше часа" if not pace_on
                  else f"{released_1h} за час при цели {target:g}"),
     }
     return Assessment(tasks, in_progress, ready, holds, holds_unparked, deferred, queue, asks, violations, actions,
-                      probes_by_task, fails, metrics, ask_groups, awaiting, proposed)
+                      probes_by_task, fails, metrics, ask_groups, awaiting, proposed, bad_releases, news_due)
 
 
 def planner_gate(cfg: Config, state: State, now_: datetime, idle_for: timedelta | None, dispatchable: list,
@@ -1704,7 +2124,8 @@ def decider_gate(cfg: Config, state: State, now_: datetime, decide_ids: list, ac
 
 def card_block(t: dict) -> str:
     keep = ("id", "title", "status", "priority", "workstream", "criterion", "tags", "owner", "due", "candidate", "result",
-            "blocker", "blocker_owner", "hold_resolution", "hold_verdict", "next", "evidence", "version")
+            "blocker", "blocker_owner", "hold_resolution", "hold_verdict", "next", "evidence", "version",
+            "base", "news_title", "news_path", "news_text", "news_skip", "news_for")
     slim = {}
     for k in keep:
         v = t.get(k)
@@ -1744,12 +2165,40 @@ def release_line(cfg: Config) -> str:
             "(путь квитанции выпуска).\n")
 
 
-def brief_executor(cfg: Config, t: dict, actor: str) -> str:
+def news_step(cfg: Config, t: dict) -> str:
+    """Executor step 3a (news.mode in_release / after_release): the news is part of the change, or a reason it is not."""
+    if not news_on(cfg):
+        return ""
+    tid = t["id"]
+    feed = cfg.news.get("feed_path") or "ленту новостей проекта (где она — по стандарту и README)"
+    template = clip(cfg.news.get("template") or NEWS_TEMPLATE, 900)
+    forcard = (f" Эта карточка — новость о выпуске {t['news_for']}: запись в ленте и есть её изменение, news_skip здесь недопустим."
+               if t.get("news_for") else "")
+    if t.get("news_for") and cfg.news["mode"] == "after_release":
+        forcard = (f" Эта карточка — только текст новости о выпуске {t['news_for']}: код не меняй, news_skip недопустим; в "
+                   "candidate запиши рабочую версию (основу выше) одним идентификатором.")
+    if cfg.news["mode"] == "in_release":
+        how = (f"добавь запись новости в ленту {feed} в той же версии (candidate), по шаблону ниже и стандарту проекта. "
+               f"Запиши в карточку news_title (заголовок записи, до {NEWS_TITLE_CHARS} знаков), news_path (файл ленты с записью) и "
+               f"news_text (текст, до {NEWS_TEXT_CHARS} знаков).")
+    else:
+        how = (f"напиши текст новости в outputs/lean/{tid}/news.md по шаблону ниже и стандарту проекта; запиши в карточку "
+               f"news_title (до {NEWS_TITLE_CHARS} знаков), news_path \"outputs/lean/{tid}/news.md\" и news_text (до {NEWS_TEXT_CHARS} знаков). "
+               "Опубликует её выпуск.")
+    return f"""3a. Новость — часть изменения: {how} В записи нет значений момента выпуска (дата выпуска, номер версии, время публикации): если лента требует дату, ставь дату изменения. Если изменение не видно пользователям (рефакторинг, инфраструктура, тесты), вместо новости запиши news_skip с причиной (до {NEWS_SKIP_CHARS} знаков); пробы проверят это утверждение. Выдуманная новость — брак.{forcard}
+{template}
+"""
+
+
+def brief_executor(cfg: Config, t: dict, actor: str, base: dict | None = None) -> str:
     return f"""# Задание конвейера · исполнитель · карточка {t['id']}
 Проект {cfg.name}, корень {cfg.root}. Ты одноразовый исполнитель одной карточки. Когда карточка переведена в ready или hold, работа закончена: завершись.
 
 ## Карточка
 {card_block(t)}
+
+## Основа
+{base_line(base)} Начинай от неё: ветка, сборка или образ поверх рабочей версии. Начал от другой точки — запиши причину в lean_note. Версию, от которой начал, запиши в поле base карточки.
 
 ## Время
 Лимит запуска {cfg.limits['max_minutes']} мин. Если {cfg.limits['stall_minutes']} мин нет ни записи на доску, ни вывода, запуск снимается. Записывай промежуточный итог в поле timing карточки при долгих шагах.
@@ -1758,7 +2207,7 @@ def brief_executor(cfg: Config, t: dict, actor: str) -> str:
 1. Прочитай критерий карточки и её доказательства (только их). Сформулируй в одном абзаце, что изменится для пользователя и как это проверить на конкретном примере.
 2. Сделай изменение в коде/данных проекта по правилам репозитория (AGENTS.md проекта). Собери точную версию: коммит, образ или сборку. Это поле candidate.
 3. Проверь сам затронутый сценарий на точной версии и сохрани квитанцию с кодом выхода в outputs/lean/{t['id']}/.
-4. Запиши на доску: status "ready", candidate, result (что сделано и как проверено), evidence (пути квитанций), next (что проверить пробам). Независимые пробы UI и бэкенда запустит конвейер, не ты.
+{news_step(cfg, t)}4. Запиши на доску: status "ready", candidate, base, result (что сделано и как проверено), evidence (пути квитанций), next (что проверить пробам). Независимые пробы UI и бэкенда запустит конвейер, не ты.
 5. Если части работы не хватает факта или решения человека — сначала выпусти то, что можно сделать и проверить без него (ready с candidate), а недостающее опиши в next и blocker как следующий шаг. hold только если без человека нельзя сделать ничего полезного: blocker (чего не хватает), blocker_owner (кто снимает), due (срок). Не придумывай обходную работу и не выдавай догадку за факт.
 {release_line(cfg)}
 {authorizations_block(cfg)}
@@ -1774,6 +2223,29 @@ def probe_audit_id(kind: str, task_id: str, candidate: str) -> str:
     return f"probe-{kind}-{task_id}-v{suffix}"[:96]
 
 
+def probe_news_section(cfg: Config, t: dict, kind: str, candidate: str) -> str:
+    """The probe's "Новость" section (news.mode in_release / after_release): the news is checked like the change."""
+    if not news_on(cfg):
+        return ""
+    if str(t.get("news_skip") or "").strip() and not str(t.get("news_title") or "").strip():
+        return (f"\n## Новость\nИсполнитель заявил, что новость не нужна (news_skip: «{clip(t['news_skip'], NEWS_SKIP_CHARS)}»). "
+                "Проверь утверждение: если изменение видно пользователям (экран, данные, поведение, API для клиентов), "
+                "вердикт FAIL с текстом «нужна новость» в result.\n")
+    title = clip(t.get("news_title") or "", NEWS_TITLE_CHARS)
+    where = t.get("news_path") or cfg.news.get("feed_path") or "лента проекта"
+    if cfg.news["mode"] == "in_release":
+        what = {"ui": ("если проект показывает ленту в интерфейсе (лента новостей, страница «что нового», changelog на "
+                       "сайте) — запись видна там и выглядит, как требует стандарт проекта; если интерфейса ленты нет "
+                       "(CHANGELOG.md, файл в репозитории) — эту часть отметь в result как «новость: N/A, ленты в "
+                       "интерфейсе нет» и вердикт по новости не ставь, запись проверяет проба API"),
+                "api": "файл ленты или её точка входа (API, RSS, собранный файл) на этой версии содержит запись"}[kind]
+        return (f"\n## Новость\nНа версии {candidate} запись «{title}» есть в {where}: {what}. Запись соответствует "
+                "изменению, без ложных утверждений и без значений момента выпуска. Записи нет или она сломана там, где ты "
+                "её проверяешь, — вердикт FAIL по новости.\n")
+    return (f"\n## Новость\nПрочитай текст новости {where} («{title}»): он соответствует изменению и не содержит ложных "
+            "утверждений. Нет текста или он врёт — вердикт FAIL по новости.\n")
+
+
 def brief_probe(cfg: Config, t: dict, kind: str, candidate: str, audit_id: str, actor: str) -> str:
     command = cfg.probes.get(kind) or ""
     what = {"ui": "пользовательский интерфейс: открой реальный экран на точной версии и пройди сценарий критерия как пользователь, с сохранением и повторным открытием, где применимо",
@@ -1784,7 +2256,7 @@ def brief_probe(cfg: Config, t: dict, kind: str, candidate: str, audit_id: str, 
 {cmd}
 ## Карточка
 {card_block(t)}
-
+{probe_news_section(cfg, t, kind, candidate)}
 ## Что сделать
 1. Убедись, что проверяешь именно версию {candidate}. Если версия не та или недоступна, вердикт "НЕ ПРОВЕРЕНО" с точным условием.
 2. Пройди сценарий критерия и один контрпример (прежнее корректное поведение не сломано). Сохрани квитанцию (вывод, код выхода, скриншот) в outputs/lean/{t['id']}/probe-{kind}/.
@@ -1822,7 +2294,43 @@ def board_rules(cfg: Config) -> str:
             "Поля — строки (evidence и tags — списки строк). Лимиты: result и decision 600, blocker 500, next и escalation_reason 320 символов.")
 
 
-def brief_release(cfg: Config, t: dict, candidate: str, actor: str) -> str:
+def preflight_step(base: dict | None, n: str, train: bool = False) -> str:
+    """Release brief step: does the version to ship contain the production version (never erase a released change)."""
+    v = (base or {}).get("version")
+    what = "V" if train else "кандидат"
+    cards = "каждой выпускаемой карточке" if train else "карточке"
+    lead = (f"{n}. Основа: содержит ли {what} рабочую версию {v}?" if v else
+            f"{n}. Основа: конвейер её не знает — найди версию в рабочей среде по процедуре проекта (обозначим B); содержит ли {what} B?")
+    v = v or "B"
+    return (f"{lead} Проверь по стандарту проекта (предок коммита, слой образа, "
+            "состав сборки). Да — дальше. Нет, и пересборка поверх основы чистая (только механические конфликты, включая "
+            f"ленту новостей: сохрани записи всех карточек по приоритету) — собери V' поверх {v} и запиши {cards}: "
+            f"candidate \"V'\", release_candidate \"V'\", base \"{v}\", lean_note (из чего собрана), статус ready; "
+            "не выкатывай и завершись — конвейер прогонит пробы на V'. Нет, и конфликт в коде продукта требует человека — "
+            "hold: blocker (файлы и конфликтующее изменение), blocker_owner \"владелец\", due (ISO, через сутки).\n")
+
+
+def release_news_step(cfg: Config, n: str) -> str:
+    """Release brief step after a passed smoke check: the release carries the news (news.mode in_release / after_release)."""
+    if not news_on(cfg):
+        return ""
+    done = ("news_published_at (ISO сейчас, с зоной), news_url (адрес записи), news \"published <ISO>\"")
+    if cfg.news.get("publish_cmd"):
+        # Lean owns news_published_at whenever it has a publish command: the hook always runs after the release.
+        if cfg.news["mode"] == "in_release":
+            return (f"{n}. Новость выпускается внутри версии; после выпуска конвейер сам запустит команду публикации "
+                    "проекта и проверит ленту. Поля news_* не пиши; не видишь запись в рабочей среде — причина в lean_note.\n")
+        return f"{n}. Новости (news_path) опубликует конвейер командой проекта после выпуска: сам не публикуй, поля news_* не пиши.\n"
+    only = ("Карточка с news_for — только новость (догоняющая): рабочую среду не переключай и не пересобирай, только "
+            "опубликуй текст и отметь выпуск, как ниже. ")
+    if cfg.news["mode"] == "in_release":
+        return (f"{n}. Новость выпускается внутри версии: у каждой выпущенной карточки с news_title проверь, что запись видна "
+                f"в рабочей среде (лента, страница), и запиши {done}. Не видна — запиши причину в lean_note; поля news_* не пиши.\n")
+    return (f"{n}. {only}Опубликуй новость каждой выпущенной карточки с news_title (текст — news_path) по процедуре публикации "
+            f"проекта (стандарт), проверь, что она видна, и запиши {done}. Не вышло — причина в lean_note, поля news_* не пиши.\n")
+
+
+def brief_release(cfg: Config, t: dict, candidate: str, actor: str, base: dict | None = None) -> str:
     """Brief for a one-off release run (release.mode = "executor"): window first, then switch, smoke, rollback."""
     tid = t["id"]
     window = cfg.release.get("windows_note") or "В конфигурации окна не заданы: окна и запреты ищи в стандарте и постоянных решениях проекта."
@@ -1832,15 +2340,18 @@ def brief_release(cfg: Config, t: dict, candidate: str, actor: str) -> str:
 ## Карточка
 {card_block(t)}
 
+## Основа
+{base_line(base)}
+
 ## Окно выпуска
 {window}
 
 ## Что сделать
 1. Найди процедуру выпуска проекта (стандарт, AGENTS.md, README, скрипты выпуска) и постоянные решения ниже.
 2. Сначала окно: если выпуск сейчас не разрешён, запиши в карточку release_not_before (ISO 8601 с зоной, ближайшее разрешённое время) и lean_note с причиной, статус не меняй и завершись.
-3. Иначе подготовь откат (как вернуть текущую рабочую версию), переключи рабочую среду на {candidate}, выполни дымовую проверку сценария карточки. Квитанции с кодом выхода — в outputs/lean/{tid}/release/.
+{preflight_step(base, "2a")}3. Иначе подготовь откат (как вернуть текущую рабочую версию), переключи рабочую среду на {candidate}, выполни дымовую проверку сценария карточки. Квитанции с кодом выхода — в outputs/lean/{tid}/release/.
 4. Дымовая проверка прошла: status "released", released_at (ISO сейчас, с зоной), release_candidate "{candidate}", release_evidence (путь квитанции). Поле candidate не меняй.
-5. Не прошла: откати на прежнюю версию, убедись, что откат работает, и переведи карточку в hold: blocker (что сломалось, что откатано, путь квитанции), blocker_owner "владелец", due (ISO, через сутки). Поля released_at и release_evidence не пиши: они означают успешный выпуск.
+{release_news_step(cfg, "4a")}5. Не прошла: откати на прежнюю версию, убедись, что откат работает, и переведи карточку в hold: blocker (что сломалось, что откатано, путь квитанции), blocker_owner "владелец", due (ISO, через сутки). Поля released_at и release_evidence не пиши: они означают успешный выпуск.
 6. Выпуск требует того, что решает только владелец ({"; ".join(ESCALATE_ONLY)}) — не выпускай: hold с blocker_owner "владелец" и blocker с причиной.
 
 {authorizations_block(cfg)}
@@ -1852,7 +2363,7 @@ def brief_release(cfg: Config, t: dict, candidate: str, actor: str) -> str:
 """
 
 
-def brief_release_batch(cfg: Config, cards: list, probes: dict, actor: str) -> str:
+def brief_release_batch(cfg: Config, cards: list, probes: dict, actor: str, base: dict | None = None) -> str:
     """Brief for a release train (release.batch > 1, mode executor): one release version for up to N checked cards.
     ``cards`` = [(card, candidate)] in priority order; ``probes`` = Assessment.probes_by_task (the PASS audit ids are
     listed per card). The run ships only a version every shipped card has PASS probes for; a new combined version is
@@ -1866,14 +2377,19 @@ def brief_release_batch(cfg: Config, cards: list, probes: dict, actor: str) -> s
     for t, cand in cards:
         have = probes.get(t["id"], {}).get(cand, {})
         ids = ", ".join(str(have[k].get("id") or k) for k in required if k in have) or "—"
+        news = (f"\nновость: {clip(t['news_title'], NEWS_TITLE_CHARS)}" if str(t.get("news_title") or "").strip() else
+                f"\nновость не нужна: {clip(t['news_skip'], 120)}" if str(t.get("news_skip") or "").strip() else "")
         rows.append(f"### {t['id']} · {clip(t.get('title', ''), 120)}\ncandidate: {cand} · пробы PASS: {ids}\n"
-                    f"критерий: {clip(t.get('criterion') or t.get('next') or t.get('title'), 320)}")
+                    f"критерий: {clip(t.get('criterion') or t.get('next') or t.get('title'), 320)}" + (news if news_on(cfg) else ""))
     ids = ", ".join(t["id"] for t, _ in cards)
     return f"""# Задание конвейера · выпуск · пачка из {len(cards)} · карточка {first} · карточки {ids}
 Проект {cfg.name}, корень {cfg.root}. У каждой карточки ниже все обязательные пробы ({", ".join(required)}) прошли на её версии candidate. Ты одноразовый выпускающий пачки: выпусти одну версию, в которой ровно изменения этих карточек, по процедуре выпуска проекта и завершись. Карточки вне пачки не трогай, код не меняй (сборка версии выпуска из готовых изменений — только если её требует стандарт).
 
 ## Карточки пачки (по приоритету)
 {chr(10).join(rows)}
+
+## Основа
+{base_line(base)}{" Версия V обязана содержать все записи новостей выпускаемых карточек." if news_on(cfg) and cfg.news["mode"] == "in_release" else ""}
 
 ## Окно выпуска
 {window}
@@ -1884,12 +2400,12 @@ def brief_release_batch(cfg: Config, cards: list, probes: dict, actor: str) -> s
 3. Выбери версию выпуска V и карточки, которые она выпускает:
    а) версии — коммиты одной истории, и самая новая содержит остальные (они её предки): посмотри журнал между версией в рабочей среде (последний выпуск) и самой новой. Там только изменения карточек пачки — V = самая новая, выпускаются все;
    б) в этом журнале есть изменения карточек вне пачки без PASS проб или изменения без карточки: выпусти только карточки, чьи изменения входят чисто (V — самая новая из их версий без постороннего), или одну карточку на её версии; остальным — короткий lean_note с причиной, статус и поля не трогай;
-   в) версии независимы (разные ветки, образы, артефакты): собери V по стандарту проекта (слияние или сборка) из версий выпускаемых карточек.
-4. Выпускать можно только версию, на которой у каждой выпускаемой карточки есть PASS проб: V равна её candidate или (случай а) V — candidate другой карточки пачки с PASS, и изменение этой карточки в V входит.
+   в) версии независимы (разные ветки, образы, артефакты): собери V по стандарту проекта (слияние или сборка) из версий выпускаемых карточек. Конфликт в ленте новостей — механический: сохрани записи всех карточек по приоритету; hold только при конфликте в коде продукта.
+{preflight_step(base, "3a", train=True)}4. Выпускать можно только версию, на которой у каждой выпускаемой карточки есть PASS проб: V равна её candidate или (случай а) V — candidate другой карточки пачки с PASS, и изменение этой карточки в V входит.
 5. V не совпадает ни с одной candidate пачки — это новая версия, её никто не проверял: не выкатывай. Каждой карточке, которую выпустишь в V: candidate "V", release_candidate "V", lean_note (из каких версий собрана V), статус ready. released_at, release_evidence и release_receipt не пиши. Конвейер проверит V пробами и снова отдаст пачку на выпуск. Завершись.
 6. Иначе подготовь откат (как вернуть текущую рабочую версию), переключи рабочую среду на V, выполни дымовую проверку сценариев всех выпускаемых карточек. Квитанции с кодом выхода — в outputs/lean/{first}/release/.
 7. Дымовая проверка прошла: каждой выпущенной карточке status "released", released_at (ISO сейчас, с зоной), release_candidate "V", release_evidence (путь квитанции). Поле candidate не меняй. Невыпущенные карточки остаются ready.
-8. Не прошла: откати на прежнюю версию, убедись, что откат работает, и переведи выпускавшиеся карточки в hold: blocker (что сломалось, что откатано, путь квитанции), blocker_owner "владелец", due (ISO, через сутки). Поля released_at и release_evidence не пиши: они означают успешный выпуск.
+{release_news_step(cfg, "7a")}8. Не прошла: откати на прежнюю версию, убедись, что откат работает, и переведи выпускавшиеся карточки в hold: blocker (что сломалось, что откатано, путь квитанции), blocker_owner "владелец", due (ISO, через сутки). Поля released_at и release_evidence не пиши: они означают успешный выпуск.
 9. Выпуск требует того, что решает только владелец ({"; ".join(ESCALATE_ONLY)}) — не выпускай: hold с blocker_owner "владелец" и blocker с причиной.
 
 {authorizations_block(cfg)}
@@ -1901,12 +2417,13 @@ def brief_release_batch(cfg: Config, cards: list, probes: dict, actor: str) -> s
 """
 
 
-def brief_release_cmd(cfg: Config, t: dict, candidate: str) -> str:
+def brief_release_cmd(cfg: Config, t: dict, candidate: str, base: dict | None = None) -> str:
     """Record of a release by the project's command (release.mode = "cmd"): the command reads LEAN_* variables."""
+    base_version = (base or {}).get("version") or ""
     return f"""# Задание конвейера · выпуск командой · карточка {t['id']} · версия {candidate}
 Команда выпуска проекта: {cfg.release['cmd']}
-Окружение: LEAN_TASK_ID={t['id']} LEAN_CANDIDATE={candidate} LEAN_PROJECT_ROOT={cfg.root} LEAN_BOARD_URL={cfg.url}
-Код 0 — конвейер переведёт карточку в released; иначе — hold владельцу с хвостом журнала.
+Окружение: LEAN_TASK_ID={t['id']} LEAN_CANDIDATE={candidate} LEAN_BASE={base_version} LEAN_PROJECT_ROOT={cfg.root} LEAN_BOARD_URL={cfg.url}
+Код 0 — конвейер переведёт карточку в released; {RELEASE_DEFER_CODE} — окно закрыто, повтор позже; {RELEASE_BASE_CODE} — кандидат не содержит основу (LEAN_BASE): карточка вернётся исполнителю; иначе — hold владельцу с хвостом журнала.
 """
 
 
@@ -2455,6 +2972,10 @@ def finished_status(r: dict) -> tuple[str, str]:
     if r.get("role") == "release":
         if effect.startswith("выпущено на другой"):
             return "⚠", "выпущено не на той версии"
+        if effect.startswith("пересобрано"):
+            return ("⚠" if r.get("violation") else "✓"), "пересобрано на основе, на пробы"
+        if effect.startswith("кандидат без основы") or effect.startswith("версия сменена"):
+            return ("⚠" if r.get("violation") else "✓"), clip(effect, 120)
         if effect.startswith("выпущено"):
             return "✓", "выпущено"
         if effect.startswith("отложено"):
@@ -2859,6 +3380,19 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
     return current
 
 
+def note_rebase(state: State, tid: str, base: str) -> int:
+    """Count one rebuild (or base return) of card ``tid`` on production version ``base``; the counter resets when the
+    base moves (a busy line moves production on every release). Returns the count on this base."""
+    rb = state.data.setdefault("rebased", {})
+    cur = rb.get(tid) if isinstance(rb.get(tid), dict) else {}
+    if cur.get("base") != base:
+        cur = {"base": base, "n": 0}
+    cur["n"] = int(cur.get("n", 0)) + 1
+    cur["at"] = iso()
+    rb[tid] = cur
+    return cur["n"]
+
+
 def release_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, data: dict, out: str) -> str:
     """Judge a finished release run by the fresh board. Executor mode: "выпущено" / "отложено до HH:MM" /
     "откат, удержание" / "ничего не записано" (the last two are failures: r["violation"]; repeated nothing-written
@@ -2912,6 +3446,26 @@ def release_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
                 rel.update({"failures": int(rel.get("failures", 0)) + 1, "exhausted": True})
                 r["violation"] = f"{tid}: команда выпуска {cand} прошла, но статус released не записан: {clip(error, 120)}"
                 return f"команда выпуска прошла, статус не записан ({clip(error, 80)})"
+        if rc == RELEASE_BASE_CODE and t.get("status") == "ready" and str(t.get("candidate") or "").strip() == cand:
+            # The candidate lacks production: a command cannot rebuild, so an executor rebuilds on the base (bounded).
+            run_base = str(r.get("base") or "")
+            n = note_rebase(state, tid, run_base)
+            if n > RELEASE_RECOMBINE_LIMIT:
+                rel.update({"failures": int(rel.get("failures", 0)) + 1, "exhausted": True})
+                r["violation"] = f"{tid}: кандидат {cand} {n} раз без основы {run_base or '?'} — удержание у владельца"
+                return f"кандидат без основы {n} раз, удержание" + hold(
+                    f"Конвейер: команда выпуска {n} раз ответила кодом {RELEASE_BASE_CODE}: кандидат {cand} не содержит рабочую "
+                    f"версию {run_base or '(неизвестна)'}; пересборка не сходится.", "release-base-hold")
+            if not act:
+                return f"кандидат без основы (код {RELEASE_BASE_CODE}) · наблюдение: возврат не записан"
+            try:
+                put({"status": "open", **stale_release_fields(t), "lean_note": clip(
+                    f"Конвейер: команда выпуска ответила кодом {RELEASE_BASE_CODE} — кандидат {cand} не содержит рабочую версию "
+                    f"{run_base or '(неизвестна)'}. Пересобери изменение поверх неё и верни карточку в ready.", 320)})
+                return f"кандидат без основы {run_base or '?'}, возврат исполнителю"
+            except LeanError as error:
+                state.event("error", what="release-base-return", task_id=tid, error=str(error))
+                return f"кандидат без основы, возврат не записан ({clip(error, 80)})"
         if rc == RELEASE_DEFER_CODE:  # "window closed": no failure, no hold; retried after release.defer_minutes
             until = now() + timedelta(minutes=int(cfg.release["defer_minutes"]))
             rel["deferred_until"] = iso(until)
@@ -2947,6 +3501,27 @@ def release_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
     if status == "hold":
         r["violation"] = f"{tid}: выпуск {cand} откатан, удержание у {addressee_text(t.get('blocker_owner')) or 'владельца'}"
         return "откат, удержание"
+    cur = str(t.get("candidate") or "").strip()
+    if status == "ready" and cur and cur != cand:
+        # Release preflight: the candidate lacked production, the run rebuilt it on the base: re-probe, not a failure.
+        run_base, card_base = norm_candidate(str(r.get("base") or "")), norm_candidate(str(t.get("base") or ""))
+        state.data["releases"].setdefault(f"{tid}:{cur}", {})["rebased"] = iso()  # never adopted as released
+        # Every return on a new version counts per card and base (unknown or mismatched base included): bounded.
+        n = note_rebase(state, tid, run_base or card_base)
+        if run_base and card_base == run_base:
+            effect = f"пересобрано на основе ({cur})"
+        else:
+            r["violation"] = (f"{tid}: выпуск {cand} сменил версию на {cur}, а base карточки «{card_base or '—'}» не равна основе "
+                              f"выпуска «{run_base or '—'}» — пробы на новой версии")
+            effect = f"версия сменена без основы ({cur})"
+        if n > RELEASE_RECOMBINE_LIMIT:
+            state.data["releases"][f"{tid}:{cur}"].update({"exhausted": True, "failures": n,
+                                                          "why": f"{n} раз пересобрано на основе {run_base or '?'}"})
+            r["violation"] = f"{tid}: {n} раз пересобрано на основе {run_base or '?'} — удержание у владельца"
+            effect += " · удержание у владельца" + hold(
+                f"Конвейер: выпуск {n} раз пересобирал карточку на рабочей версии {run_base or '(неизвестна)'} (последняя {cur}) вместо выпуска.",
+                "release-rebase-hold")
+        return effect
     rel["failures"] = int(rel.get("failures", 0)) + 1
     retries = int(cfg.limits["executor_retries"])
     r["violation"] = f"{tid}: выпуск {cand} завершился, ничего не записав (попытка {rel['failures']} из {retries + 1})"
@@ -3268,7 +3843,8 @@ def planner_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
 
 # ───────────────────────────── actions ───────────────────────────────
 
-STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate"}
+STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate",
+                  "fix_news", "news_catchup"}
 RELEASE_FIELDS = ("released_at", "release_evidence", "release_receipt", "release_not_before", "release_candidate", "released_candidate")
 
 
@@ -3300,6 +3876,7 @@ def note_failed_start(state: State, failures_key: str) -> None:
 
 def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) -> list[str]:
     done = []
+    base = state.data.get("base") if isinstance(state.data.get("base"), dict) else {}
     by_id = {t["id"]: t for t in data.get("tasks", [])}
     touched: set = set()
     for act in a.actions:
@@ -3313,7 +3890,8 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
         enforce = cfg.enforced({"dispatch": "dispatch", "redispatch": "dispatch", "probe": "probe", "return": "return",
                                 "gate": "gate", "park": "park", "unpark": "park", "news": "news", "kill": "dispatch",
                                 "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "fix_candidate": "return", "plan": "plan",
-                                "release": "release", "adopt_release": "release", "decide": "decide"}.get(kind, kind))
+                                "release": "release", "adopt_release": "release", "decide": "decide",
+                                "fix_news": "news", "news_catchup": "news", "news_link": "news"}.get(kind, kind))
         if not enforce:
             done.append("наблюдение · " + label)
             continue
@@ -3360,7 +3938,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 rec = board.write("task", tid, fields, t["version"])
                 fresh_task = {**t, **fields, "version": (rec.get("record") or {}).get("version", t["version"] + 1)}
                 try:
-                    spawn(cfg, state, "executor", fresh_task, brief_executor(cfg, fresh_task, cfg.actor + "-executor"),
+                    spawn(cfg, state, "executor", fresh_task, brief_executor(cfg, fresh_task, cfg.actor + "-executor", base),
                           version_at=fresh_task.get("version"))
                 except LeanError as error:
                     board.write("task", tid, {"status": "open", "lean_note": clip(f"Конвейер не смог запустить исполнителя: {error}", 320)},
@@ -3377,19 +3955,45 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                         pass
             elif kind == "redispatch" and t:
                 state.data["dispatched"][tid]["needs_retry"] = False
-                spawn(cfg, state, "executor", t, brief_executor(cfg, t, cfg.actor + "-executor"), version_at=t.get("version"))
+                spawn(cfg, state, "executor", t, brief_executor(cfg, t, cfg.actor + "-executor", base), version_at=t.get("version"))
                 state.save()
             elif kind == "news" and t:
                 spawn(cfg, state, "news", t, brief_news(cfg, t, cfg.actor + "-news"))
                 state.data["news"][tid] = iso()
             elif kind == "probe_blocked" and t:
-                board.write("task", tid, {"status": "hold", "blocker": clip("Конвейер: " + act["why"] + ". Нужно решение: уточнить команду пробы, версию или снять карточку.", 500),
+                board.write("task", tid, {"status": "hold", "blocker": clip(act.get("blocker") or ("Конвейер: " + act["why"] + ". Нужно решение: уточнить команду пробы, версию или снять карточку."), 500),
                                           "blocker_owner": "владелец", "due": iso(now() + timedelta(days=1)), "hold_resolution": "mixed"}, t["version"])
                 state.data["returns"][act["key"]] = iso()
             elif kind == "fix_candidate" and t:
                 board.write("task", tid, {"status": "open", "lean_note": "Конвейер: в поле candidate нужна точная версия одним идентификатором (коммит, образ или «коммит/образ»), без подписей. Исправь поле и верни карточку в ready; повторная сборка не нужна, если версия уже есть.",
                                           **stale_release_fields(t)}, t["version"])
                 state.data["returns"][act["key"]] = iso()
+            elif kind == "fix_news" and t:
+                how = ("запись новости в ленте в той же версии" if cfg.news["mode"] == "in_release" else "текст новости")
+                board.write("task", tid, {"status": "open", "lean_note": clip(
+                    f"Конвейер: новость — часть готовности. Добавь {how} и поля news_title, news_path, news_text — или news_skip "
+                    "с причиной, если изменение не видно пользователям. Затем верни карточку в ready.", 320),
+                    **stale_release_fields(t)}, t["version"])
+                state.data["returns"][act["key"]] = iso()
+            elif kind == "news_catchup" and t:
+                nid = news_card_id(tid)
+                rec = {"card": nid, "at": iso()}
+                if board.task(nid) is not None:  # create-only: an existing news card (already in work) is never reset
+                    rec["existing"] = True
+                    state.event("news_catchup", task_id=tid, card=nid, existing=True)
+                else:
+                    board.write("task", nid, news_catchup_fields(cfg, t), 0)
+                state.data["news_catchup"][tid] = rec
+            elif kind == "news_link" and t:
+                src = next((x for x in data.get("tasks", []) if x.get("id") == act["source"]), {})
+                at = str(src.get("news_published_at") or src.get("released_at") or "").strip() or iso()
+                fields = {"news_published_at": at, "news": clip(f"published {at[:16]} ({act['source']})", 120)}
+                if str(src.get("news_url") or "").strip():
+                    fields["news_url"] = str(src["news_url"])
+                if str(src.get("news_title") or "").strip() and not str(t.get("news_title") or "").strip():
+                    fields["news_title"] = clip(src["news_title"], NEWS_TITLE_CHARS)
+                board.write("task", tid, fields, t["version"])
+                state.data["news_catchup"].setdefault(tid, {"card": act["source"]})["linked"] = iso()
             elif kind == "reopen" and t:
                 board.write("task", tid, {"status": "open", "hold_resolution": "", "lean_note": "Конвейер: удержание на исполнителе возвращено в очередь как незавершённая работа.",
                                           **stale_release_fields(t)}, t["version"])
@@ -3423,11 +4027,11 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                         raise LeanError("карточка пачки исчезла с доски до запуска выпуска")
                     try:
                         brief = brief_release_batch(cfg, [(by_id[c["task_id"]], c["candidate"]) for c in cards], a.probes_by_task,
-                                                    cfg.actor + "-release")
+                                                    cfg.actor + "-release", base)
                     except Exception as error:  # noqa: BLE001 - an odd card must not abort the tick before the notes
                         raise LeanError(f"бриф выпуска пачки не собран: {type(error).__name__}: {error}")
                     spawn(cfg, state, "release", t, brief, candidate=act["candidate"], mode="executor", version_at=t.get("version"),
-                          cards=[{"task_id": c["task_id"], "candidate": c["candidate"], "version": by_id[c["task_id"]].get("version")}
+                          base=str(base.get("version") or ""), cards=[{"task_id": c["task_id"], "candidate": c["candidate"], "version": by_id[c["task_id"]].get("version")}
                                  for c in cards])
                 except LeanError:
                     for rel in rels:
@@ -3443,14 +4047,16 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 rel = state.data["releases"].setdefault(act["key"], {})
                 try:
                     if cfg.release["mode"] == "cmd":
-                        spawn(cfg, state, "release", t, brief_release_cmd(cfg, t, cand), candidate=cand, mode="cmd",
-                              version_at=t.get("version"), env_extra={"LEAN_TASK_ID": tid, "LEAN_CANDIDATE": cand})
+                        spawn(cfg, state, "release", t, brief_release_cmd(cfg, t, cand, base), candidate=cand, mode="cmd",
+                              version_at=t.get("version"), base=str(base.get("version") or ""),
+                              env_extra={"LEAN_TASK_ID": tid, "LEAN_CANDIDATE": cand, "LEAN_BASE": str(base.get("version") or "")})
                     else:
                         try:
-                            brief = brief_release(cfg, t, cand, cfg.actor + "-release")
+                            brief = brief_release(cfg, t, cand, cfg.actor + "-release", base)
                         except Exception as error:  # noqa: BLE001 - an odd card must not abort the tick before the notes
                             raise LeanError(f"бриф выпуска не собран: {type(error).__name__}: {error}")
-                        spawn(cfg, state, "release", t, brief, candidate=cand, mode="executor", version_at=t.get("version"))
+                        spawn(cfg, state, "release", t, brief, candidate=cand, mode="executor", version_at=t.get("version"),
+                              base=str(base.get("version") or ""))
                 except LeanError:
                     rel["failures"] = int(rel.get("failures", 0)) + 1  # bounded: past executor_retries the owner decides
                     rel["exhausted"] = rel["failures"] > int(cfg.limits["executor_retries"])
@@ -3493,9 +4099,27 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
     return done
 
 
-def publish_news(cfg: Config, state: State, board: Board, data: dict) -> None:
+def fetch_page(url: str) -> str:
+    """The text of the live feed page (news.verify_url), at most 4 MB. Raises on any failure (callers catch broadly)."""
+    req = Request(url, headers={"User-Agent": "claude-booster-lean-news-check", "Accept": "text/html,application/json,*/*"})
+    with urlopen(req, timeout=NEWS_VERIFY_TIMEOUT) as resp:
+        return resp.read(4 * 1024 * 1024).decode("utf-8", "replace")
+
+
+def news_norm(text: Any) -> str:
+    return re.sub(r"\s+", " ", html.unescape(str(text or ""))).strip().casefold()
+
+
+def news_visible(title: Any, page: str | None) -> bool:
+    """The page shows the news: its title's first 30 characters, case- and whitespace-insensitive (HTML entities decoded)."""
+    key = news_norm(title)[:30]
+    return bool(key) and page is not None and key in news_norm(page)
+
+
+def publish_news_draft(cfg: Config, state: State, board: Board, data: dict) -> None:
+    """Legacy news.mode = "draft": publish a released card's draft once with news.publish_cmd. Never raises."""
     cmd = cfg.news.get("publish_cmd")
-    if not cmd or not cfg.enforced("news"):
+    if not cmd:
         return
     for t in data.get("tasks", []):
         draft = t.get("news_draft")
@@ -3504,30 +4128,164 @@ def publish_news(cfg: Config, state: State, board: Board, data: dict) -> None:
         path = (cfg.root / draft)
         if not path.is_file():
             continue
-        env = {**os.environ, "LEAN_TASK_ID": t["id"], "LEAN_NEWS_DRAFT": str(path), "LEAN_CANDIDATE": str(t.get("candidate", ""))}
-        proc = subprocess.run(["/bin/sh", "-c", cmd], cwd=str(cfg.root), env=env, capture_output=True, text=True, timeout=600)
-        ok = proc.returncode == 0
+        env = {**os.environ, "LEAN_TASK_ID": t["id"], "LEAN_TASK_IDS": t["id"], "LEAN_NEWS_DRAFT": str(path),
+               "LEAN_NEWS_FILES": str(path), "LEAN_CANDIDATE": str(t.get("candidate", ""))}
+        rc, out, error = run_shell(cmd, cfg.root, env, NEWS_PUBLISH_TIMEOUT)
+        ok = rc == 0
         verify = cfg.news.get("verify_url")
         if ok and verify:
             try:
-                with urlopen(verify, timeout=30) as resp:
-                    page = resp.read().decode("utf-8", "replace")
-                title = path.read_text(encoding="utf-8").splitlines()[0].lstrip("# ").strip()[:60]
-                ok = title[:30] in page
-            except (URLError, OSError, IndexError):
+                lines = path.read_text(encoding="utf-8").splitlines()
+                ok = news_visible(lines[0].lstrip("# ").strip()[:60] if lines else "", fetch_page(verify))
+            except Exception:  # noqa: BLE001 - an unreadable feed is a failed check, never a crashed tick
                 ok = False
         try:
             board.write("task", t["id"], {"news": ("published " if ok else "publish-failed ") + iso()[:16]}, t["version"])
-        except LeanError as error:
-            state.event("error", what="news-mark", error=str(error))
-        state.event("news", task_id=t["id"], ok=ok, rc=proc.returncode, tail=clip(proc.stdout[-200:] + proc.stderr[-200:], 300))
+        except LeanError as err:
+            state.event("error", what="news-mark", error=str(err))
+        state.event("news", task_id=t["id"], ok=ok, rc=rc, tail=clip(out[-200:] + error, 300))
+
+
+def publish_news(cfg: Config, state: State, board: Board, data: dict, a: Assessment | None = None) -> None:
+    """Lean's own publish step for released cards whose news is due (Assessment.news_due: news_title, no
+    news_published_at, news.publish_cmd or news.verify_url set). At most one publish_cmd call per tick for every due
+    card together (a release train publishes once: LEAN_TASK_IDS, LEAN_NEWS_FILES), then one fetch of verify_url.
+    A card is published when the command exited 0 (once: a later retry only re-verifies, so a post is never repeated)
+    and the page shows its title. Failures (timeout, start error, non-zero exit, unreadable feed, title absent) count in
+    state["news_publish"][id] = {tries, last_error, at, fp, cfg}; retries back off 1, 5, 15 min; at news.verify_tries the
+    card is exhausted (violation in assess, news "publish-failed …") until its news (news_fp) or the publish setup
+    (news_publish_digest) changes — then a fresh round re-verifies, and re-posts only what was never sent. With
+    verify_url a title already visible wins over a command error (a batch that posted some cards and then failed never
+    re-posts them), and a retry checks the page before calling the command again. Without verify_url the command must
+    be all-or-nothing or idempotent per LEAN_TASK_IDS. Success writes news_published_at, news_url, news "published …";
+    a catch-up news card still in ready (news_only_card) is closed as done. Never raises out of tick."""
+    if not cfg.enforced("news") or not cfg.news.get("enabled"):
+        return
+    if cfg.news.get("mode") == "draft":
+        publish_news_draft(cfg, state, board, data)
+        return
+    if a is None or not a.news_due:
+        return
+    by_id = {t.get("id"): t for t in data.get("tasks", []) if isinstance(t, dict)}
+    pubs = state.data.setdefault("news_publish", {})
+    cmd, verify = str(cfg.news.get("publish_cmd") or ""), str(cfg.news.get("verify_url") or "")
+    digest = news_publish_digest(cfg)
+    now_ = now()
+    due = []
+    for tid in a.news_due:
+        t = by_id.get(tid)
+        if t is None:
+            continue
+        p = pubs.get(tid) if isinstance(pubs.get(tid), dict) else {}
+        if p.get("exhausted"):
+            if news_exhausted(cfg, p, t):
+                continue
+            p = {k: p[k] for k in ("sent",) if p.get(k)}  # news or setup changed: fresh round; a sent post stays sent
+        tries = int(p.get("tries", 0))
+        if tries and not p.get("published"):
+            wait = NEWS_BACKOFF_MINUTES[min(tries, len(NEWS_BACKOFF_MINUTES)) - 1]
+            last = parse_ts(p.get("at"))
+            if last is not None and now_ < last + timedelta(minutes=wait):
+                continue
+        due.append((t, p))
+    if not due:
+        return
+    page, page_error = None, ""
+
+    def read_feed() -> None:
+        nonlocal page, page_error
+        page, page_error = None, ""
+        try:
+            page = fetch_page(verify)
+        except Exception as error:  # noqa: BLE001 - http.client errors are not OSError; the tick must go on
+            page_error = f"лента {clip(verify, 60)} не читается: {type(error).__name__}: {clip(error, 80)}"
+
+    if verify and cmd and any(int(p.get("tries", 0)) and not p.get("sent") for _, p in due):
+        read_feed()  # a retry: what an earlier failed batch did post is visible and is not posted again
+        for t, p in due:
+            if not p.get("sent") and news_visible(t.get("news_title"), page):
+                p["sent"] = iso()
+    run = [(t, p) for t, p in due if cmd and not p.get("sent") and not p.get("published")]
+    cmd_error = ""
+    if run:
+        files = [str(cfg.root / str(t["news_path"])) if str(t.get("news_path") or "").strip() else "" for t, _ in run]
+        ids = [t["id"] for t, _ in run]
+        env = {**os.environ, "LEAN_TASK_ID": ids[0], "LEAN_TASK_IDS": " ".join(ids), "LEAN_NEWS_DRAFT": files[0],
+               "LEAN_NEWS_FILES": "\n".join(files), "LEAN_CANDIDATE": str(run[0][0].get("release_candidate") or run[0][0].get("candidate") or "")}
+        rc, out, cmd_error = run_shell(cmd, cfg.root, env, NEWS_PUBLISH_TIMEOUT)
+        if rc != 0 and not cmd_error:
+            cmd_error = f"код {rc}"
+        state.event("news", task_ids=ids, rc=rc, error=cmd_error, tail=clip(collapse(out[-300:]), 200))
+        if not cmd_error:
+            for _, p in run:
+                p["sent"] = iso()
+    if verify and (run or page is None) and any(not p.get("published") for _, p in due):
+        read_feed()
+    ran = {t["id"] for t, _ in run}
+    for t, p in due:
+        tid = t["id"]
+        error = ""
+        if not p.get("published"):
+            if tid in ran and cmd_error and verify and news_visible(t.get("news_title"), page):
+                p["sent"] = iso()  # the command failed after posting this card: visible on the feed, never re-posted
+            elif tid in ran and cmd_error:
+                error = f"команда публикации: {cmd_error}"
+            elif cmd and not p.get("sent"):
+                error = "команда публикации не запускалась"
+            elif verify:
+                error = page_error or ("" if news_visible(t.get("news_title"), page) else
+                                       f"в ленте нет «{clip(t.get('news_title'), 40)}»")
+        if error:
+            p.update({"tries": int(p.get("tries", 0)) + 1, "last_error": clip(error, 200), "at": iso(),
+                      "fp": news_fp(cfg, t), "cfg": digest})
+            pubs[tid] = p
+            if p["tries"] >= int(cfg.news["verify_tries"]):
+                p["exhausted"] = True
+                state.event("news", task_id=tid, ok=False, exhausted=True, error=p["last_error"])
+                try:
+                    board.write("task", tid, {"news": clip(f"publish-failed {iso()[:16]}: {p['last_error']}", 300)}, t.get("version"))
+                except LeanError as err:
+                    state.event("error", what="news-mark", task_id=tid, error=str(err))
+            continue
+        p["published"] = p.get("published") or iso()
+        pubs[tid] = p
+        fields = {"news_published_at": p["published"], "news": f"published {p['published'][:16]}"}
+        if verify:
+            fields["news_url"] = verify
+        if t.get("status") == "ready" and news_only_card(cfg, t):
+            fields["status"] = "done"  # a catch-up news card: publishing it is its whole release
+        try:
+            board.write("task", tid, fields, t.get("version"))
+            pubs[tid] = {"done": p["published"]}
+            state.event("news", task_id=tid, ok=True)
+        except LeanError as err:
+            state.event("error", what="news-published-mark", task_id=tid, error=str(err))  # retried next tick, not re-published
 
 
 # ───────────────────────────── notes ─────────────────────────────────
 
-def standing_lines(cfg: Config, a: Assessment) -> list[str]:
+def news_line(cfg: Config, a: Assessment) -> str:
+    """Status line of news as part of done ("" in draft or when news is off)."""
+    if not news_on(cfg):
+        return ""
+    m = a.metrics
+    skips = f"{m.get('news_skips_24h', 0)} news_skip за 24ч"
+    if m.get("news_skips_24h", 0) > int(cfg.news["skip_limit"]):
+        skips = f"⚠ {skips} (лимит {cfg.news['skip_limit']})"
+    return (f"новости ({cfg.news['mode']}): {m.get('news_missing', 0)} без новости, {m.get('news_publishing', 0)} в публикации, {skips}")
+
+
+def base_status(base: Any) -> str:
+    base = base if isinstance(base, dict) else {}
+    if not base.get("version"):
+        return "основа: неизвестна" + (f" (release.base_cmd: {clip(base['error'], 60)})" if base.get("error") else "")
+    return f"основа: {base['version']} ({base.get('source') or 'доска'})" + (" · base_cmd не сработала" if base.get("error") else "")
+
+
+def standing_lines(cfg: Config, a: Assessment, state: State | None = None) -> list[str]:
     """Standing facts shown every tick (release_ok itself is an action only once): cards waiting for the owner's
-    release decision, planner proposals in their grace window, the planner's state when it is enabled."""
+    release decision, planner proposals in their grace window, the planner's state when it is enabled, news as part
+    of done, the production base."""
     out = []
     now_ = now()
     if a.awaiting and cfg.release["mode"] == "owner":
@@ -3551,6 +4309,10 @@ def standing_lines(cfg: Config, a: Assessment) -> list[str]:
         out.append(f"предложено: {x['task_id']} стартует в {x['starts']}")
     if cfg.planner.get("enabled"):
         out.append(f"Планировщик: {a.metrics.get('planner')}")
+    if news_line(cfg, a):
+        out.append(news_line(cfg, a))
+    if state is not None and isinstance(state.data.get("base"), dict) and state.data["base"]:
+        out.append(base_status(state.data["base"]))
     return out
 
 
@@ -3562,7 +4324,7 @@ def write_notes(cfg: Config, state: State, board: Board, a: Assessment, done: li
     status_lines = [
         f"{mode} · {iso()[:16]}",
         f"В работе {m['in_progress']}/{cfg.limits['in_progress']} · проверка {m['ready']}/{cfg.limits['ready']} · очередь {m['queue']} · удержание {m['holds']} (ждут людей {m['holds_external']}, на себя {m['self_holds']}) · отложено {m['deferred']}",
-        *standing_lines(cfg, a),
+        *standing_lines(cfg, a, state),
         "Выпуски по доске: " + (f"1 ч — {m['released_1h']} (темп: {m['pace']}), " if m.get("target") else "")
         + f"24 ч — {m['released_24h']}, 7 дней — {m['released_7d']}"
         + (f" (дата выпуска не распознана: {m['released_unparsed']})" if m["released_unparsed"] else "")
@@ -3631,8 +4393,15 @@ def tick(cfg: Config, state: State, board: Board) -> Assessment:
     data = board.read()
     data = reap(cfg, state, board, data)
     a = assess(data, cfg, state)
+    try:  # the production version for this tick's briefs; a failing base_cmd falls back to the board
+        state.data["base"] = resolve_base(cfg, state, data, a.bad_releases)
+    except Exception as error:  # noqa: BLE001 - the base is advice to workers, never a reason to stop the line
+        state.event("error", what="base", error=f"{type(error).__name__}: {error}")
     done = apply(cfg, state, board, data, a)
-    publish_news(cfg, state, board, data)
+    try:
+        publish_news(cfg, state, board, data, a)
+    except Exception as error:  # noqa: BLE001 - a publish or feed failure must not stop the line
+        state.event("error", what="news", error=f"{type(error).__name__}: {error}")
     write_notes(cfg, state, board, a, done)
     beat = now()
     try:  # the health board is a display: an odd run record or file must not stop the line
@@ -3820,7 +4589,8 @@ def status(cfg: Config, as_json: bool) -> int:
         info["asks"] = [f"{q['task_id']} → {q['to']} до {q['due'] or '—'}: {q['need'][:80]}" for q in a.asks]
         info["awaiting_release"] = a.awaiting
         info["proposed"] = a.proposed
-        info["standing"] = standing_lines(cfg, a)
+        info["standing"] = standing_lines(cfg, a, state)
+        info["base"] = state.data.get("base") or {}
     except LeanError as error:
         info["board_error"] = str(error)
     info["runs"] = {k: {kk: v[kk] for kk in ("role", "task_id", "status", "started_at") if kk in v}
@@ -3944,10 +4714,22 @@ accounts = []                    # отдельные аккаунты для п
 model = ""                       # модель для проб (пусто = как у исполнителей); пробы читают много, дешёвая модель уместна
 reasoning_effort = ""
 
-[news]
+[news]                           # новость — часть готовности: выпуск без новости — нарушение и карточка-догонялка news-<id>
 enabled = true
-publish_cmd = ""                 # команда проекта для публикации; получает LEAN_TASK_ID, LEAN_NEWS_DRAFT, LEAN_CANDIDATE
-verify_url = ""                  # лента, где должна появиться новость
+mode = "in_release"              # in_release — запись в ленте проекта входит в ту же версию (кандидат), её проверяют пробы и
+#                                # выпускает выпуск (лента в коде сайта, CHANGELOG.md, content/news/);
+#                                # after_release — текст новости публикуется после выпуска: выпускающим (release.mode = executor)
+#                                # или командой publish_cmd (внешний блог, Telegram-канал);
+#                                # draft — прежний режим: черновик после выпуска, в релиз не входит (не годится для «выпуск с новостью»)
+feed_path = ""                   # in_release: файл или папка ленты в репозитории (пример: "CHANGELOG.md", "content/news/")
+template = ""                    # шаблон новости; пусто = встроенный, стандарт проекта важнее
+publish_cmd = ""                 # команда публикации; один вызов за такт на все новости: LEAN_TASK_IDS, LEAN_NEWS_FILES
+#                                # (через перевод строки), LEAN_TASK_ID, LEAN_NEWS_DRAFT (первая), LEAN_CANDIDATE; лимит 120 с
+verify_url = ""                  # http(s)-адрес, чей ответ уже содержит текст ленты (RSS, JSON/API ленты, сырой CHANGELOG, канал):
+#                                # проверка ищет news_title в теле ответа, JS не выполняет — страница, которую рисует React/Vue,
+#                                # не годится (ложный андон). Пусто — подтверждение даёт выпуск или проба на версии
+verify_tries = 3                 # неудачных попыток публикации/проверки до андона (повторы через 1, 5, 15 мин)
+skip_limit = 5                   # больше стольких news_skip за сутки — нарушение (новость не должна пропадать «под видом» служебного)
 
 [standard]
 path = ""                        # одна страница стандарта проекта; пусто = встроенный
@@ -3973,6 +4755,8 @@ rules = []                       # постоянные решения влад�
 #                                # с хвостом журнала (пример: "scripts/deploy.sh"); окна соблюдает сама команда
 # defer_minutes = 30             # для mode = "cmd": через сколько минут повторить после кода 75
 # windows_note = ""              # для mode = "executor": окна выпуска свободным текстом в бриф (пример: "будни 10:00–18:00 МСК")
+# base_cmd = ""                  # команда, печатающая версию в рабочей среде (основа для исполнителей и выпуска), 20 с;
+#                                # пусто = основа по доске (версия последней выпущенной карточки)
 # batch = 1                      # для mode = "executor": поезд выпуска — до N (1..10) проверенных карточек одним запуском и одной
 #                                # версией; советуем 2–4, если выпуск проекта долгий (репетиция, переключение, дымовая проверка).
 #                                # Новая общая версия сначала проходит пробы, выпускается только версия с PASS каждой карточки
@@ -4031,16 +4815,54 @@ def show_brief(cfg: Config, task_id: str, role: str) -> int:
     if not found:
         raise LeanError(f"Карточка {task_id} не найдена")
     t = found["task"]
+    state = State(cfg.state_dir)
+    base = state.data.get("base") if isinstance(state.data.get("base"), dict) and state.data.get("base") else None
+    if base is None:
+        try:
+            base = resolve_base(cfg, state, board.read())
+        except LeanError:
+            base = {}
     if role == "executor":
-        print(brief_executor(cfg, t, cfg.actor + "-executor"))
+        print(brief_executor(cfg, t, cfg.actor + "-executor", base))
     elif role == "release":
         cand = str(t.get("candidate") or "<candidate>")
-        print(brief_release_cmd(cfg, t, cand) if cfg.release["mode"] == "cmd" else brief_release(cfg, t, cand, cfg.actor + "-release"))
+        print(brief_release_cmd(cfg, t, cand, base) if cfg.release["mode"] == "cmd" else brief_release(cfg, t, cand, cfg.actor + "-release", base))
     elif role in {"ui", "api"}:
         cand = str(t.get("candidate") or "<candidate>")
         print(brief_probe(cfg, t, role, cand, probe_audit_id(role, task_id, cand), cfg.actor + "-probe"))
     else:
         print(brief_news(cfg, t, cfg.actor + "-news"))
+    return 0
+
+
+def news_backfill(cfg: Config, since_raw: str) -> int:
+    """One-off catch-up: a news card news-<id> (create-only) for every released/done card with released_at at or after
+    ``since`` that has no news (news_done) and is not itself a news card. Prints {"created", "existing", "skipped"}."""
+    if not news_on(cfg):
+        raise LeanError("news-backfill работает при [news] mode = \"in_release\" или \"after_release\" (и enabled = true)", 2)
+    since = parse_ts(since_raw)
+    if since is None:
+        raise LeanError(f"--since: нужна дата ISO 8601, сейчас {since_raw!r}", 2)
+    board = Board(cfg.url, cfg.actor)
+    # No state write: the running technologist owns state.json (its lock is exclusive). The cards are on the board,
+    # and the technologist links each one back (news_link) when it ships; its own catch-up is create-only.
+    created, existing, skipped = [], [], []
+    for t in visible_tasks(board.read(), cfg):
+        if t.get("status") not in {"released", "done"} or str(t.get("news_for") or "").strip():
+            continue
+        at = parse_ts(str(t.get("released_at") or "").strip())
+        if at is None or at < since:
+            continue
+        if news_done(cfg, t) or str(t.get("news_title") or "").strip():
+            skipped.append(t["id"])
+            continue
+        nid = news_card_id(t["id"])
+        if board.task(nid) is not None:
+            existing.append(nid)
+        else:
+            board.write("task", nid, news_catchup_fields(cfg, t), 0)  # create-only: a concurrent card makes this 409
+            created.append(nid)
+    print(json.dumps({"created": created, "existing": existing, "skipped": skipped}, ensure_ascii=False, indent=1))
     return 0
 
 
@@ -4085,6 +4907,18 @@ def doctor(cfg: Config) -> int:
         warnings.append("decider.owner_names пуст: решаются только вопросы к «владелец» / «автор задачи»")
     if float(cfg.limits["target_releases_per_hour"]) > 0 and cfg.release["mode"] == "owner":
         warnings.append("limits.target_releases_per_hour задан при release.mode = owner: темп зависит от ручного выпуска")
+    if cfg.release["mode"] in {"executor", "cmd"} and not str(cfg.release.get("base_cmd") or "").strip():
+        warnings.append("release.base_cmd пуст: основа (версия в рабочей среде) берётся с доски — выпуск мимо конвейера "
+                        "(хотфикс, ручной выпуск без release_candidate) сделает её устаревшей; задайте команду, печатающую версию на проде")
+    report["news"] = {"enabled": cfg.news["enabled"], "mode": cfg.news["mode"], "feed_path": cfg.news["feed_path"]}
+    if cfg.news["enabled"] and cfg.news["mode"] == "draft":
+        report["news"]["note"] = ("news.mode = draft: новость — черновик после выпуска, в релиз она не входит (может не появиться совсем); "
+                        "для «выпуск с новостью» — mode = \"in_release\" (лента в репозитории) или \"after_release\"")
+    if cfg.news["enabled"] and cfg.news["mode"] == "in_release" and cfg.news["feed_path"] and not (cfg.root / cfg.news["feed_path"]).exists():
+        warnings.append(f"news.feed_path: нет такого файла или папки — {cfg.news['feed_path']}")
+    if cfg.news["enabled"] and cfg.news["mode"] == "in_release" and not news_verifier(cfg):
+        warnings.append("news.mode = in_release без проверки на проде (release.mode не executor, нет verify_url и publish_cmd): "
+                        "новость считается выпущенной вместе с версией, где её подтвердили пробы")
     report["warnings"] = warnings
     print(json.dumps(report, ensure_ascii=False, indent=1))
     return 0 if report.get("board_ok") and report["worker_bin"] else 1
@@ -4131,6 +4965,8 @@ def main(argv=None) -> int:
     p.add_argument("task_id")
     p.add_argument("--role", default="executor", choices=["executor", "ui", "api", "news", "release"])
     sub.add_parser("doctor")
+    p = sub.add_parser("news-backfill")
+    p.add_argument("--since", required=True, help="ISO 8601: catch-up news cards for releases since then")
     args = ap.parse_args(argv)
     try:
         if args.cmd == "init":
@@ -4155,6 +4991,8 @@ def main(argv=None) -> int:
             return show_brief(cfg, args.task_id, args.role)
         if args.cmd == "doctor":
             return doctor(cfg)
+        if args.cmd == "news-backfill":
+            return news_backfill(cfg, args.since)
     except LeanError as error:
         print(str(error), file=sys.stderr)
         return error.code

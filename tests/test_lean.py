@@ -86,6 +86,11 @@ if "исполнитель" in first:
     task = get("/api/workspace?task=" + tid)["task"]
     fields = {"status": "ready", "candidate": scenario.get("candidate", "v1"), "result": "сделано", "evidence": ["outputs/lean/x/receipt.json"]} if mode == "ready" \
         else {"status": "hold", "blocker": "нужен ответ инженера", "blocker_owner": "инженер", "due": "2026-12-01T10:00:00+01:00"}
+    if mode == "ready":
+        fields.update(scenario.get("news") or {})  # news_title / news_path / news_text or news_skip
+        m = re.search(r"Рабочая версия \(в рабочей среде\): (\S+)", brief)
+        if m:
+            fields["base"] = m.group(1)
     post({"kind": "task", "id": tid, "actor": "fake-exec", "version": task["version"], "fields": fields})
 elif "· выпуск · пачка из" in first:
     # A release train: scenario["train"] = {"released": {id: version}, "recombine": {id: version},
@@ -121,6 +126,13 @@ elif "· выпуск ·" in first:
     if mode == "released":
         fields = {"status": "released", "released_at": stamp.isoformat(timespec="seconds"), "release_candidate": task["candidate"],
                   "release_evidence": f"outputs/lean/{tid}/release/receipt.json"}
+        if scenario.get("release_news") and "news_published_at" in brief and task.get("news_title"):
+            fields.update({"news_published_at": stamp.isoformat(timespec="seconds"), "news_url": "https://example.test/news",
+                           "news": "published " + stamp.isoformat(timespec="minutes")})
+    elif mode == "rebuild":
+        base = re.search(r'base "([^"]+)"', brief)
+        new = scenario.get("rebuild", "v1r")
+        fields = {"candidate": new, "release_candidate": new, "base": base.group(1), "lean_note": "пересобрано на основе"}
     elif mode == "later":
         fields = {"release_not_before": (stamp + timedelta(hours=2)).isoformat(timespec="seconds"), "lean_note": "окно закрыто"}
     elif mode == "rollback":
@@ -2223,7 +2235,7 @@ def test_release_proof_rules():
 
 def test_owner_mode_keeps_release_to_the_owner(tmp_path):
     mod, cfg, state = _offline(tmp_path, "idle_minutes = 60")
-    assert cfg.release == {"mode": "owner", "cmd": "", "windows_note": "", "defer_minutes": 30, "batch": 1}
+    assert cfg.release == {"mode": "owner", "cmd": "", "windows_note": "", "defer_minutes": 30, "batch": 1, "base_cmd": ""}
     card = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1", "released_at": "2026-01-01T10:00:00+00:00"}
     a = mod.assess({"tasks": [card], "entries": _probe_audits("r1", "v1")}, cfg, state)
     assert [x["type"] for x in a.actions] == ["release_ok"]
@@ -3157,3 +3169,691 @@ def test_release_train_mates_on_one_combined_version_ship_in_one_run(tmp_path):
     runs = [[y["task_id"] for y in x.get("cards", [{"task_id": x["task_id"]}])] for x in res.actions if x["type"] == "release"]
     # m is deployed once, for exactly its mates; c and d form the second train.
     assert runs == [["a", "b"], ["c", "d"]]
+
+
+# --- News is part of done; production base ---------------------------------------------------------------------
+
+NEWS_IN_RELEASE = '[news]\nenabled = true\nmode = "in_release"\nfeed_path = "CHANGELOG.md"\n'
+
+
+@pytest.mark.parametrize("toml,needle", [
+    ('[news]\nmode = "sometimes"', "news.mode"),
+    ('[news]\nfeed = "x"', "[news]: неизвестные ключи"),
+    ('[news]\nenabled = "yes"', "news.enabled"),
+    ('[news]\nmode = "after_release"', "news.publish_cmd"),
+    ('[news]\nverify_url = "ftp://x"', "news.verify_url"),
+    ('[news]\nverify_tries = 0', "news.verify_tries"),
+    ('[news]\nskip_limit = 51', "news.skip_limit"),
+    ('[news]\nfeed_path = "../x.md"', "news.feed_path"),
+    ('[news]\npublish_cmd = 3', "news.publish_cmd"),
+    ('[release]\nbase_cmd = 1', "release.base_cmd"),
+])
+def test_news_and_base_config_validation(tmp_path, toml, needle):
+    with pytest.raises(Exception) as info:
+        _offline(tmp_path, extra_toml=toml)
+    assert type(info.value).__name__ == "LeanError" and needle in str(info.value) and info.value.code == 2, info.value
+
+
+def test_news_config_defaults_and_valid_combinations(tmp_path):
+    mod, cfg, _ = _offline(tmp_path)
+    assert cfg.news["mode"] == "draft" and cfg.news["enabled"] and not mod.news_on(cfg)
+    mod, cfg, _ = _offline(tmp_path / "b", extra_toml='[release]\nmode = "executor"\n[news]\nmode = "after_release"')
+    assert mod.news_on(cfg) and cfg.news["verify_tries"] == 3 and cfg.news["skip_limit"] == 5
+    mod, cfg, _ = _offline(tmp_path / "c", extra_toml='[news]\nmode = "draft"\npublish_cmd = "true"')
+    assert cfg.news["publish_cmd"] == "true"
+    mod, cfg, _ = _offline(tmp_path / "d", extra_toml='[news]\nenabled = false\nmode = "after_release"')
+    assert not mod.news_on(cfg)  # off: no publish_cmd needed
+
+
+def test_init_writes_in_release_news_and_it_loads(tmp_path):
+    root = tmp_path / "newproj"
+    root.mkdir()
+    proc = subprocess.run([sys.executable, str(LINE), "init", "--root", str(root), "--accounts", str(tmp_path)],
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    text = (root / ".claude" / "lean.toml").read_text(encoding="utf-8")
+    assert 'mode = "in_release"' in text and "draft — прежний режим" in text and "base_cmd" in text
+    mod = _load_module()
+    cfg = mod.load_config(root / ".claude" / "lean.toml")
+    assert cfg.news["mode"] == "in_release" and mod.news_on(cfg)
+
+
+def test_executor_brief_requires_news_and_base_only_when_news_is_part_of_done(tmp_path):
+    mod, cfg, _ = _offline(tmp_path, extra_toml=NEWS_IN_RELEASE)
+    card = {"id": "c1", "title": "Экспорт", "status": "open", "criterion": "крит"}
+    brief = mod.brief_executor(cfg, card, "lean-executor", {"version": "abc1234", "source": "доска, выпуск x"})
+    assert brief.startswith("# Задание конвейера · исполнитель · карточка c1")
+    assert "3a. Новость — часть изменения" in brief and "CHANGELOG.md" in brief and "news_skip" in brief
+    assert "Рабочая версия (в рабочей среде): abc1234" in brief and "поле base" in brief
+    assert "дата выпуска" in brief  # no release-time values in the entry
+    mod2, cfg2, _ = _offline(tmp_path / "draft")
+    brief2 = mod2.brief_executor(cfg2, card, "lean-executor", None)
+    assert "3a. Новость" not in brief2 and "основа неизвестна — бери основную ветку проекта" in brief2
+    mod3, cfg3, _ = _offline(tmp_path / "after", extra_toml='[news]\nmode = "after_release"\npublish_cmd = "true"')
+    assert "outputs/lean/c1/news.md" in mod3.brief_executor(cfg3, card, "x")
+
+
+def test_probe_brief_checks_the_news_entry_and_the_skip_claim(tmp_path):
+    mod, cfg, _ = _offline(tmp_path, extra_toml=NEWS_IN_RELEASE)
+    t = {"id": "c1", "title": "Экспорт", "news_title": "Экспорт в PDF", "news_path": "CHANGELOG.md"}
+    ui = mod.brief_probe(cfg, t, "ui", "v1", "probe-ui-c1-vv1", "p")
+    assert "## Новость" in ui and "«Экспорт в PDF»" in ui and "FAIL по новости" in ui
+    # Universal: the UI probe judges a feed only where the project shows one (a CHANGELOG.md is the API probe's).
+    assert "ленты в интерфейсе нет" in ui and "N/A" in ui and "превью" not in ui
+    skip = mod.brief_probe(cfg, {"id": "c2", "title": "Рефакторинг", "news_skip": "внутренний рефакторинг"}, "api", "v1", "a", "p")
+    assert "нужна новость" in skip and "внутренний рефакторинг" in skip
+    mod2, cfg2, _ = _offline(tmp_path / "draft")
+    assert "## Новость" not in mod2.brief_probe(cfg2, t, "ui", "v1", "a", "p")
+
+
+def test_ready_without_news_goes_back_once_without_probes_then_owner(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml=NEWS_IN_RELEASE)
+    card = {"id": "c1", "version": 2, "status": "ready", "title": "Т", "candidate": "v1", "criterion": "к"}
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    assert [x["type"] for x in a.actions] == ["fix_news"], a.actions  # no probe on a version without news
+    state.data["returns"]["fix-news:c1:v1"] = mod.iso()
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    assert [x["type"] for x in a.actions] == ["probe_blocked"] and "без новости" in a.actions[0]["blocker"]
+    assert any(v.startswith("c1: снова готово без новости") for v in a.violations)
+    for news in ({"news_title": "Новое"}, {"news_skip": "тесты"}):
+        st = mod.State(tmp_path / f"s-{len(news)}-{list(news)[0]}")
+        a = mod.assess({"tasks": [{**card, **news}], "entries": []}, cfg, st)
+        assert sorted(x["type"] for x in a.actions) == ["probe", "probe"], a.actions
+    # [enforce] news = false: no silent stall — a violation, and the probes run.
+    st_off = mod.State(tmp_path / "s-off")
+    cfg.enforce, cfg.enforce_overrides["news"] = True, False
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, st_off)
+    assert sorted(x["type"] for x in a.actions) == ["probe", "probe"] and any("[enforce] news выключен" in v for v in a.violations)
+    cfg.enforce = False
+    cfg.enforce_overrides.pop("news")
+    # draft: unchanged behaviour, probes at once
+    mod2, cfg2, st2 = _offline(tmp_path / "draft")
+    assert sorted(x["type"] for x in mod2.assess({"tasks": [card], "entries": []}, cfg2, st2).actions) == ["probe", "probe"]
+
+
+def _released_through_line(mod, cfg, state, card, entries=None, **released):
+    """Assess the card once in work, then released: the technologist observed the release."""
+    mod.assess({"tasks": [dict(card, status="in_progress")], "entries": []}, cfg, state)
+    rel = dict(card, status=released.pop("status", "released"), released_at=mod.iso(), version=card.get("version", 1) + 1, **released)
+    return rel, mod.assess({"tasks": [rel], "entries": entries if entries is not None else _probe_audits(card["id"], card["candidate"])}, cfg, state)
+
+
+class _NewsBoard(_Writes):
+    def __init__(self, existing=()):
+        super().__init__()
+        self.existing = set(existing)
+
+    def write(self, kind, key, fields, version=None, actor=None):
+        if version == 0 and key in self.existing:
+            raise sys.modules["lean_mod"].LeanError("HTTP 409 exists")
+        self.existing.add(key)
+        return super().write(kind, key, fields, version, actor)
+
+    def task(self, key):
+        return {"task": {"id": key, "version": 1}} if key in self.existing else None
+
+
+@pytest.mark.parametrize("final", ["released", "done"])
+def test_released_without_news_is_a_violation_and_one_catchup_card(tmp_path, final):
+    mod, cfg, state = _offline(tmp_path, extra_toml=NEWS_IN_RELEASE)
+    cfg.enforce = True
+    card = {"id": "c1", "version": 1, "title": "Экспорт", "candidate": "v1", "criterion": "к"}
+    rel, a = _released_through_line(mod, cfg, state, card, status=final)
+    assert any(v == "c1: выпущено без новости" for v in a.violations), a.violations
+    acts = [x for x in a.actions if x["type"] == "news_catchup"]
+    assert len(acts) == 1 and a.metrics["news_missing"] == 1
+    board = _NewsBoard()
+    done = mod.apply(cfg, state, board, {"tasks": [rel], "entries": []}, a)
+    assert any(d.startswith("сделано · news_catchup c1") for d in done), done
+    kind, key, fields, version = board.writes[0]
+    assert (kind, key, version) == ("task", "news-c1", 0)
+    assert fields["news_for"] == "c1" and fields["status"] == "open" and fields["priority"] == "P1"
+    assert fields["criterion"].startswith("в ленте есть новость о выпуске c1") and fields["title"] == "Новость: Экспорт"
+    assert all(isinstance(v, str) or (isinstance(v, list) and all(isinstance(x, str) for x in v)) for v in fields.values())
+    a2 = mod.assess({"tasks": [rel], "entries": _probe_audits("c1", "v1")}, cfg, state)
+    assert not [x for x in a2.actions if x["type"] == "news_catchup"]  # once per card
+    assert "c1: выпущено без новости — догоняет карточка news-c1" in a2.violations
+    # The news card ships (in_release, its own entry): no catch-up of its own; the original gets its news.
+    nc = {"id": "news-c1", "version": 1, "title": "Новость: Экспорт", "candidate": "n1", "criterion": "к", "news_for": "c1",
+          "news_title": "Экспорт в PDF"}
+    mod.assess({"tasks": [rel, dict(nc, status="in_progress")], "entries": []}, cfg, state)
+    ncr = dict(nc, status="released", released_at=mod.iso(), version=2, news_published_at=mod.iso())
+    a3 = mod.assess({"tasks": [rel, ncr], "entries": _probe_audits("c1", "v1") + _probe_audits("news-c1", "n1")}, cfg, state)
+    assert not [x for x in a3.actions if x["type"] == "news_catchup"]
+    link = [x for x in a3.actions if x["type"] == "news_link"]
+    assert link and link[0]["task_id"] == "c1" and link[0]["source"] == "news-c1"
+    board2 = _NewsBoard()
+    mod.apply(cfg, state, board2, {"tasks": [rel, ncr], "entries": []}, a3)
+    assert board2.writes[0][1] == "c1" and board2.writes[0][2]["news_published_at"] == ncr["news_published_at"]
+    linked = dict(rel, news_published_at=ncr["news_published_at"], version=rel["version"] + 1)
+    a4 = mod.assess({"tasks": [linked, ncr], "entries": _probe_audits("c1", "v1") + _probe_audits("news-c1", "n1")}, cfg, state)
+    assert not [v for v in a4.violations if "новост" in v] and not [x for x in a4.actions if x["type"].startswith("news")]
+
+
+def test_done_without_release_does_not_count_in_pace(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml=NEWS_IN_RELEASE)
+    card = {"id": "d1", "version": 1, "title": "Т", "candidate": "v1", "criterion": "к"}
+    mod.assess({"tasks": [dict(card, status="hold", blocker="x", blocker_owner="владелец", due=_at(mod, 24))], "entries": []}, cfg, state)
+    a = mod.assess({"tasks": [dict(card, status="done", version=2)], "entries": _probe_audits("d1", "v1")}, cfg, state)
+    assert a.metrics["released_1h"] == 0 and not state.data["tasks"]["d1"].get("released_at")
+    assert state.data["tasks"]["d1"]["observed_release"]
+
+
+def test_catchup_is_create_only_and_old_releases_are_history(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml=NEWS_IN_RELEASE)
+    cfg.enforce = True
+    card = {"id": "c1", "version": 1, "title": "Т", "candidate": "v1", "criterion": "к"}
+    rel, a = _released_through_line(mod, cfg, state, card)
+    board = _NewsBoard(existing={"news-c1"})  # already on the board (state lost): never reset
+    done = mod.apply(cfg, state, board, {"tasks": [rel], "entries": []}, a)
+    assert any(d.startswith("сделано · news_catchup") for d in done) and not board.writes and state.data["news_catchup"]["c1"]["existing"]
+    # A release before news became part of done is history: no violation, no catch-up.
+    mod2, cfg2, st2 = _offline(tmp_path / "old", extra_toml=NEWS_IN_RELEASE)
+    st2.data["dispatched"]["o1"] = {"retries": 0}
+    old = {"id": "o1", "version": 3, "status": "done", "title": "Старое", "candidate": "v0", "released_at": _at(mod2, -48)}
+    a2 = mod2.assess({"tasks": [old], "entries": _probe_audits("o1", "v0")}, cfg2, st2)
+    assert not [v for v in a2.violations if "новост" in v] and not [x for x in a2.actions if x["type"] == "news_catchup"]
+
+
+def test_in_release_happy_path_through_the_line(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        h.edit_toml("[news]\nenabled = true", NEWS_IN_RELEASE.strip() + '\n[release]\nmode = "executor"')
+        h.post("task", "n1", {"title": "Экспорт", "status": "open", "priority": "P1", "criterion": "крит"}, 0)
+        h.set_scenario(executor="ready", candidate="v1", release="released", release_news=True,
+                       news={"news_title": "Экспорт в PDF", "news_path": "CHANGELOG.md", "news_text": "Теперь можно выгрузить PDF."})
+        h.tick()
+        brief = (Path(_run_of(h, "executor")[0]["dir"]) / "brief.md").read_text(encoding="utf-8")
+        assert "3a. Новость — часть изменения" in brief and len(brief) < 9000
+        h.wait_workers()
+        h.tick()  # probes
+        pbrief = (Path(_run_of(h, "probe-ui")[0]["dir"]) / "brief.md").read_text(encoding="utf-8")
+        assert "«Экспорт в PDF»" in pbrief
+        h.wait_workers()
+        h.tick()  # release
+        rbrief = (Path(_run_of(h, "release")[0]["dir"]) / "brief.md").read_text(encoding="utf-8")
+        assert "4a. Новость выпускается внутри версии" in rbrief and len(rbrief) < 9000
+        h.wait_workers()
+        out = h.tick()
+        t = h.task("n1")
+        assert t["status"] == "released" and t["news_published_at"] and t["news"].startswith("published"), t
+        assert not [v for v in out["violations"] if "новост" in v], out["violations"]
+        assert "news-n1" not in {x["id"] for x in h.get("/api/workspace")["tasks"]}
+        assert any(s.startswith("- новости (in_release): 0 без новости") for s in (h.root / "outputs/lean/status.md").read_text(encoding="utf-8").splitlines())
+    finally:
+        h.close()
+
+
+def test_news_skip_fail_returns_and_skip_limit_is_reported(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        h.edit_toml("[news]\nenabled = true", NEWS_IN_RELEASE.strip())
+        h.post("task", "s1", {"title": "Видимое", "status": "ready", "candidate": "v1", "criterion": "к", "news_skip": "рефакторинг"}, 0)
+        h.set_scenario(probe={"ui": "FAIL", "api": "PASS"})
+        h.tick()
+        h.wait_workers()
+        h.tick()
+        assert h.task("s1")["status"] == "in_progress"  # the probe refused the skip claim: back to work
+    finally:
+        h.close()
+    mod, cfg, state = _offline(tmp_path / "lim", extra_toml=NEWS_IN_RELEASE + "skip_limit = 1\n")
+    cards = [{"id": f"k{i}", "version": 1, "title": "К", "candidate": "v1", "criterion": "к", "news_skip": "тесты"} for i in range(2)]
+    mod.assess({"tasks": [dict(c, status="in_progress") for c in cards], "entries": []}, cfg, state)
+    rel = [dict(c, status="released", released_at=mod.iso(), version=2) for c in cards]
+    a = mod.assess({"tasks": rel, "entries": _probe_audits("k0", "v1") + _probe_audits("k1", "v1")}, cfg, state)
+    assert a.metrics["news_skips_24h"] == 2 and any(v.startswith("news_skip за 24 ч: 2 при лимите") for v in a.violations)
+    assert "⚠ 2 news_skip за 24ч (лимит 1)" in mod.news_line(cfg, a)
+
+
+def _after_cfg(tmp_path, cmd, verify="", tries=3):
+    toml = f'[news]\nmode = "after_release"\npublish_cmd = {json.dumps(cmd)}\nverify_tries = {tries}\n'
+    if verify:
+        toml += f'verify_url = "{verify}"\n'
+    mod, cfg, state = _offline(tmp_path, extra_toml=toml)
+    cfg.enforce = True
+    return mod, cfg, state
+
+
+def _due_cards(mod, cfg, state, ids, root):
+    cards = []
+    for tid in ids:
+        (root / "outputs" / "lean" / tid).mkdir(parents=True, exist_ok=True)
+        (root / "outputs" / "lean" / tid / "news.md").write_text(f"# Новость {tid}\n", encoding="utf-8")
+        cards.append({"id": tid, "version": 1, "title": tid, "candidate": "v1", "criterion": "к",
+                      "news_title": f"Новость {tid}", "news_path": f"outputs/lean/{tid}/news.md"})
+    mod.assess({"tasks": [dict(c, status="in_progress") for c in cards], "entries": []}, cfg, state)
+    rel = [dict(c, status="released", released_at=mod.iso(), version=2) for c in cards]
+    entries = [e for tid in ids for e in _probe_audits(tid, "v1")]
+    return rel, entries
+
+
+def test_after_release_train_publishes_once_with_all_ids(tmp_path):
+    log = tmp_path / "pub.log"
+    mod, cfg, state = _after_cfg(tmp_path, f'printf "%s|%s\\n" "$LEAN_TASK_IDS" "$LEAN_NEWS_FILES" >> {log}')
+    rel, entries = _due_cards(mod, cfg, state, ["a", "b"], cfg.root)
+    data = {"tasks": rel, "entries": entries}
+    a = mod.assess(data, cfg, state)
+    assert a.news_due == ["a", "b"] and a.metrics["news_publishing"] == 2 and not [x for x in a.actions if x["type"] == "news_catchup"]
+    board = _Writes()
+    mod.publish_news(cfg, state, board, data, a)
+    lines = log.read_text(encoding="utf-8").strip().split("\n")
+    assert lines[0].startswith("a b|") and lines[1].endswith("outputs/lean/b/news.md") and len(lines) == 2  # one call
+    assert {w[1] for w in board.writes} == {"a", "b"} and all(w[2]["news_published_at"] for w in board.writes)
+    published = [dict(t, news_published_at=board.writes[0][2]["news_published_at"], version=3) for t in rel]
+    a2 = mod.assess({"tasks": published, "entries": entries}, cfg, state)
+    assert not a2.news_due
+    mod.publish_news(cfg, state, _Writes(), {"tasks": published, "entries": entries}, a2)
+    assert len(log.read_text(encoding="utf-8").strip().split("\n")) == 2  # idempotent
+
+
+def test_publish_timeout_never_crashes_counts_tries_and_andons(tmp_path, monkeypatch):
+    mod, cfg, state = _after_cfg(tmp_path, "sleep 5", tries=2)
+    monkeypatch.setattr(mod, "NEWS_PUBLISH_TIMEOUT", 0.3)
+    rel, entries = _due_cards(mod, cfg, state, ["a"], cfg.root)
+    data = {"tasks": rel, "entries": entries}
+    board = _Writes()
+    t0 = time.time()
+    mod.publish_news(cfg, state, board, data, mod.assess(data, cfg, state))
+    assert time.time() - t0 < 4 and state.data["news_publish"]["a"]["tries"] == 1
+    assert "не ответила" in state.data["news_publish"]["a"]["last_error"] and not board.writes
+    mod.publish_news(cfg, state, board, data, mod.assess(data, cfg, state))
+    assert state.data["news_publish"]["a"]["tries"] == 1  # backoff: not retried at once
+    _shift(monkeypatch, mod, 2)
+    mod.publish_news(cfg, state, board, data, mod.assess(data, cfg, state))
+    p = state.data["news_publish"]["a"]
+    assert p["tries"] == 2 and p["exhausted"] and board.writes[-1][2]["news"].startswith("publish-failed")
+    a = mod.assess(data, cfg, state)
+    assert any(v.startswith("a: новость не опубликована: команда публикации") for v in a.violations), a.violations
+    _shift(monkeypatch, mod, 60)
+    n = len(board.writes)
+    mod.publish_news(cfg, state, board, data, mod.assess(data, cfg, state))
+    assert len(board.writes) == n  # stopped until the card or the config changes
+
+
+def test_verify_url_without_the_title_is_a_failure_and_publish_is_not_repeated(tmp_path, monkeypatch):
+    log = tmp_path / "pub.log"
+    mod, cfg, state = _after_cfg(tmp_path, f"echo x >> {log}", verify="https://example.test/news", tries=3)
+    rel, entries = _due_cards(mod, cfg, state, ["a"], cfg.root)
+    data = {"tasks": rel, "entries": entries}
+    pages = {"text": "<html><h2>Другое</h2></html>"}
+    monkeypatch.setattr(mod, "fetch_page", lambda url: pages["text"])
+    board = _Writes()
+    mod.publish_news(cfg, state, board, data, mod.assess(data, cfg, state))
+    assert "в ленте нет" in state.data["news_publish"]["a"]["last_error"] and not board.writes
+    pages["text"] = "<h2>  НОВОСТЬ\n a  </h2>"
+    _shift(monkeypatch, mod, 2)
+    mod.publish_news(cfg, state, board, data, mod.assess(data, cfg, state))
+    assert board.writes and board.writes[0][2]["news_url"] == "https://example.test/news"
+    assert log.read_text().count("x") == 1  # the post ran once; the retry only re-verified
+
+    def boom(url):
+        raise ValueError("bad status line")
+    mod2, cfg2, st2 = _after_cfg(tmp_path / "b", "true", verify="https://example.test/news")
+    rel2, ent2 = _due_cards(mod2, cfg2, st2, ["c"], cfg2.root)
+    monkeypatch.setattr(mod2, "fetch_page", boom)
+    d2 = {"tasks": rel2, "entries": ent2}
+    mod2.publish_news(cfg2, st2, _Writes(), d2, mod2.assess(d2, cfg2, st2))  # no raise
+    assert "не читается" in st2.data["news_publish"]["c"]["last_error"]
+
+
+def test_draft_publish_timeout_does_not_crash(tmp_path, monkeypatch):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[news]\npublish_cmd = "sleep 5"')
+    cfg.enforce = True
+    monkeypatch.setattr(mod, "NEWS_PUBLISH_TIMEOUT", 0.3)
+    (cfg.root / "d.md").write_text("# Заголовок\n", encoding="utf-8")
+    board = _Writes()
+    mod.publish_news(cfg, state, board, {"tasks": [{"id": "a", "version": 1, "status": "released", "news_draft": "d.md"}]})
+    assert board.writes[0][2]["news"].startswith("publish-failed")
+
+
+def test_production_base_from_board_and_base_cmd(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    tasks = [{"id": "old", "status": "done", "candidate": "aaa1111", "released_at": _at(mod, -5)},
+             {"id": "new", "status": "released", "candidate": "bbb2222", "release_candidate": "ccc3333", "released_at": _at(mod, -1)},
+             {"id": "fake", "status": "released", "candidate": "ddd4444", "released_at": _at(mod, -0.1)}]
+    state.data["decider_released"] = {"fake": 1}
+    base = mod.resolve_base(cfg, state, {"tasks": tasks})
+    assert base["version"] == "ccc3333" and base["source"] == "доска, выпуск new"
+    assert mod.resolve_base(cfg, state, {"tasks": tasks}, bad={"new"})["version"] == "aaa1111"
+    mod2, cfg2, st2 = _offline(tmp_path / "cmd", extra_toml='[release]\nbase_cmd = "echo; echo eee5555"')
+    assert mod2.resolve_base(cfg2, st2, {"tasks": tasks})["version"] == "eee5555"
+    mod3, cfg3, st3 = _offline(tmp_path / "err", extra_toml='[release]\nbase_cmd = "exit 3"')
+    b3 = mod3.resolve_base(cfg3, st3, {"tasks": tasks[:2]})
+    assert b3["version"] == "ccc3333" and "код 3" in b3["error"]
+    assert any('"what": "base_cmd"' in line for line in st3.events.read_text(encoding="utf-8").splitlines())
+    assert "release.base_cmd не сработала" in mod3.base_line(b3)
+
+
+def test_base_reaches_executor_and_release_briefs_through_the_tick(tmp_path):
+    h = _release_harness(tmp_path, 'mode = "executor"')
+    try:
+        h.post("task", "prev", {"title": "Прошлый выпуск", "status": "ready", "candidate": "f00d123", "criterion": "к"}, 0)
+        for k in ("ui", "api"):
+            h.post("audit", f"probe-{k}-prev-vf00d123", {"title": f"Проба {k}", "task_id": "prev", "candidate": "f00d123",
+                                                       "probe": k, "verdict": "PASS"})
+        t = h.task("prev")
+        h.post("task", "prev", {"status": "released", "released_at": "2026-11-27T10:00:00+00:00"}, t["version"])
+        _checked_card(h, "r1", "v1")
+        h.set_scenario(release="later")
+        h.tick()
+        assert h.state()["base"]["version"] == "f00d123"
+        rbrief = (Path(_run_of(h, "release")[0]["dir"]) / "brief.md").read_text(encoding="utf-8")
+        assert "содержит ли кандидат рабочую версию f00d123" in rbrief and len(rbrief) < 9000
+        assert _run_of(h, "release")[0]["base"] == "f00d123"
+        h.post("task", "w1", {"title": "Работа", "status": "open", "criterion": "к"}, 0)
+        brief = h.line("brief", "w1").stdout
+        assert "Рабочая версия (в рабочей среде): f00d123" in brief and len(brief) < 6000
+        assert "основа: f00d123" in (h.root / "outputs/lean/status.md").read_text(encoding="utf-8")
+    finally:
+        h.close()
+
+
+def test_single_card_rebuild_on_base_is_a_reprobe_bounded_per_base(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[release]\nmode = "executor"')
+    cfg.enforce = True
+    board = _Writes()
+    r = _release_run(mod, tmp_path, "rel-1", "executor")
+    r["base"] = "b1"
+    card = {"id": "r1", "version": 4, "status": "ready", "title": "Г", "candidate": "v1r", "release_candidate": "v1r", "base": "b1"}
+    for n in (1, 2):
+        eff = mod.release_effect(cfg, state, board, f"run-{n}", dict(r), {"tasks": [dict(card)]}, "")
+        assert eff == "пересобрано на основе (v1r)", eff
+    assert state.data["rebased"]["r1"] == {**state.data["rebased"]["r1"], "base": "b1", "n": 2} and not board.writes
+    assert state.data["releases"]["r1:v1r"]["rebased"]
+    # The new key is never adopted as released, and the probes run on V'.
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    assert sorted(x["type"] for x in a.actions) == ["probe", "probe"]
+    # Production moved: the counter starts again.
+    r2 = dict(r, base="b2")
+    assert mod.release_effect(cfg, state, board, "run-3", r2, {"tasks": [dict(card, base="b2")]}, "") == "пересобрано на основе (v1r)"
+    assert state.data["rebased"]["r1"]["n"] == 1
+    for n in (2, 3):
+        eff = mod.release_effect(cfg, state, board, f"run-b{n}", dict(r2), {"tasks": [dict(card, base="b2")]}, "")
+    assert eff.startswith("пересобрано на основе (v1r) · удержание у владельца") and board.writes[-1][2]["status"] == "hold"
+    # A changed candidate without the run's base (or with the base unknown) is reported and counted: bounded too.
+    st = mod.State(tmp_path / "s2")
+    eff = mod.release_effect(cfg, st, _Writes(), "run-x", dict(r), {"tasks": [dict(card, base="")]}, "")
+    assert eff.startswith("версия сменена без основы") and st.data["rebased"]["r1"]["n"] == 1
+    st3, w3 = mod.State(tmp_path / "s3"), _Writes()
+    for n in range(3):
+        eff = mod.release_effect(cfg, st3, w3, f"run-u{n}", dict(r, base=""), {"tasks": [dict(card, base="")]}, "")
+    assert eff.startswith("версия сменена без основы (v1r) · удержание у владельца") and w3.writes[-1][2]["status"] == "hold"
+    unknown = mod.brief_release(cfg, card, "v1", "r", {})
+    assert "конвейер её не знает" in unknown and "собери V' поверх B" in unknown and "hold: blocker" in unknown
+    assert mod.finished_status({"role": "release", "status": "exited", "effect": "пересобрано на основе (v1r)"})[0] == "✓"
+
+
+def test_single_card_rebuild_through_the_line(tmp_path):
+    h = _release_harness(tmp_path, 'mode = "executor"')
+    try:
+        h.post("task", "prev", {"title": "Прошлый", "status": "ready", "candidate": "b0b0b0b", "criterion": "к"}, 0)
+        for k in ("ui", "api"):
+            h.post("audit", f"probe-{k}-prev-vb0b0b0b", {"title": f"Проба {k}", "task_id": "prev", "candidate": "b0b0b0b",
+                                                       "probe": k, "verdict": "PASS"})
+        h.post("task", "prev", {"status": "released", "released_at": "2026-11-27T10:00:00+00:00"}, h.task("prev")["version"])
+        _checked_card(h, "r1", "v1")
+        h.set_scenario(release="rebuild", rebuild="v1r")
+        h.tick()
+        h.wait_workers()
+        out = h.tick()
+        run = _run_of(h, "release")[0]
+        assert run["effect"] == "пересобрано на основе (v1r)" and not run.get("violation"), run
+        t = h.task("r1")
+        assert t["status"] == "ready" and t["candidate"] == "v1r" and t["base"] == "b0b0b0b"
+        assert sum("probe r1" in x for x in out["actions"]) == 2, out  # re-probe on V'
+    finally:
+        h.close()
+
+
+def test_cmd_exit_76_returns_the_card_to_an_executor_with_the_base(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[release]\nmode = "cmd"\ncmd = "true"')
+    cfg.enforce = True
+    board = _Writes()
+    card = {"id": "r1", "version": 3, "status": "ready", "title": "Г", "candidate": "v1", "released_at": "", "release_candidate": "v1"}
+    r = _release_run(mod, tmp_path, "c-1", "cmd", rc=76)
+    r["base"] = "b1"
+    eff = mod.release_effect(cfg, state, board, "run-1", r, {"tasks": [dict(card)]}, "")
+    assert eff == "кандидат без основы b1, возврат исполнителю", eff
+    f = board.writes[0][2]
+    assert f["status"] == "open" and "b1" in f["lean_note"] and f["release_candidate"] == ""
+    for n in (2, 3):
+        eff = mod.release_effect(cfg, state, board, f"run-{n}", dict(r), {"tasks": [dict(card)]}, "")
+    assert eff.startswith("кандидат без основы 3 раз, удержание") and board.writes[-1][2]["status"] == "hold"
+    assert "LEAN_BASE=b1" in mod.brief_release_cmd(cfg, card, "v1", {"version": "b1"})
+
+
+def test_train_brief_lists_news_and_base(tmp_path):
+    mod, cfg, _ = _offline(tmp_path, extra_toml='[release]\nmode = "executor"\nbatch = 2\n' + NEWS_IN_RELEASE)
+    a = {"id": "a", "title": "A", "criterion": "к", "news_title": "Новость А"}
+    b = {"id": "b", "title": "B", "criterion": "к", "news_skip": "инфраструктура"}
+    brief = mod.brief_release_batch(cfg, [(a, "v1"), (b, "v2")], {}, "r", {"version": "b0", "source": "доска"})
+    assert brief.startswith("# Задание конвейера · выпуск · пачка из 2 · карточка a · карточки a, b")
+    assert "новость: Новость А" in brief and "новость не нужна: инфраструктура" in brief
+    assert "содержит ли V рабочую версию b0" in brief and "все записи новостей" in brief and "Конфликт в ленте новостей" in brief
+    assert "7a. Новость выпускается внутри версии" in brief and len(brief) < 12000
+
+
+def test_news_backfill_creates_catchups_since(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        h.edit_toml("[news]\nenabled = true", NEWS_IN_RELEASE.strip())
+        for tid, at in (("x1", "2026-11-27T10:00:00+00:00"), ("x2", "2026-11-01T10:00:00+00:00")):
+            h.post("task", tid, {"title": tid, "status": "done", "candidate": "v1", "released_at": at}, 0)
+        out = json.loads(h.line("news-backfill", "--since", "2026-11-20T00:00:00+00:00").stdout)
+        assert out["created"] == ["news-x1"] and h.task("news-x1")["news_for"] == "x1"
+        out = json.loads(h.line("news-backfill", "--since", "2026-11-20T00:00:00+00:00").stdout)
+        assert out["created"] == [] and out["existing"] == ["news-x1"]
+    finally:
+        h.close()
+
+
+def test_changed_criterion_on_same_version_gets_fresh_probes(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    old = mod.iso(mod.now() - mod.timedelta(minutes=30))
+    audits = [dict(a, verdict="НЕ ПРОВЕРЕНО", updated_at=old) for a in _probe_audits("c1", "abc1234")]
+    card = {"id": "c1", "version": 3, "status": "ready", "candidate": "abc1234", "criterion": "старый сценарий", "news_skip": "внутреннее"}
+    state.data["probes"]["c1:abc1234"] = ["ui", "api"]
+    a = mod.assess({"tasks": [card], "entries": audits}, cfg, state)
+    assert not [x for x in a.actions if x["type"] == "probe"]
+    card2 = dict(card, version=5, criterion="уточнённый сценарий")
+    a2 = mod.assess({"tasks": [card2], "entries": audits}, cfg, state)
+    assert {x["probe"] for x in a2.actions if x["type"] == "probe"} == {"ui", "api"}, a2.violations
+
+
+# ───────────── review fixes: news part of done stays moving, universal ─────────────
+
+AFTER_PUB = '[news]\nmode = "after_release"\npublish_cmd = "true"\n'
+
+
+def _fail_audits(tid, cand, at):
+    return [dict(e, updated_at=at) for e in _probe_audits(tid, cand, "FAIL")]
+
+
+def test_after_release_news_fix_on_same_version_is_reprobed_not_held(tmp_path, monkeypatch):
+    mod, cfg, state = _offline(tmp_path, extra_toml=AFTER_PUB)
+    news = cfg.root / "outputs" / "lean" / "c1" / "news.md"
+    news.parent.mkdir(parents=True)
+    news.write_text("# Экспорт\nСтарый текст\n", encoding="utf-8")
+    card = {"id": "c1", "version": 2, "status": "ready", "title": "Т", "candidate": "v1", "criterion": "к",
+            "news_skip": "рефакторинг"}
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    state.data["probes"]["c1:v1"] = [x["probe"] for x in a.actions if x["type"] == "probe"]
+    fails = _fail_audits("c1", "v1", mod.iso())
+    a = mod.assess({"tasks": [card], "entries": fails}, cfg, state)
+    for x in a.actions:
+        if x["type"] == "return":
+            state.data["returns"][x["key"]] = mod.iso()
+    # The real flow: back to work (open: probe_crit forgets the card), then ready on the SAME version with news.
+    mod.assess({"tasks": [dict(card, status="open", version=3)], "entries": fails}, cfg, state)
+    _shift(monkeypatch, mod, 1)
+    fixed = dict(card, version=4, news_skip="", news_title="Экспорт", news_path="outputs/lean/c1/news.md", updated_at=mod.iso())
+    a = mod.assess({"tasks": [fixed], "entries": fails}, cfg, state)
+    assert not [x for x in a.actions if x["type"] == "probe_blocked"], a.actions
+    assert sorted(x["probe"] for x in a.actions if x["type"] == "probe") == ["api", "ui"]
+    state.data["probes"]["c1:v1"] = ["api", "ui"]
+    # The re-probe FAILs on the text («текст врёт»): same deterministic audit ids, already returned -> owner (bounded).
+    _shift(monkeypatch, mod, 2)
+    fails2 = _fail_audits("c1", "v1", mod.iso())
+    a = mod.assess({"tasks": [fixed], "entries": fails2}, cfg, state)
+    assert [x["type"] for x in a.actions] == ["probe_blocked"], a.actions
+    # A text-only fix (news.md, no card field changes) is also a rework the old verdicts never judged.
+    news.write_text("# Экспорт\nИсправленный текст\n", encoding="utf-8")
+    _shift(monkeypatch, mod, 3)
+    a = mod.assess({"tasks": [fixed], "entries": fails2}, cfg, state)
+    assert sorted(x["probe"] for x in a.actions if x["type"] == "probe") == ["api", "ui"], a.actions
+    # Counter-example: nothing changed after a FAIL on the same version -> the same-version hold as before.
+    mod2, cfg2, st2 = _offline(tmp_path / "same", extra_toml=AFTER_PUB)
+    c = dict(card, news_skip="", news_title="Экспорт", news_path="outputs/lean/c1/news.md")
+    st2.data["probes"]["c1:v1"] = ["ui", "api"]
+    f = _fail_audits("c1", "v1", mod2.iso())
+    mod2.assess({"tasks": [c], "entries": f}, cfg2, st2)
+    st2.data["returns"]["c1:probe-ui-c1-vv1"] = st2.data["returns"]["c1:probe-api-c1-vv1"] = mod2.iso()
+    a = mod2.assess({"tasks": [dict(c, version=5)], "entries": f}, cfg2, st2)
+    assert [x["type"] for x in a.actions] == ["probe_blocked"] and "той же версии" in a.actions[0]["why"]
+
+
+def test_ready_card_already_released_is_adopted_not_sent_back_for_news(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml=NEWS_IN_RELEASE + '[release]\nmode = "executor"\n')
+    cfg.enforce = True
+    card = {"id": "c1", "version": 2, "status": "in_progress", "title": "Т", "candidate": "v1", "criterion": "к"}
+    mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    live = dict(card, status="ready", version=3, released_at=mod.iso(), release_evidence="outputs/x.log", release_candidate="v1")
+    a = mod.assess({"tasks": [live], "entries": _probe_audits("c1", "v1")}, cfg, state)
+    types = [x["type"] for x in a.actions]
+    assert "adopt_release" in types and "fix_news" not in types, a.actions
+    board = _NewsBoard()
+    mod.apply(cfg, state, board, {"tasks": [live], "entries": []}, a)
+    adopted = [w for w in board.writes if w[1] == "c1"][0][2]
+    assert adopted["status"] == "released" and adopted["release_candidate"] == "v1"
+    assert not any(k in adopted for k in ("released_at", "release_evidence"))  # the proof fields stay as written, not blanked
+    rel = dict(live, status="released", version=4)
+    a2 = mod.assess({"tasks": [rel], "entries": _probe_audits("c1", "v1")}, cfg, state)
+    assert "c1: выпущено без новости" in a2.violations and [x for x in a2.actions if x["type"] == "news_catchup"]
+    # A card probed all-PASS before news became part of done is not sent back either: it releases, catch-up follows.
+    mod2, cfg2, st2 = _offline(tmp_path / "pass", extra_toml=NEWS_IN_RELEASE)
+    ready = dict(card, status="ready", version=3)
+    a3 = mod2.assess({"tasks": [ready], "entries": _probe_audits("c1", "v1")}, cfg2, st2)
+    assert "fix_news" not in [x["type"] for x in a3.actions] and "release_ok" in [x["type"] for x in a3.actions]
+
+
+def test_exhausted_publish_resumes_on_news_or_setup_change_and_never_reposts(tmp_path, monkeypatch):
+    log = tmp_path / "pub.log"
+    mod, cfg, state = _after_cfg(tmp_path, f"echo x >> {log}", verify="https://example.test/news", tries=1)
+    rel, entries = _due_cards(mod, cfg, state, ["a"], cfg.root)
+    pages = {"t": "nothing"}
+    monkeypatch.setattr(mod, "fetch_page", lambda url: pages["t"])
+    board = _Writes()
+    data = {"tasks": rel, "entries": entries}
+    mod.publish_news(cfg, state, board, data, mod.assess(data, cfg, state))
+    assert state.data["news_publish"]["a"]["exhausted"] and board.writes[-1][2]["news"].startswith("publish-failed")
+    # Lean's own publish-failed mark bumps the card version: that alone never restarts the round.
+    marked = {"tasks": [dict(t, version=t["version"] + 1, news=board.writes[-1][2]["news"]) for t in rel], "entries": entries}
+    _shift(monkeypatch, mod, 30)
+    a = mod.assess(marked, cfg, state)
+    assert a.news_due == [] and any(v.startswith("a: новость не опубликована") for v in a.violations)
+    # The owner fixes the title to what the feed shows: due again, verified, published — the post is not repeated.
+    pages["t"] = "<h2>Экспорт в PDF</h2>"
+    fixed = {"tasks": [dict(t, version=9, news_title="Экспорт в PDF") for t in rel], "entries": entries}
+    a = mod.assess(fixed, cfg, state)
+    assert a.news_due == ["a"] and not [v for v in a.violations if "новость не опубликована" in v]
+    mod.publish_news(cfg, state, board, fixed, a)
+    assert board.writes[-1][2]["news_published_at"] and log.read_text().count("x") == 1
+    # A setup change (verify_tries) also gives an exhausted card a fresh round.
+    mod2, cfg2, st2 = _after_cfg(tmp_path / "b", "true", verify="https://example.test/news", tries=1)
+    rel2, ent2 = _due_cards(mod2, cfg2, st2, ["b"], cfg2.root)
+    monkeypatch.setattr(mod2, "fetch_page", lambda url: "nothing")
+    d2 = {"tasks": rel2, "entries": ent2}
+    mod2.publish_news(cfg2, st2, _Writes(), d2, mod2.assess(d2, cfg2, st2))
+    assert mod2.assess(d2, cfg2, st2).news_due == []
+    cfg2.news["verify_tries"] = 5
+    assert mod2.assess(d2, cfg2, st2).news_due == ["b"]
+
+
+def test_batch_that_posted_then_failed_never_reposts_visible_cards(tmp_path, monkeypatch):
+    log = tmp_path / "pub.log"
+    mod, cfg, state = _after_cfg(tmp_path, f'echo "$LEAN_TASK_IDS" >> {log}; exit 1', verify="https://example.test/news")
+    rel, entries = _due_cards(mod, cfg, state, ["a", "b"], cfg.root)
+    pages = {"t": "<p>Новость a</p>"}  # the command posted a, then failed before b
+    monkeypatch.setattr(mod, "fetch_page", lambda url: pages["t"])
+    board = _Writes()
+    data = {"tasks": rel, "entries": entries}
+    mod.publish_news(cfg, state, board, data, mod.assess(data, cfg, state))
+    assert [w[1] for w in board.writes] == ["a"] and state.data["news_publish"]["b"]["tries"] == 1
+    _shift(monkeypatch, mod, 2)
+    left = {"tasks": [t for t in rel if t["id"] == "b"], "entries": entries}
+    mod.publish_news(cfg, state, board, left, mod.assess(left, cfg, state))
+    assert log.read_text().split() == ["a", "b", "b"]  # retry posts only b, never a again
+
+
+def test_after_release_catchup_card_publishes_without_a_release(tmp_path):
+    log = tmp_path / "pub.log"
+    mod, cfg, state = _after_cfg(tmp_path, f'echo "$LEAN_TASK_IDS" >> {log}')
+    cfg.release["mode"] = "executor"  # even with automatic releases: no production release for a text
+    d = cfg.root / "outputs" / "lean" / "news-c1"
+    d.mkdir(parents=True)
+    (d / "news.md").write_text("# Экспорт\n", encoding="utf-8")
+    nc = {"id": "news-c1", "version": 1, "title": "Новость: Экспорт", "candidate": "v1", "criterion": "к", "news_for": "c1",
+          "news_title": "Экспорт", "news_path": "outputs/lean/news-c1/news.md"}
+    mod.assess({"tasks": [dict(nc, status="in_progress")], "entries": []}, cfg, state)
+    ready = dict(nc, status="ready", version=2)
+    data = {"tasks": [ready], "entries": _probe_audits("news-c1", "v1")}
+    a = mod.assess(data, cfg, state)
+    assert a.news_due == ["news-c1"] and "release" not in [x["type"] for x in a.actions], a.actions
+    board = _Writes()
+    mod.publish_news(cfg, state, board, data, a)
+    w = board.writes[-1][2]
+    assert w["status"] == "done" and w["news_published_at"] and log.read_text().split() == ["news-c1"]
+    closed = dict(ready, status="done", version=3, news_published_at=w["news_published_at"])
+    a2 = mod.assess({"tasks": [closed], "entries": _probe_audits("news-c1", "v1")}, cfg, state)
+    assert a2.metrics["released_1h"] == 0 and not [v for v in a2.violations if "новост" in v]
+    # A news text is never the production version, even if a release run marked it released with a candidate.
+    real = {"id": "c1", "status": "released", "candidate": "prod1", "released_at": _at(mod, -2), "version": 5}
+    shipped = dict(closed, status="released", released_at=_at(mod, -1), release_candidate="junk")
+    assert mod.production_base(cfg, [real, shipped])["version"] == "prod1"
+    # The catch-up criterion is one a probe can confirm before publishing; the executor writes the base as candidate.
+    fields = mod.news_catchup_fields(cfg, {"id": "c1", "title": "Экспорт"})
+    assert "после проб он опубликован" in fields["criterion"] and "видна на проде" not in fields["criterion"]
+    assert "в candidate запиши рабочую версию" in mod.news_step(cfg, nc)
+    # [enforce] news = false: lean does not publish, so the card takes the normal release path instead of sitting.
+    cfg.enforce_overrides["news"] = False
+    st3 = mod.State(tmp_path / "s3")
+    mod.assess({"tasks": [dict(nc, status="in_progress")], "entries": []}, cfg, st3)
+    a3 = mod.assess(data, cfg, st3)
+    assert a3.news_due == [] and "release" in [x["type"] for x in a3.actions], a3.actions
+
+
+def test_unconfirmed_in_release_entry_stays_an_andon_past_a_day(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml=NEWS_IN_RELEASE + '[release]\nmode = "executor"\n')
+    state.data["news_since"] = _at(mod, -72)
+    state.data["dispatched"]["c1"] = {"retries": 0}
+    rel = {"id": "c1", "version": 3, "status": "done", "title": "Т", "candidate": "v1", "news_title": "Экспорт",
+           "released_at": _at(mod, -30)}
+    a = mod.assess({"tasks": [rel], "entries": _probe_audits("c1", "v1")}, cfg, state)
+    assert any("выпуск не подтвердил её на проде" in v and "news_published_at" in v for v in a.violations), a.violations
+    a = mod.assess({"tasks": [dict(rel, news_published_at=mod.iso())], "entries": _probe_audits("c1", "v1")}, cfg, state)
+    assert not [v for v in a.violations if "новост" in v]
+
+
+def test_in_release_publish_hook_always_runs_after_the_release(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml=NEWS_IN_RELEASE + 'publish_cmd = "true"\n[release]\nmode = "executor"\n')
+    brief = mod.brief_release(cfg, {"id": "c1", "title": "Т", "candidate": "v1"}, "v1", "r")
+    step = brief.split("4a.")[1].split("5.")[0]
+    assert "конвейер сам запустит команду публикации" in step and "Поля news_* не пиши" in step
+    state.data["dispatched"]["c1"] = {"retries": 0}
+    rel = {"id": "c1", "version": 3, "status": "released", "title": "Т", "candidate": "v1", "news_title": "Экспорт",
+           "released_at": mod.iso()}
+    a = mod.assess({"tasks": [rel], "entries": _probe_audits("c1", "v1")}, cfg, state)
+    assert a.news_due == ["c1"]
+    # after_release with the release run publishing (no publish_cmd): a news-only card is not redeployed.
+    mod2, cfg2, _ = _offline(tmp_path / "x", extra_toml='[release]\nmode = "executor"\n[news]\nmode = "after_release"\n')
+    assert "рабочую среду не переключай" in mod2.brief_release(cfg2, {"id": "n", "title": "Т", "candidate": "v1"}, "v1", "r")
+
+
+def test_doctor_warns_when_automatic_release_has_no_base_cmd(tmp_path, capsys):
+    mod, cfg, _ = _offline(tmp_path, extra_toml='[release]\nmode = "executor"\n')
+    mod.doctor(cfg)
+    doc = json.loads(capsys.readouterr().out)
+    assert any(w.startswith("release.base_cmd пуст") for w in doc["warnings"]), doc
+    mod2, cfg2, _ = _offline(tmp_path / "b", extra_toml='[release]\nmode = "executor"\nbase_cmd = "git rev-parse prod"\n')
+    mod2.doctor(cfg2)
+    assert not any(w.startswith("release.base_cmd") for w in json.loads(capsys.readouterr().out)["warnings"])
