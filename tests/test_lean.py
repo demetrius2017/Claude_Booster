@@ -573,3 +573,442 @@ def test_builtin_board_refuses_rule_violations(h: Harness):
     code, msg = _expect_refusal(h, "task", "w3", {"title": "W3", "status": "open", "due": {"bad": 1}}, 0)
     assert code == 400
     assert h.get("/api/workspace?view=queue")["tasks"]
+
+
+# ───────────── idle andon, self-holds, asks inbox, board throughput ─────────────
+
+def _offline(tmp_path, extra_limits="", extra_board="", extra_toml=""):
+    """Config + state for calling assess() directly (no board process, no workers)."""
+    mod = _load_module()
+    root = tmp_path / "offline"
+    (root / ".claude").mkdir(parents=True)
+    cfg_path = root / ".claude" / "lean.toml"
+    cfg_path.write_text(f"""
+[project]
+name = "Офлайн"
+root = {json.dumps(str(root))}
+[board]
+adapter = "external"
+url = "http://127.0.0.1:9"
+{extra_board}
+[limits]
+{extra_limits}
+{extra_toml}
+""", encoding="utf-8")
+    cfg = mod.load_config(cfg_path)
+    state = mod.State(tmp_path / "offline-state")
+    return mod, cfg, state
+
+
+def _at(mod, offset_hours: float) -> str:
+    return (mod.now() + mod.timedelta(hours=offset_hours)).isoformat(timespec="seconds")
+
+
+def test_idle_andon_after_idle_minutes_and_clears_when_work_appears(tmp_path, monkeypatch):
+    mod, cfg, state = _offline(tmp_path, "idle_minutes = 60")
+    hold = {"id": "h1", "version": 1, "status": "hold", "title": "Ждёт", "blocker": "x", "blocker_owner": "Инженер",
+            "due": _at(mod, 48)}
+    data = {"tasks": [hold, {"id": "d1", "version": 1, "status": "open", "deferred": "yes", "title": "Отложено"}], "entries": []}
+    a = mod.assess(data, cfg, state)
+    assert a.metrics["idle_minutes"] == 0 and not a.metrics["andon"]
+    assert not any(v.startswith("АНДОН") for v in a.violations)
+    real_now = mod.now
+    monkeypatch.setattr(mod, "now", lambda: real_now() + mod.timedelta(minutes=150))
+    a = mod.assess(data, cfg, state)
+    assert a.metrics["andon"] and a.metrics["idle_minutes"] >= 150
+    assert a.violations[0].startswith("АНДОН: линия стоит 2 ч — нет работы в очереди; причины: удержаний у людей 1, на себя 0, без критерия 0, отложено 1"), a.violations
+    # Work appears -> the andon clears and idle_since is reset.
+    data["tasks"].append({"id": "w1", "version": 1, "status": "open", "title": "Работа", "criterion": "крит"})
+    a = mod.assess(data, cfg, state)
+    assert a.metrics["idle_minutes"] is None and not a.metrics["andon"] and state.data["idle_since"] is None
+    assert not any(v.startswith("АНДОН") for v in a.violations)
+
+
+def test_andon_title_in_status_note_observe_mode(tmp_path):
+    h = Harness(tmp_path, idle_minutes=0.001)
+    try:
+        h.edit_toml("max_returns = 2", "max_returns = 2\nidle_minutes = 0.001")
+        h.set_enforce(False)
+        h.post("task", "wait", {"title": "Ждёт", "status": "hold", "blocker": "x", "blocker_owner": "Инженер",
+                                "due": "2030-01-01T10:00:00+01:00"}, 0)
+        h.tick()
+        time.sleep(0.2)
+        out = h.tick()
+        assert any(v.startswith("АНДОН: линия стоит") for v in out["violations"]), out
+        note = next(e for e in h.entries() if e["id"] == "lean-status")
+        assert note["title"].startswith("АНДОН · ")
+        assert h.task("wait")["status"] == "hold"  # a signal, not an action
+    finally:
+        h.close()
+
+
+def test_pure_self_hold_is_not_an_ask_reopens_once_then_asks_owner(h: Harness):
+    h.post("task", "me", {"title": "На себя", "status": "hold", "blocker": "сверить выгрузку", "owner": "Руководитель",
+                          "blocker_owner": "Codex · проверить в разрешённом сеансе.", "due": "2030-01-01T10:00:00+01:00",
+                          "criterion": "крит"}, 0)
+    h.set_scenario(executor="silent", sleep=20)
+    try:
+        out = h.tick()
+        assert any(a.startswith("сделано · reopen me") for a in out["actions"]), out
+        assert any("me: удержание на себя (адресат — исполнитель)" in v for v in out["violations"]), out
+        assert out["metrics"]["self_holds"] == 1 and out["metrics"]["holds_external"] == 0
+        asks = (h.root / "outputs" / "lean" / "asks.md").read_text(encoding="utf-8")
+        assert "**me**" not in asks
+        t = h.task("me")
+        assert t["status"] in {"open", "in_progress"}
+        h.post("task", "me", {"status": "hold", "blocker": "сверить выгрузку"}, t["version"])
+        out = h.tick()
+        assert not any("reopen me" in a for a in out["actions"]), out
+        assert any("me: удержание на себя повторилось после возврата в очередь — нужен человек" in v for v in out["violations"]), out
+        asks = (h.root / "outputs" / "lean" / "asks.md").read_text(encoding="utf-8")
+        assert "## Руководитель · 1" in asks and "**me**" in asks
+    finally:
+        for r in h.state()["runs"].values():
+            if r["status"] == "running":
+                try:
+                    os.killpg(os.getpgid(r["pid"]), 15)
+                except ProcessLookupError:
+                    pass
+
+
+def test_mixed_addressee_asks_only_the_human_part(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_board='executor_aliases = ["Робот"]')
+    data = {"tasks": [
+        {"id": "mix", "version": 1, "status": "hold", "blocker": "нужны входные данные", "due": _at(mod, 24),
+         "blocker_owner": "Держатель проекта А — комплект входных данных. Codex — сверка после получения."},
+        {"id": "mix2", "version": 1, "status": "hold", "blocker": "маршрут", "due": _at(mod, 30),
+         "blocker_owner": "Координатор Б — маршрут и ревью; Робот: контроль выдачи"},
+        {"id": "alias", "version": 1, "status": "hold", "blocker": "y", "due": _at(mod, 30), "blocker_owner": "Робот"},
+        {"id": "ext", "version": 1, "status": "hold", "blocker": "z", "due": _at(mod, 30), "blocker_owner": "Codex",
+         "hold_resolution": "external"},
+        {"id": "human", "version": 1, "status": "hold", "blocker": "w", "due": _at(mod, 30), "blocker_owner": "И. И. Петров"},
+    ], "entries": []}
+    a = mod.assess(data, cfg, state)
+    to = {q["task_id"]: q["to"] for q in a.asks}
+    # "external" on a pure executor addressee is a self-hold too (round 1 asked "Codex" itself).
+    assert to == {"mix": "Держатель проекта А — комплект входных данных", "mix2": "Координатор Б — маршрут и ревью",
+                  "human": "И. И. Петров"}
+    assert {q["task_id"]: q["addressee"] for q in a.asks}["mix"] == "Держатель проекта А"
+    assert a.metrics["self_holds"] == 2 and a.metrics["executor_waits"] == 4
+    assert {x["task_id"] for x in a.actions if x["type"] == "reopen"} == {"alias", "ext"}
+
+
+def test_addressee_with_initials_stays_whole_and_groups_with_pure_human(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+
+    def hold(tid, owner):
+        return {"id": tid, "version": 1, "status": "hold", "blocker": "x", "due": _at(mod, 24), "blocker_owner": owner}
+    data = {"tasks": [
+        hold("m1", "Петров С.В. — данные. Codex — сверка"), hold("p1", "Петров С.В."),
+        hold("m2", "И. И. Сидоров. Codex — сверка"), hold("m3", "ГИП Петров С. В. Codex — сверка"),
+        hold("m4", "ГИП/ГАП. Codex — сверка"), hold("m5", "Петров (тел. 8 800) — данные. Codex — сверка"),
+        hold("m6", "Сидоров, Codex — сверка"),
+    ], "entries": []}
+    a = mod.assess(data, cfg, state)
+    to = {q["task_id"]: q["to"] for q in a.asks}
+    assert to == {"m1": "Петров С.В. — данные", "p1": "Петров С.В.", "m2": "И. И. Сидоров", "m3": "ГИП Петров С. В",
+                  "m4": "ГИП/ГАП", "m5": "Петров (тел. 8 800) — данные", "m6": "Сидоров"}
+    names = {g["name"].casefold(): len(g["items"]) for g in a.groups}
+    assert names["петров с.в"] == 2 and names["гип/гап"] == 1, names
+    assert a.metrics["executor_waits"] == 6 and a.metrics["self_holds"] == 0
+
+
+def test_executor_name_forms_and_human_contractor(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+
+    def hold(tid, owner):
+        return {"id": tid, "version": 1, "status": "hold", "blocker": "x", "due": _at(mod, 24), "blocker_owner": owner}
+    data = {"tasks": [
+        hold("s1", "Codex проверить в сеансе"), hold("s2", "Codex, проверить"),
+        hold("h1", "Исполнитель: ООО «А.Б.»"), hold("h2", "Исполнитель — подрядчик (договор)"),
+        hold("h3", "Lean-менеджер Иванов"),
+    ], "entries": []}
+    a = mod.assess(data, cfg, state)
+    assert {q["task_id"] for q in a.asks} == {"h1", "h2", "h3"}
+    assert {x["task_id"] for x in a.actions if x["type"] == "reopen"} == {"s1", "s2"}
+
+
+def test_non_string_owner_does_not_break_assess(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    data = {"tasks": [
+        {"id": "nv", "version": 1, "status": "not_verified", "owner": ["Петров"]},
+        {"id": "nc", "version": 1, "status": "open", "owner": {"n": 1}},
+        {"id": "ex", "version": 1, "status": "open", "owner": "Codex"},
+        {"id": "hl", "version": 1, "status": "hold", "blocker": "x", "due": _at(mod, 24), "blocker_owner": ["Петров", "Codex"]},
+    ], "entries": []}
+    a = mod.assess(data, cfg, state)
+    to = {q["task_id"]: q["to"] for q in a.asks}
+    assert to == {"nv": "Петров", "nc": "1", "ex": "автор задачи", "hl": "Петров"}
+    assert all(isinstance(q["addressee"], str) for q in a.asks)
+
+
+def test_asks_grouped_ordered_and_escalated(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "escalate_hours = 24")
+
+    def hold(tid, owner, due_h):
+        return {"id": tid, "version": 1, "status": "hold", "blocker": f"нужно {tid}", "blocker_owner": owner, "due": _at(mod, due_h)}
+    data = {"tasks": [
+        hold("b1", "Бета", 10), hold("a2", "альфа  — ответ по схеме", -2), hold("a1", "Альфа", -50),
+        hold("a3", "Альфа", 5), hold("c1", "Гамма", -30), hold("d1", "Дельта", 2),
+    ], "entries": []}
+    a = mod.assess(data, cfg, state)
+    assert [g["name"] for g in a.groups] == ["Альфа", "Гамма", "Дельта", "Бета"]
+    assert [q["task_id"] for q in a.groups[0]["items"]] == ["a1", "a2", "a3"]
+    assert a.metrics["asks_overdue"] == 3 and a.metrics["addressees"] == 4
+    esc = [v for v in a.violations if v.startswith("Просрочено")]
+    assert len(esc) == 1 and esc[0].startswith("Просрочено 2 вопросов дольше 24 ч: самый старый a1 → Альфа (срок "), esc
+
+    class Rec:
+        def __init__(self):
+            self.notes = {}
+
+        def upsert(self, kind, key, fields):
+            self.notes[key] = fields
+    cfg.root.joinpath("outputs").mkdir(exist_ok=True)
+    board = Rec()
+    mod.write_notes(cfg, state, board, a, [])
+    md = (cfg.outputs_dir / "asks.md").read_text(encoding="utf-8")
+    assert md.index("## Просрочено · 3") < md.index("## Альфа · 3 (просрочено 2)") < md.index("## Гамма · 1 (просрочено 1)") \
+        < md.index("## Дельта · 1 (просрочено 0)") < md.index("## Бета · 1 (просрочено 0)")
+    assert md.count("СРОК ПРОШЁЛ") == 3
+    note = board.notes["lean-asks"]
+    assert note["title"] == "Вопросы людям · 6 (просрочено 3)"
+    assert note["body"].startswith("Кому: Альфа 3 (просрочено 2); Гамма 1 (просрочено 1); Дельта 1; Бета 1.") and len(note["body"]) <= 500
+    assert "Выпуски по доске: 24 ч — 0, 7 дней — 0" in board.notes["lean-status"]["body"]
+
+
+def test_board_throughput_from_released_at(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_limits='ignore_workstreams = ["служебное"]')
+    data = {"tasks": [
+        {"id": "r1", "version": 1, "status": "released", "released_at": _at(mod, -2), "updated_at": _at(mod, -1)},
+        {"id": "r2", "version": 1, "status": "done", "released_at": _at(mod, -50)},
+        {"id": "r3", "version": 1, "status": "released", "released_at": _at(mod, -400)},
+        {"id": "r4", "version": 1, "status": "released", "updated_at": _at(mod, -3)},       # no released_at: throughput by updated_at
+        {"id": "r5", "version": 1, "status": "released", "released_at": "вчера", "updated_at": _at(mod, -1)},  # unknown
+        {"id": "r6", "version": 1, "status": "released", "released_at": _at(mod, -1), "workstream": "служебное"},
+        {"id": "o1", "version": 1, "status": "open", "released_at": _at(mod, -1), "criterion": "к"},
+    ], "entries": []}
+    m = mod.assess(data, cfg, state).metrics
+    assert (m["released_24h"], m["released_7d"], m["released_unparsed"]) == (2, 3, 1), m
+    assert m["lead_hours_median"] is None  # lead time is not guessed from board dates
+
+
+@pytest.mark.parametrize("limits,board,needle", [
+    ("idle_minutes = 0", "", "limits.idle_minutes"),
+    ("escalate_hours = -1", "", "limits.escalate_hours"),
+    ('escalate_hours = "сутки"', "", "limits.escalate_hours"),
+    ("idle_minutes = true", "", "limits.idle_minutes"),
+    ("idle_minutes = inf", "", "limits.idle_minutes"),
+    ("", 'executor_aliases = "Робот"', "board.executor_aliases"),
+    ("", 'executor_aliases = ["Робот", " "]', "board.executor_aliases"),
+])
+def test_config_validation_of_new_keys(tmp_path, limits, board, needle):
+    with pytest.raises(Exception) as info:
+        _offline(tmp_path, limits, board)
+    assert type(info.value).__name__ == "LeanError" and needle in str(info.value) and info.value.code == 2
+
+
+# ───────────── external self-holds, per-person asks index ─────────────
+
+class _Notes:
+    def __init__(self):
+        self.notes = {}
+
+    def upsert(self, kind, key, fields):
+        self.notes[key] = fields
+
+
+def _notes(mod, cfg, state, a):
+    cfg.root.joinpath("outputs").mkdir(exist_ok=True)
+    board = _Notes()
+    mod.write_notes(cfg, state, board, a, [])
+    return (cfg.outputs_dir / "asks.md").read_text(encoding="utf-8"), board.notes
+
+
+def test_external_on_executor_only_addressee_is_a_self_hold_reopened_once_then_owner(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    hold = {"id": "x1", "version": 3, "status": "hold", "blocker": "сверить", "due": _at(mod, 24), "owner": "Руководитель",
+            "blocker_owner": "Codex · проверить в разрешённом сеансе.", "hold_resolution": "external"}
+    a = mod.assess({"tasks": [hold], "entries": []}, cfg, state)
+    assert a.asks == [] and a.metrics["self_holds"] == 1 and a.metrics["holds_external"] == 0
+    assert [x["key"] for x in a.actions if x["type"] == "reopen"] == ["reopen:x1:3"]
+    v = next(v for v in a.violations if v.startswith("x1: удержание на себя (адресат — исполнитель)"))
+    assert "метка external противоречит адресату" in v
+    # Reopened once already (the existing reopen path recorded it) and back on hold: a question to the card owner.
+    state.data["returns"]["reopen:x1:3"] = mod.iso()
+    a = mod.assess({"tasks": [{**hold, "version": 5}], "entries": []}, cfg, state)
+    assert not any(x["type"] == "reopen" for x in a.actions)
+    assert [(q["task_id"], q["to"], q["resolution"]) for q in a.asks] == [("x1", "Руководитель", "self-repeat")]
+    v = next(v for v in a.violations if "повторилось после возврата" in v)
+    assert v.startswith("x1: удержание на себя повторилось") and "метка external противоречит адресату" in v
+
+
+def test_external_mixed_asks_only_humans_and_does_not_reopen(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    data = {"tasks": [{"id": "x2", "version": 1, "status": "hold", "blocker": "маршрут", "due": _at(mod, 24),
+                       "blocker_owner": "Координатор Икс — маршрут и ревью. Codex — контроль выдачи и сметы.",
+                       "hold_resolution": "external"}], "entries": []}
+    a = mod.assess(data, cfg, state)
+    assert [(q["to"], q["resolution"]) for q in a.asks] == [("Координатор Икс — маршрут и ревью", "external")]
+    assert not any(x["type"] == "reopen" for x in a.actions)
+    assert a.metrics["self_holds"] == 0 and a.metrics["executor_waits"] == 1 and a.metrics["holds_external"] == 1
+    assert not any("external" in v for v in a.violations)
+
+
+PEOPLE = '[people]\n"Анна Смирнова" = ["Анна", "Смирнова"]\n"Борис Ким" = ["Борис"]\n'
+
+
+def test_people_fan_out_counts_order_and_notes(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml=PEOPLE)
+
+    def hold(tid, owner, due_h):
+        return {"id": tid, "version": 1, "status": "hold", "blocker": f"нужно {tid}", "blocker_owner": owner, "due": _at(mod, due_h)}
+    data = {"tasks": [
+        hold("p1", "Анна Смирнова · пользовательская приёмка", -10),
+        hold("p2", "Анна и Борис Ким", -2),
+        hold("p3", "Разработчик экспорта и Анна", 5),
+        hold("p4", "Владелец политики — Борис", 8),
+        hold("s1", "Аннабель Ли", 3),
+        hold("s2", "Петров; Codex — передать Анна", 4),
+    ], "entries": []}
+    a = mod.assess(data, cfg, state)
+    assert [(g["name"], [q["task_id"] for q in g["items"]]) for g in a.groups] == [
+        ("Анна Смирнова", ["p1", "p2", "p3"]), ("Борис Ким", ["p2", "p4"]), ("Аннабель Ли", ["s1"]), ("Петров", ["s2"])]
+    m = a.metrics
+    assert (m["asks"], m["asks_overdue"], m["addressees"], m["people_with_asks"]) == (6, 2, 4, 2)
+    md, notes = _notes(mod, cfg, state, a)
+    assert md.index("## Просрочено · 2") < md.index("## Анна Смирнова · 3 (просрочено 2)") \
+        < md.index("## Борис Ким · 2 (просрочено 1)") < md.index("## Аннабель Ли · 1") < md.index("## Петров · 1")
+    assert "- p2 → Анна Смирнова, Борис Ким (срок " in md and md.count("- p2 → ") == 1
+    assert md.count("**p2** · Анна и Борис Ким") == 2  # full addressee under each person
+    assert "**p1** · Анна Смирнова · пользовательская приёмка" in md
+    assert notes["lean-asks"]["title"] == "Вопросы людям · 6 (просрочено 2)"
+    assert notes["lean-asks"]["body"].startswith("Кому: Анна Смирнова 3 (просрочено 2); Борис Ким 2 (просрочено 1); Аннабель Ли 1; Петров 1.")
+    assert notes["lean-asks"]["body"].count("p2→") == 1
+    assert "адресатов 4 (из них людей из [people] 2)" in notes["lean-status"]["body"]
+
+
+@pytest.mark.parametrize("owner,expected", [
+    ("АННА — ответ", ["Анна Смирнова"]), ("смирнова", ["Анна Смирнова"]), ("Аннабель", []), ("Ганна", []),
+    ("Анна   Смирнова", ["Анна Смирнова"]), ("Борисов", []), ("(Борис)", ["Борис Ким"]), ("Борис, Анна", ["Анна Смирнова", "Борис Ким"]),
+])
+def test_people_match_whole_words_case_insensitive(tmp_path, owner, expected):
+    mod, cfg, state = _offline(tmp_path, extra_toml=PEOPLE)
+    data = {"tasks": [{"id": "w", "version": 1, "status": "hold", "blocker": "x", "due": _at(mod, 24), "blocker_owner": owner}],
+            "entries": []}
+    assert mod.assess(data, cfg, state).asks[0]["people"] == expected
+
+
+@pytest.mark.parametrize("toml,needle", [
+    ('[people."Анна"]\nx = 1', "people.Анна должен быть списком"),
+    ('[people]\n"Анна" = "Анна"', "people.Анна должен быть списком"),
+    ('[people]\n"Анна" = ["", "А"]', "people.Анна должен быть списком"),
+    ('[people]\n"Анна" = [1]', "people.Анна должен быть списком"),
+    ('[people]\n" " = []', "имя должно быть непустой строкой"),
+    ('[people]\n"Анна" = ["—"]', "без букв и цифр"),
+    ('[people]\n"Анна Смирнова" = ["Анна"]\n"Анна Ким" = ["анна"]', "указан и у «Анна Смирнова», и у «Анна Ким»"),
+    ('[people]\n"Анна" = []\n"анна" = []', "указано дважды"),
+])
+def test_people_config_validation(tmp_path, toml, needle):
+    with pytest.raises(Exception) as info:
+        _offline(tmp_path, extra_toml=toml)
+    assert type(info.value).__name__ == "LeanError" and needle in str(info.value) and info.value.code == 2, str(info.value)
+
+
+def test_people_non_table_is_refused(tmp_path):
+    mod = _load_module()
+    with pytest.raises(mod.LeanError) as info:
+        mod.load_people("Анна")
+    assert info.value.code == 2 and "people должен быть таблицей" in str(info.value)
+
+
+def test_people_display_name_is_an_alias_and_empty_alias_list_is_valid(tmp_path):
+    mod, cfg, _ = _offline(tmp_path, extra_toml='[people]\n"Анна  Смирнова" = []\n"Борис" = ["Борис", "Ким"]')
+    assert cfg.raw["people"] == {"Анна Смирнова": ["Анна Смирнова"], "Борис": ["Борис", "Ким"]}
+
+
+def test_without_people_inbox_is_identical_to_string_grouping(tmp_path):
+    def run(sub, extra):
+        mod, cfg, state = _offline(tmp_path / sub, extra_toml=extra)
+
+        def hold(tid, owner, due_h):
+            return {"id": tid, "version": 1, "status": "hold", "blocker": f"нужно {tid}", "blocker_owner": owner, "due": _at(mod, due_h)}
+        data = {"tasks": [
+            hold("b1", "Бета", 10), hold("a2", "альфа  — ответ по схеме", -2), hold("a1", "Альфа", -50),
+            hold("a3", "Альфа; Codex — сверка", 5), hold("c1", "Гамма и Бета", -30),
+            {"id": "q1", "version": 1, "status": "open", "owner": "Дельта"},
+        ], "entries": []}
+        a = mod.assess(data, cfg, state)
+        md, notes = _notes(mod, cfg, state, a)
+        return a, md, notes
+    base, md0, n0 = run("none", "")
+    same, md1, n1 = run("unmatched", '[people]\n"Зета" = ["Омега"]')
+    assert cfg_free_groups(base) == cfg_free_groups(same) and md0 == md1
+    assert n0["lean-asks"] == {**n1["lean-asks"], "timing": n0["lean-asks"]["timing"]}
+    assert base.metrics["people_with_asks"] == same.metrics["people_with_asks"] == 0
+    assert base.metrics["addressees"] == same.metrics["addressees"] == 4
+    assert "из них людей" not in n0["lean-status"]["body"]
+    assert [g["name"] for g in base.groups] == ["Альфа", "Гамма и Бета", "Бета", "Дельта"]  # no due date sorts last
+
+
+def cfg_free_groups(a):
+    return [(g["name"], g["overdue"], [q["task_id"] for q in g["items"]]) for g in a.groups]
+
+
+@pytest.mark.parametrize("owner,to", [
+    ("Codex и Анна", "Анна"),
+    ("Codex, Анна", "Анна"),
+    ("Codex/Анна", "Анна"),
+    ("Codex и Анна — приёмка", "Анна — приёмка"),
+    ("Codex — сверка\nАнна", "Анна"),
+    ("Анна\nCodex — сверка", "Анна"),
+])
+def test_external_human_after_executor_or_line_break_is_asked(tmp_path, owner, to):
+    mod, cfg, state = _offline(tmp_path)
+    data = {"tasks": [{"id": "e1", "version": 1, "status": "hold", "blocker": "x", "due": _at(mod, 24),
+                       "blocker_owner": owner, "hold_resolution": "external"}], "entries": []}
+    a = mod.assess(data, cfg, state)
+    assert [(q["to"], q["resolution"]) for q in a.asks] == [(to, "external")]
+    assert a.metrics["self_holds"] == 0 and a.metrics["executor_waits"] == 1
+    assert not any(x["type"] == "reopen" for x in a.actions) and not any("external" in v for v in a.violations)
+
+
+@pytest.mark.parametrize("owner", ["Codex, проверить выгрузку", "Codex и lean", "Codex и Lean — сверка", "Codex\nCodex"])
+def test_executor_joined_only_with_executor_or_lowercase_task_stays_a_self_hold(tmp_path, owner):
+    mod, cfg, state = _offline(tmp_path)
+    data = {"tasks": [{"id": "e2", "version": 1, "status": "hold", "blocker": "x", "due": _at(mod, 24),
+                       "blocker_owner": owner}], "entries": []}
+    a = mod.assess(data, cfg, state)
+    assert a.asks == [] and a.metrics["self_holds"] == 1
+
+
+def test_multiline_human_addressee_splits_into_parts(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    data = {"tasks": [{"id": "m1", "version": 1, "status": "hold", "blocker": "x", "due": _at(mod, 24),
+                       "blocker_owner": "Альфа\nБета"}], "entries": []}
+    q = mod.assess(data, cfg, state).asks[0]
+    assert q["to"] == "Альфа; Бета" and q["addressee"] == "Альфа, Бета"
+
+
+@pytest.mark.parametrize("people,owner,expected", [
+    ('"Анна Смирнова" = ["Анна"]\n"Анна Ким" = []', "Анна Ким — приёмка", ["Анна Ким"]),
+    ('"Иван Петров" = ["Иван"]\n"Петров" = []', "Иван Петров", ["Иван Петров"]),
+    ('"Анна Смирнова" = ["Анна"]\n"Анна Ким" = []', "Анна и Анна Ким", ["Анна Смирнова", "Анна Ким"]),
+    ('"Петров" = []\n"Иван Петров" = ["Иван"]', "Петров и Иван", ["Петров", "Иван Петров"]),
+])
+def test_people_longest_form_wins_and_consumes_its_span(tmp_path, people, owner, expected):
+    mod, cfg, state = _offline(tmp_path, extra_toml="[people]\n" + people)
+    data = {"tasks": [{"id": "w", "version": 1, "status": "hold", "blocker": "x", "due": _at(mod, 24), "blocker_owner": owner}],
+            "entries": []}
+    assert mod.assess(data, cfg, state).asks[0]["people"] == expected
+
+
+@pytest.mark.parametrize("board,people", [
+    ('executor_aliases = ["Робот"]', '"Робот Ким" = ["Робот"]'),
+    ('executor_aliases = ["Робот"]', '"Ким" = ["робот"]'),
+    ("", '"Codex Ким" = []'),
+])
+def test_people_form_that_names_the_executor_is_refused(tmp_path, board, people):
+    with pytest.raises(Exception) as info:
+        _offline(tmp_path, extra_toml="[people]\n" + people, extra_board=board)
+    assert type(info.value).__name__ == "LeanError" and info.value.code == 2 and "имени исполнителя" in str(info.value)

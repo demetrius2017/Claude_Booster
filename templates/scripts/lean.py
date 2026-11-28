@@ -8,8 +8,11 @@ in prose that agents re-read: the technologist watches the board, keeps work in
 progress within limits, hands one card at a time to a fresh short-lived
 executor, launches independent UI and backend probes when a card is ready,
 returns a card to work when a probe fails, blocks a release without passing
-probes, parks holds that name neither a human nor a date, collects every
-question to people in one inbox, and triggers the release news. Each executor
+probes, parks holds that name neither a human nor a date, reopens holds the
+executor placed on itself (once), collects every question to people in one
+inbox grouped by addressee with overdue escalation, raises an andon when the
+line stands idle longer than ``limits.idle_minutes``, and triggers the release
+news. Each executor
 starts with a small brief generated from the card, so no long-lived context
 accumulates.
 
@@ -77,6 +80,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import plistlib
 import re
@@ -100,7 +104,33 @@ ACTOR_DEFAULT = "lean"
 PRIORITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 OPEN_STATUSES = {"open", "in_progress", "ready", "hold", "not_verified"}
 QUOTA_RE = re.compile(r"usage limit|rate limit|too many requests|insufficient_quota|\bHTTP 429\b|\b429 Too Many\b|exceeded your (usage|quota)", re.I)
-EXECUTOR_ADDRESSEE_RE = re.compile(r"^\s*(codex|lean(-executor)?|исполнитель)\s*([(—·:-].*)?$", re.I)
+# Built-in executor names. A generic word like "исполнитель" is deliberately absent: on boards it usually means a human contractor.
+EXECUTOR_NAMES = r"codex|lean(?:-executor)?"
+# The executor name as a whole word ("Lean-менеджер" is a person, not the executor).
+EXECUTOR_WORD = r"(?:{names})(?!\w|-\w)"
+
+
+def _executor_patterns(names: str) -> tuple[re.Pattern, re.Pattern]:
+    """(segment-is-executor, segment splitter) for the given executor names.
+
+    A segment addresses the executor when it starts with the executor name as a whole word
+    ("Codex — сверка", "Codex, проверить", "Codex проверить"). Segments split on ";", newline,
+    a period or comma right before an executor name, and a sentence end (". " not after a one-letter
+    initial, followed by a capital letter), so initials ("Петров С. В.", "И. И. Петров"),
+    abbreviations ("тел. 8 800") and "ГИП/ГАП" stay whole. A joiner right after the executor name followed by a
+    capital ("Codex и Татьяна", "Codex, Татьяна", "Codex/Татьяна") is split in split_addressee (EXECUTOR_JOIN_RE).
+    """
+    word = EXECUTOR_WORD.format(names=names)
+    match = re.compile(rf"^\s*{word}", re.I)
+    split = re.compile(rf";|\n|[.,]\s*(?=(?i:{word}))|(?<!\b\w)\.\s+(?=[A-ZА-ЯЁ«\"])")
+    return match, split
+
+
+EXECUTOR_ADDRESSEE_RE, SEGMENT_SPLIT_RE = _executor_patterns(EXECUTOR_NAMES)
+# After the executor name: a joiner and a capitalised next word start another addressee ("Codex и Татьяна"),
+# while "Codex, проверить" stays one executor segment.
+EXECUTOR_JOIN_RE = re.compile(r"\s*(?:[,/&+]|\s(?:и|and)\s)\s*(?=[A-ZА-ЯЁ«\"])")
+ROLE_TAIL_RE = re.compile(r"\s+[—–·]\s+")
 MIN_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TERM", "SHELL", "USER", "LOGNAME", "SSH_AUTH_SOCK", "XDG_STATE_HOME")
 HERE = Path(__file__).resolve().parent
 
@@ -237,8 +267,16 @@ def load_config(path: Path) -> Config:
     if adapter == "builtin" and not port:
         port = int(url.rsplit(":", 1)[-1])
     limits = {"in_progress": 1, "ready": 2, "hold_days": 7, "stall_minutes": 45, "max_minutes": 180,
-              "executor_retries": 1, "max_returns": 2, "probe_slots": 2, "note_minutes": 10, "standard_chars": 4000}
+              "executor_retries": 1, "max_returns": 2, "probe_slots": 2, "note_minutes": 10, "standard_chars": 4000,
+              "idle_minutes": 60, "escalate_hours": 24}
     limits.update(raw.get("limits", {}))
+    for key in ("idle_minutes", "escalate_hours"):
+        value = limits[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not value > 0:
+            raise LeanError(f"limits.{key} должен быть положительным числом, сейчас {value!r}", 2)
+    aliases = board.get("executor_aliases", [])
+    if not isinstance(aliases, list) or not all(isinstance(x, str) and x.strip() for x in aliases):
+        raise LeanError(f"board.executor_aliases должен быть списком непустых строк, сейчас {aliases!r}", 2)
     executors = {"kind": "codex", "accounts": [], "model": "", "reasoning_effort": "",
                  "extra_args": ["--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check"],
                  "custom_command": "", "cooldown_minutes": 120, "pass_env": []}
@@ -264,6 +302,14 @@ def load_config(path: Path) -> Config:
     cfg_raw.setdefault("board", {}).setdefault("set_focus", adapter == "builtin")
     fields = cfg_raw["board"].get("criterion_fields", ["criterion"])
     cfg_raw["board"]["criterion_fields"] = list(fields) if isinstance(fields, list) else [str(fields)]
+    cfg_raw["board"]["executor_aliases"] = [x.strip() for x in aliases]
+    cfg_raw["people"] = load_people(raw.get("people"))
+    exec_match = executor_patterns_for(cfg_raw["board"]["executor_aliases"])[0]
+    for name, forms in cfg_raw["people"].items():
+        for form in forms:
+            if exec_match.match(form):
+                raise LeanError(f"people.{name}: «{form}» начинается с имени исполнителя — такой адресат считался бы "
+                                "исполнителем; уберите имя из board.executor_aliases или из [people]", 2)
     return Config(
         path=path, root=root, name=project.get("name") or root.name, adapter=adapter, url=url, port=port,
         actor=board.get("actor") or ACTOR_DEFAULT, enforce=bool(board.get("enforce", False)),
@@ -271,6 +317,65 @@ def load_config(path: Path) -> Config:
         limits=limits, executors=executors, probes=probes, news=news, standard_text=standard_text,
         authorizations=list(raw.get("authorizations", {}).get("rules", [])), raw=cfg_raw,
     )
+
+
+def load_people(value: Any) -> dict:
+    """[people]: display name -> aliases. Returns {name: [name, *aliases]} (whitespace collapsed, duplicates dropped).
+
+    Refuses (code 2) a non-table, an empty name, a value that is not a list of non-empty strings, a form without a
+    letter or digit, and one alias claimed by two people (an ask would land with the wrong person).
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise LeanError(f"people должен быть таблицей «имя = [псевдонимы]», сейчас {value!r}", 2)
+    people: dict = {}
+    owner_of: dict = {}
+    for name, aliases in value.items():
+        display = collapse(name) if isinstance(name, str) else ""
+        if not display:
+            raise LeanError(f"people: имя должно быть непустой строкой, сейчас {name!r}", 2)
+        if not isinstance(aliases, list) or not all(isinstance(x, str) and x.strip() for x in aliases):
+            raise LeanError(f"people.{display} должен быть списком непустых строк, сейчас {aliases!r}", 2)
+        if display.casefold() in {p.casefold() for p in people}:
+            raise LeanError(f"people: имя «{display}» указано дважды", 2)
+        forms: list = []
+        for alias in (display, *aliases):
+            alias = collapse(alias)
+            if not re.search(r"\w", alias):
+                raise LeanError(f"people.{display}: псевдоним «{alias}» без букв и цифр", 2)
+            key = alias.casefold()
+            if owner_of.get(key, display) != display:
+                raise LeanError(f"people: псевдоним «{alias}» указан и у «{owner_of[key]}», и у «{display}»", 2)
+            if key not in owner_of:
+                owner_of[key] = display
+                forms.append(alias)
+        people[display] = forms
+    return people
+
+
+def people_patterns(cfg: Config) -> list[tuple[int, str, re.Pattern]]:
+    """(config index, display name, whole-word matcher of one form), longest form first; empty without [people]."""
+    out = []
+    for index, (name, forms) in enumerate((cfg.raw.get("people") or {}).items()):
+        for form in forms:
+            body = r"\s+".join(map(re.escape, form.split()))
+            out.append((len(form), index, name, re.compile(rf"(?<!\w){body}(?!\w)", re.I)))
+    return [x[1:] for x in sorted(out, key=lambda x: -x[0])]
+
+
+def people_in(text: str, pats: list[tuple[int, str, re.Pattern]]) -> list[str]:
+    """People named in text, in config order. The longest form wins and consumes its span, so "Анна" of one person
+    does not also match inside "Анна Ким" of another."""
+    taken: list = []
+    found: dict = {}
+    for index, name, pat in pats:
+        for m in pat.finditer(text or ""):
+            if any(m.start() < end and start < m.end() for start, end in taken):
+                continue
+            taken.append(m.span())
+            found[name] = index
+    return sorted(found, key=found.get)
 
 
 def require_config(path_arg: str | None) -> Config:
@@ -352,7 +457,8 @@ class State:
         self.path = self.dir / "state.json"
         self.events = self.dir / "events.jsonl"
         self.data = {"schema": SCHEMA, "tasks": {}, "runs": {}, "accounts": {}, "notes": {},
-                     "probes": {}, "news": {}, "returns": {}, "dispatched": {}, "parked": {}, "seq": 0}
+                     "probes": {}, "news": {}, "returns": {}, "dispatched": {}, "parked": {}, "seq": 0,
+                     "idle_since": None}
         if self.path.is_file():
             try:
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
@@ -407,6 +513,72 @@ def accounts_available(cfg: Config, state: State) -> bool:
     return any(parse_ts(cool.get(a, {}).get("cooldown_until")) is None or parse_ts(cool[a]["cooldown_until"]) < now() for a in accounts)
 
 
+def executor_re(cfg: Config) -> tuple[re.Pattern, re.Pattern]:
+    return executor_patterns_for(cfg.raw.get("board", {}).get("executor_aliases") or [])
+
+
+def executor_patterns_for(aliases: list) -> tuple[re.Pattern, re.Pattern]:
+    if not aliases:
+        return EXECUTOR_ADDRESSEE_RE, SEGMENT_SPLIT_RE
+    return _executor_patterns(EXECUTOR_NAMES + "".join("|" + re.escape(a) for a in aliases))
+
+
+def collapse(text: Any) -> str:
+    if isinstance(text, (list, tuple)):
+        text = "; ".join(collapse(x) for x in text if collapse(x))
+    elif isinstance(text, dict):
+        text = "; ".join(collapse(v) for v in text.values() if collapse(v))
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def split_addressee(text: str, pats: tuple[re.Pattern, re.Pattern]) -> tuple[list[str], list[str]]:
+    """Split an addressee into (human segments, executor segments)."""
+    match, split = pats
+    humans, executors = [], []
+    pending = list(split.split(text or ""))
+    while pending:
+        seg = collapse(pending.pop(0)).strip(".,; ").lstrip("—–·- ")
+        if not seg:
+            continue
+        m = match.match(seg)
+        if not m:
+            humans.append(seg)
+            continue
+        join = EXECUTOR_JOIN_RE.match(seg, m.end())
+        if join:  # "Codex и Татьяна": the executor name alone, the rest is classified again
+            executors.append(seg[:m.end()].strip())
+            pending.insert(0, seg[join.end():])
+        else:
+            executors.append(seg)
+    return humans, executors
+
+
+def addressee_text(value: Any) -> str:
+    """An addressee as one line; a line break separates addressees, so it becomes "; " (collapse would merge them)."""
+    if isinstance(value, str):
+        value = re.sub(r"\s*\n\s*", "; ", value.strip())
+    elif isinstance(value, (list, tuple)):
+        value = [addressee_text(x) for x in value]
+    return collapse(value)
+
+
+def human_addressee(owner: Any, pats: tuple[re.Pattern, re.Pattern], fallback: str) -> str:
+    """A card owner as a question recipient: the fallback role when it is empty or names the executor."""
+    owner = collapse(owner)
+    return owner if owner and not pats[0].match(owner) else fallback
+
+
+def addressee_name(to: Any) -> str:
+    """Grouping form of an addressee: each part without its role tail ("Координатор — ревью" -> "Координатор")."""
+    to = collapse(to) or "?"
+    heads = []
+    for part in re.split(r";\s*", to):
+        head = ROLE_TAIL_RE.split(part, 1)[0].strip(".,; ") or part.strip()
+        if head and head.casefold() not in {h.casefold() for h in heads}:
+            heads.append(head)
+    return ", ".join(heads) or to
+
+
 @dataclass
 class Assessment:
     tasks: list
@@ -422,6 +594,7 @@ class Assessment:
     probes_by_task: dict
     fails: list                # FAIL audits touching ready/released cards
     metrics: dict
+    groups: list = field(default_factory=list)  # asks grouped by addressee, most overdue first
 
 
 def assess(data: dict, cfg: Config, state: State) -> Assessment:
@@ -496,30 +669,47 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             continue
         actions.append({"type": "park", "task_id": t["id"], "why": "удержание без адресата и срока"})
     hold_days = float(cfg.limits["hold_days"])
+    exec_pat = executor_re(cfg)
+    self_holds, self_repeats, hold_asks = [], [], 0
     for t in holds:
         if t in holds_unparked:
             continue
         due = parse_ts(t.get("due"))
         overdue = due is not None and due < now_
-        addressee = str(t.get("blocker_owner") or t.get("owner") or "?")
+        addressee = addressee_text(t.get("blocker_owner") or t.get("owner")) or "?"
         resolution = t.get("hold_resolution") or "mixed"
-        executor_only = resolution == "systemic" or (bool(EXECUTOR_ADDRESSEE_RE.match(addressee)) and resolution != "external")
-        if executor_only:
+        humans, executor_parts = split_addressee(addressee, exec_pat)
+        to = addressee
+        # "external" never lets the executor address a question to itself: executor segments are stripped for
+        # every resolution; "external" only means "do not reopen" when a human part remains.
+        if resolution == "systemic" or not humans:
+            # A hold on the executor itself is unfinished work, not a question to people.
             executor_waits.append(t["id"])
-            if resolution != "mixed":
+            if not any(k.startswith(f"reopen:{t['id']}:") for k in state.data["returns"]):
+                self_holds.append(t)
                 continue
+            # Reopened once already and back on hold: the card owner decides.
+            to = human_addressee(t.get("owner"), exec_pat, "владелец")
+            resolution = "self-repeat"
+            self_repeats.append(t)
+        elif executor_parts:
+            executor_waits.append(t["id"])  # the executor part is the follow-up after the answer
+            to = "; ".join(humans)
+        hold_asks += 1
         asks.append({
-            "task_id": t["id"], "title": t.get("title", ""), "to": addressee,
+            "task_id": t["id"], "title": t.get("title", ""), "to": to,
             "need": clip(t.get("blocker", ""), 240), "due": (t.get("due") or "")[:16], "overdue": overdue,
-            "resolution": resolution, "due_unparsed": bool(str(t.get("due") or "").strip()) and due is None,
+            "due_at": due, "resolution": resolution, "due_unparsed": bool(str(t.get("due") or "").strip()) and due is None,
         })
         since = parse_ts(seen.get(t["id"], {}).get("status_since")) or now_
         if (now_ - since) > timedelta(days=hold_days) and overdue:
             violations.append(f"{t['id']}: удержание дольше {int(hold_days)} дней и срок {t.get('due','')[:10]} прошёл")
     for t in not_verified:
-        asks.append({"task_id": t["id"], "title": t.get("title", ""), "to": t.get("owner") or "владелец",
+        asks.append({"task_id": t["id"], "title": t.get("title", ""), "to": human_addressee(t.get("owner"), exec_pat, "владелец"),
                      "need": clip(t.get("next") or t.get("blocker") or "подтвердить критерий", 240),
-                     "due": (t.get("due") or "")[:16], "overdue": False, "resolution": "not_verified"})
+                     "due": (t.get("due") or "")[:16], "overdue": False, "resolution": "not_verified",
+                     "due_at": parse_ts(t.get("due")),
+                     "due_unparsed": bool(str(t.get("due") or "").strip()) and parse_ts(t.get("due")) is None})
 
     # FAIL audits on ready/released cards -> return to work.
     fails = []
@@ -643,23 +833,29 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             if key not in state.data["returns"]:
                 actions.append({"type": "probe_blocked", "task_id": t["id"], "key": key, "candidate": cand,
                                 "why": "пробы не подтвердили карточку: " + ", ".join(f"{k} НЕ ПРОВЕРЕНО" for k in unverified)})
-    # Holds whose remaining part is executor work (systemic) go back to the queue once; a second time is a question.
-    for t in holds:
-        if t in holds_unparked or t.get("hold_resolution") != "systemic":
-            continue
-        if any(k.startswith(f"reopen:{t['id']}:") for k in state.data["returns"]):
-            violations.append(f"{t['id']}: системное удержание повторилось после возврата в очередь — нужен человек")
-            continue
+    # Holds whose remaining part is executor work (systemic, or addressed to the executor) go back to the queue once;
+    # a second time is a question to the card owner (asked above).
+    external_note = " · метка external противоречит адресату: в нём нет человека, только исполнитель"
+    for t in self_repeats:
+        systemic = t.get("hold_resolution") == "systemic"
+        violations.append(f"{t['id']}: {'системное удержание' if systemic else 'удержание на себя'} повторилось после возврата в очередь — нужен человек"
+                          + (external_note if t.get("hold_resolution") == "external" else ""))
+    for t in self_holds:
+        systemic = t.get("hold_resolution") == "systemic"
+        violations.append(f"{t['id']}: удержание на себя (адресат — исполнитель): это незавершённая работа, а не вопрос людям"
+                          + (external_note if t.get("hold_resolution") == "external" else ""))
         actions.append({"type": "reopen", "task_id": t["id"], "key": f"reopen:{t['id']}:{t.get('version')}",
-                        "why": "удержание системное: остаток — работа исполнителя"})
+                        "why": "удержание системное: остаток — работа исполнителя" if systemic else "удержание на себя: остаток — работа исполнителя"})
     # Definition of ready: a card without an acceptance criterion is a question to its author, not work.
     dispatchable = []
     criterion_fields = cfg.raw["board"]["criterion_fields"]
     for t in queue:
         if not any(str(t.get(f) or "").strip() if not isinstance(t.get(f), list) else t.get(f) for f in criterion_fields):
-            asks.append({"task_id": t["id"], "title": t.get("title", ""), "to": t.get("owner") or "автор задачи",
+            asks.append({"task_id": t["id"], "title": t.get("title", ""), "to": human_addressee(t.get("owner"), exec_pat, "автор задачи"),
                          "need": "сформулируйте критерий приёмки: что изменится для пользователя и как это проверить (поля: " + ", ".join(criterion_fields) + ")",
-                         "due": (t.get("due") or "")[:16], "overdue": False, "resolution": "criterion", "due_unparsed": False})
+                         "due": (t.get("due") or "")[:16], "overdue": False, "resolution": "criterion",
+                         "due_at": parse_ts(t.get("due")),
+                         "due_unparsed": bool(str(t.get("due") or "").strip()) and parse_ts(t.get("due")) is None})
         else:
             dispatchable.append(t)
     # Dispatch: free slot -> first queue card, pull not push (no dispatch while the check column is full).
@@ -693,6 +889,77 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         elif r.get("role") != "executor" and hard > float(cfg.limits["max_minutes"]):
             actions.append({"type": "kill", "run_id": rid, "task_id": r.get("task_id"), "why": f"проба дольше {int(hard)} мин"})
 
+    # Asks inbox: one group per human addressee; the most overdue addressee first.
+    def due_key(d):
+        return (d is None, d or now_)
+    # With [people], an ask naming configured people goes to each of them (counted once in totals); the rest keep
+    # string grouping. People sections come first.
+    pats = people_patterns(cfg)
+    person_groups: dict = {}
+    groups: dict = {}
+    for q in asks:
+        q["addressee"] = addressee_name(q["to"])
+        q["people"] = people_in(q["to"], pats)
+        for name in q["people"]:
+            person_groups.setdefault(name, {"name": name, "items": [], "person": True})["items"].append(q)
+        if not q["people"]:
+            g = groups.setdefault(q["addressee"].casefold(), {"name": q["addressee"], "items": [], "person": False})
+            g["items"].append(q)
+    for g in (*person_groups.values(), *groups.values()):
+        g["items"].sort(key=lambda q: (not q["overdue"], due_key(q.get("due_at")), q["task_id"]))
+        if not g["person"]:
+            g["name"] = g["items"][0]["addressee"]  # display form of the most urgent item
+        g["overdue"] = sum(1 for q in g["items"] if q["overdue"])
+        g["earliest"] = min((q["due_at"] for q in g["items"] if q.get("due_at")), default=None)
+
+    def group_key(g):
+        return (-g["overdue"], due_key(g["earliest"]), g["name"].casefold())
+    ask_groups = sorted(person_groups.values(), key=group_key) + sorted(groups.values(), key=group_key)
+    assert sum(len(g["items"]) for g in groups.values()) == sum(1 for q in asks if not q["people"]), "asks inbox lost an ask"
+    overdue_asks = [q for q in asks if q["overdue"]]
+    escalate_h = float(cfg.limits["escalate_hours"])
+    escalated = sorted((q for q in overdue_asks if (now_ - q["due_at"]) > timedelta(hours=escalate_h)), key=lambda q: q["due_at"])
+    escalation = None
+    if escalated:
+        q = escalated[0]
+        escalation = (f"Просрочено {len(escalated)} вопросов дольше {escalate_h:g} ч: самый старый {q['task_id']} → {q['addressee']}"
+                      f" (срок {q['due']})")
+
+    # Andon: nothing flows (no card in work or check, nothing dispatchable, no live run) for longer than idle_minutes.
+    running_any = any(r.get("status") == "running" for r in state.data["runs"].values())
+    idle_minutes = None
+    if in_progress or ready or dispatchable or running_any:
+        state.data["idle_since"] = None
+    else:
+        since = parse_ts(state.data.get("idle_since"))
+        if since is None:
+            state.data["idle_since"] = iso(now_)
+            since = now_
+        idle_minutes = max(0, int((now_ - since).total_seconds() // 60))
+    criterion_asks = sum(1 for q in asks if q["resolution"] == "criterion")
+    andon = idle_minutes is not None and (now_ - parse_ts(state.data["idle_since"])) > timedelta(minutes=float(cfg.limits["idle_minutes"]))
+    head = []
+    if andon:
+        head.append(f"АНДОН: линия стоит {str(idle_minutes // 60) + ' ч' if idle_minutes >= 60 else 'менее часа'} — нет работы в очереди; причины: удержаний у людей {hold_asks}, "
+                    f"на себя {len(self_holds)}, без критерия {criterion_asks}, отложено {len(deferred)}")
+    if escalation:
+        head.append(escalation)
+    violations[:0] = head  # the line-level signals stay visible ahead of per-card violations
+
+    # Board throughput: released/done cards by their released_at. A card that only carries updated_at counts by it
+    # (for throughput only, never for lead time); a present but unparseable date is unknown and reported.
+    released_24h = released_7d = released_unparsed = 0
+    for t in tasks:
+        if t["status"] not in {"released", "done"}:
+            continue
+        raw_at = str(t.get("released_at") or "").strip()
+        at = parse_ts(raw_at) if raw_at else parse_ts(t.get("updated_at"))
+        if at is None or at > now_ + timedelta(hours=1):
+            released_unparsed += 1
+            continue
+        released_24h += (now_ - at) <= timedelta(hours=24)
+        released_7d += (now_ - at) <= timedelta(days=7)
+
     # Metrics.
     released = [(k, v) for k, v in seen.items() if v.get("released_at") and v.get("started_at")]
     lead = []
@@ -701,13 +968,16 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         if a and b and b > a:
             lead.append((b - a).total_seconds() / 3600)
     metrics = {
-        "in_progress": len(in_progress), "ready": len(ready), "holds": len(holds), "holds_external": len(asks),
+        "in_progress": len(in_progress), "ready": len(ready), "holds": len(holds), "holds_external": hold_asks,
+        "self_holds": len(self_holds), "asks": len(asks), "asks_overdue": len(overdue_asks),
+        "addressees": len(ask_groups), "people_with_asks": len(person_groups), "idle_minutes": idle_minutes, "andon": andon,
+        "released_24h": released_24h, "released_7d": released_7d, "released_unparsed": released_unparsed,
         "deferred": len(deferred), "queue": len(queue), "released_seen": len(released),
         "lead_hours_median": round(sorted(lead)[len(lead) // 2], 1) if lead else None,
         "returns": len(state.data["returns"]), "executor_waits": len(executor_waits),
     }
     return Assessment(tasks, in_progress, ready, holds, holds_unparked, deferred, queue, asks, violations, actions,
-                      probes_by_task, fails, metrics)
+                      probes_by_task, fails, metrics, ask_groups)
 
 
 # ───────────────────────────── briefs ────────────────────────────────
@@ -1125,7 +1395,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                                           "blocker_owner": "владелец", "due": iso(now() + timedelta(days=1)), "hold_resolution": "mixed"}, t["version"])
                 state.data["returns"][act["key"]] = iso()
             elif kind == "reopen" and t:
-                board.write("task", tid, {"status": "open", "hold_resolution": "", "lean_note": "Конвейер: системное удержание возвращено в очередь."}, t["version"])
+                board.write("task", tid, {"status": "open", "hold_resolution": "", "lean_note": "Конвейер: удержание на исполнителе возвращено в очередь как незавершённая работа."}, t["version"])
                 state.data["returns"][act["key"]] = iso()
             elif kind == "release_ok":
                 pass
@@ -1175,8 +1445,12 @@ def write_notes(cfg: Config, state: State, board: Board, a: Assessment, done: li
     mode = "режим: исполнение" if cfg.enforce else "режим: наблюдение (без вмешательства)"
     status_lines = [
         f"{mode} · {iso()[:16]}",
-        f"В работе {m['in_progress']}/{cfg.limits['in_progress']} · проверка {m['ready']}/{cfg.limits['ready']} · очередь {m['queue']} · удержание {m['holds']} (ждут людей {m['holds_external']}) · отложено {m['deferred']}",
-        f"Выпусков под наблюдением {m['released_seen']} · медиана старт→выпуск {m['lead_hours_median'] if m['lead_hours_median'] is not None else '—'} ч · возвратов {m['returns']}",
+        f"В работе {m['in_progress']}/{cfg.limits['in_progress']} · проверка {m['ready']}/{cfg.limits['ready']} · очередь {m['queue']} · удержание {m['holds']} (ждут людей {m['holds_external']}, на себя {m['self_holds']}) · отложено {m['deferred']}",
+        f"Выпуски по доске: 24 ч — {m['released_24h']}, 7 дней — {m['released_7d']}"
+        + (f" (дата выпуска не распознана: {m['released_unparsed']})" if m["released_unparsed"] else "")
+        + f" · под наблюдением {m['released_seen']} · медиана старт→выпуск {m['lead_hours_median'] if m['lead_hours_median'] is not None else '—'} ч · возвратов {m['returns']}",
+        f"Вопросы людям {m['asks']} (просрочено {m['asks_overdue']}) · адресатов {m['addressees']}"
+        + (f" (из них людей из [people] {m['people_with_asks']})" if cfg.raw.get("people") else ""),
     ]
     if a.violations:
         status_lines.append("Нарушения: " + " | ".join(a.violations[:4]))
@@ -1186,22 +1460,35 @@ def write_notes(cfg: Config, state: State, board: Board, a: Assessment, done: li
         "# Конвейер · состояние\n\n" + "\n".join(f"- {s}" for s in status_lines) + "\n\n## Действия этого такта\n"
         + "\n".join(f"- {d}" for d in actions or ["- нет"]) + "\n\n## Нарушения\n" + "\n".join(f"- {v}" for v in a.violations or ["нет"]) + "\n",
         encoding="utf-8")
-    asks_md = ["# Вопросы людям\n"]
-    for q in a.asks:
-        flag = " · СРОК ПРОШЁЛ" if q["overdue"] else (" · срок не распознан" if q.get("due_unparsed") else "")
-        asks_md.append(f"- **{q['task_id']}** → {q['to']}{flag} (до {q['due'] or '—'}): {q['need']}")
+    asks_md = ["# Вопросы людям\n", f"## Просрочено · {m['asks_overdue']}\n"]
+    sections: dict = {}  # id(ask) -> section names; an ask under several people is listed once here, with all of them
+    ordered = []
+    for g in a.groups:
+        for q in g["items"]:
+            if id(q) not in sections:
+                ordered.append(q)
+            sections.setdefault(id(q), []).append(g["name"])
+    asks_md += [f"- {q['task_id']} → {', '.join(sections[id(q)])} (срок {q['due']})" for q in ordered if q["overdue"]] or ["- нет"]
+    for g in a.groups:
+        asks_md.append(f"\n## {g['name']} · {len(g['items'])} (просрочено {g['overdue']})\n")
+        for q in g["items"]:
+            flag = " · СРОК ПРОШЁЛ" if q["overdue"] else (" · срок не распознан" if q.get("due_unparsed") else "")
+            part = f" · {q['to']}" if q["to"] != g["name"] else ""
+            asks_md.append(f"- **{q['task_id']}**{part}{flag} (до {q['due'] or '—'}): {q['need']}")
     (cfg.outputs_dir / "asks.md").write_text("\n".join(asks_md) + "\n", encoding="utf-8")
     body_status = clip("\n".join(status_lines[1:]), 500)
     result_status = clip("Действия: " + ("; ".join(x.split(" · ", 1)[-1][:90] for x in actions[:5]) if actions else "нет"), 600)
-    asks_short = "; ".join(f"{q['task_id']}→{q['to']}: {clip(q['need'], 70)}" for q in a.asks[:6])
-    body_asks = clip(f"{len(a.asks)} вопросов людям. " + asks_short, 500)
+    who = "; ".join(f"{g['name']} {len(g['items'])}" + (f" (просрочено {g['overdue']})" if g["overdue"] else "") for g in a.groups)
+    asks_short = "; ".join(f"{q['task_id']}→{q['to']}: {clip(q['need'], 70)}" for q in ordered[:6])
+    body_asks = clip(f"Кому: {who or 'никому'}. " + asks_short, 500)
+    title = f"Конвейер · {mode.split(': ')[1]}"
     notes = {
-        "lean-status": {"title": f"Конвейер · {mode.split(': ')[1]}", "timing": iso()[:16], "body": body_status,
+        "lean-status": {"title": ("АНДОН · " + title) if m.get("andon") else title, "timing": iso()[:16], "body": body_status,
                         "result": result_status, "next": clip(" | ".join(a.violations[:2]) or "Нарушений нет.", 320),
                         "evidence": ["outputs/lean/status.md"]},
-        "lean-asks": {"title": f"Вопросы людям · {len(a.asks)}", "timing": iso()[:16], "body": body_asks,
+        "lean-asks": {"title": f"Вопросы людям · {len(a.asks)} (просрочено {m['asks_overdue']})", "timing": iso()[:16], "body": body_asks,
                       "result": clip("Карточки на удержании ждут ответа. Ответ пишите в карточку: снимите blocker или переведите в open.", 600),
-                      "next": clip(next((f"Ближайший срок: {q['task_id']} до {q['due']}" for q in sorted(a.asks, key=lambda q: q['due'] or '9') if q['due']), "Сроков нет."), 320),
+                      "next": clip(next((f"Ближайший срок: {q['task_id']} до {q['due']}" for q in sorted((q for q in a.asks if q.get('due_at')), key=lambda q: q['due_at'])), "Сроков нет."), 320),
                       "evidence": ["outputs/lean/asks.md"]},
     }
     for nid, fields in notes.items():
@@ -1404,7 +1691,7 @@ def status(cfg: Config, as_json: bool) -> int:
     print("Агенты: " + ", ".join(f"{k}={'работает' if v else 'нет'}" for k, v in info["agents"].items()))
     if "metrics" in info:
         m = info["metrics"]
-        print(f"В работе {m['in_progress']}/{cfg.limits['in_progress']} · проверка {m['ready']}/{cfg.limits['ready']} · очередь {m['queue']} · удержание {m['holds']} · отложено {m['deferred']}")
+        print(f"В работе {m['in_progress']}/{cfg.limits['in_progress']} · проверка {m['ready']}/{cfg.limits['ready']} · очередь {m['queue']} · удержание {m['holds']} (ждут людей {m['holds_external']}, на себя {m['self_holds']}) · отложено {m['deferred']}")
         for v in info["violations"]:
             print("  ! " + v)
         for w in info["would"]:
@@ -1446,6 +1733,7 @@ adapter = "{adapter}"            # external = существующая доск�
 url = "{url}"
 port = {port if adapter == "builtin" else 0}
 actor = "lean"
+executor_aliases = []            # дополнительные имена исполнителя: удержание на них — незавершённая работа, а не вопрос людям
 criterion_fields = ["criterion"]  # поля карточки, хотя бы одно из которых должно задавать критерий приёмки (иначе карточка — вопрос автору)
 enforce = {"true" if args.enforce else "false"}            # false = наблюдение: только заметки lean-status и lean-asks; true = действует
 poll_seconds = 30
@@ -1460,6 +1748,8 @@ hold_days = 7                    # удержание дольше этого п
 stall_minutes = 45               # исполнитель без записи на доску дольше этого снимается
 max_minutes = 180
 executor_retries = 1
+idle_minutes = 60                # линия стоит дольше этого (ничего в работе, проверке и очереди) — АНДОН в lean-status
+escalate_hours = 24              # вопросы людям, просроченные дольше этого, — одно сводное нарушение
 
 [executors]
 kind = "codex"                   # codex | claude | custom
@@ -1488,6 +1778,12 @@ path = ""                        # одна страница стандарта 
 
 [authorizations]
 rules = []                       # постоянные решения владельца, попадают в каждый бриф
+
+# [people]                       # люди-адресаты вопросов: имя = [псевдонимы]; вопрос, где человек назван любым из имён
+#                                # (целым словом, без учёта регистра), попадает в его раздел asks.md, а с несколькими людьми — к каждому
+#                                # склонения не распознаются: «Анне», «Анну» указывайте псевдонимами; самая длинная форма побеждает
+#                                # («Анна Ким» не попадёт к человеку с псевдонимом «Анна»); имя исполнителя псевдонимом быть не может
+# "Анна Смирнова" = ["Анна", "Смирнова"]
 """
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     cfg_path.write_text(text, encoding="utf-8")
