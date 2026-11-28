@@ -1355,6 +1355,14 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     for tid in [k for k in decider_seen if k not in by_id]:
         decider_seen.pop(tid, None)
     state.data["decider_seen"] = decider_seen
+    # The owner changed the standing rules: every ask already handed over (escalated or left alone) is looked at once
+    # more under the new rules — changing the rules is how the owner says "decide these yourselves".
+    rules_digest = sha(json.dumps(list((cfg.raw.get("authorizations") or {}).get("rules") or []), ensure_ascii=False))
+    if state.data.get("decider_rules") not in (None, rules_digest):
+        decider_seen.clear()
+        state.data["decider_rules_changed_at"] = iso(now_)
+    state.data["decider_rules"] = rules_digest
+    rules_changed_at = parse_ts(state.data.get("decider_rules_changed_at"))
     listed: set = set()
     for g in ask_groups:
         for q in g["items"]:
@@ -1371,7 +1379,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             if seen_version != "absent" and (seen_version == t.get("version") or str(t.get("actor") or "") == decider_actor):
                 decider_seen[t["id"]] = t.get("version")  # its own later write is not "someone else changed it"
                 continue
-            if seen_version == "absent" and q["escalated"]:
+            escalated_at = parse_ts(t.get("updated_at"))
+            if seen_version == "absent" and q["escalated"] and not (rules_changed_at and escalated_at and escalated_at < rules_changed_at):
                 decider_seen[t["id"]] = t.get("version")  # escalated before this state knew it: stays with the owner
                 continue
             decider_seen.pop(t["id"], None)

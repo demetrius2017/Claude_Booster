@@ -2782,3 +2782,17 @@ def test_dash_port_validation_and_plist(tmp_path):
     assert "dash" not in mod.plist_paths(cfg)
     cfg.raw["dash"] = {"port": 18790}
     assert mod.plist_paths(cfg)["dash"].name.endswith(".dash.plist")
+
+
+def test_changed_owner_rules_reopen_escalated_asks_once(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    cfg.decider.update({"enabled": True, "owner_names": ["владелец"], "batch": 5})
+    cfg.raw.setdefault("authorizations", {})["rules"] = ["правило 1"]
+    t = {"id": "e1", "version": 4, "status": "hold", "blocker": "x", "blocker_owner": "владелец", "due": _at(mod, 24),
+         "escalated_to_owner": "yes", "updated_at": mod.iso(mod.now() - mod.timedelta(minutes=5))}
+    data = {"tasks": [t], "entries": []}
+    a = mod.assess(data, cfg, state)
+    assert not [x for x in a.actions if x["type"] == "decide"]
+    cfg.raw["authorizations"]["rules"] = ["правило 1", "правило 2"]
+    a = mod.assess(data, cfg, state)
+    assert [x for x in a.actions if x["type"] == "decide" and "e1" in x["task_ids"]]
