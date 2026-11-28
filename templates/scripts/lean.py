@@ -505,6 +505,13 @@ NEWS_VERIFY_TIMEOUT = 20          # seconds to fetch news.verify_url
 NEWS_BACKOFF_MINUTES = (1, 5, 15)  # pause before the 2nd, 3rd, later publish/verify attempt
 NEWS_TITLE_CHARS, NEWS_TEXT_CHARS, NEWS_SKIP_CHARS = 120, 600, 200
 RELEASE_SKIP_CHARS = 200  # release_skip: why a closed card has nothing to ship
+RELEASE_STOP_CHARS = 300  # release_stop_reason: what refused before the production switch
+# release_outcome (written by the release run): released | stopped (refused BEFORE the production switch: preflight,
+# prepare, admission — production unchanged) | rolled_back (switched, the standard check failed, rolled back: rollback_check
+# names it). Absent (legacy runs) = judged by status and rollback_check as before.
+RELEASE_OUTCOME_ALIASES = {"released": "released", "stopped": "stopped", "stopped_before_switch": "stopped",
+                           "rolled_back": "rolled_back", "rollback": "rolled_back"}
+RELEASE_OUTCOME_FIELDS = ("release_outcome", "release_stop_reason")
 
 
 def load_news(value: Any, release: dict | None = None) -> dict:
@@ -3939,12 +3946,29 @@ def smoke_section(cfg: Config) -> str:
             "Shadow DOM) и откатывает здоровую версию. Сбой твоего инструмента — не провал версии. Откат — только при провале "
             "стандартной дымовой проверки или проверки здоровья: тогда запиши в rollback_check точное имя проваленной проверки "
             "(команда или шаг стандарта), в lean_note «Откат: не прошла проверка <имя>», путь квитанции — в blocker. "
-            "rollback_check и lean_note пиши заново в этом запуске: имя из прошлого выпуска не считается.\n"
+            "rollback_check и lean_note пиши заново в этом запуске: имя из прошлого выпуска не считается. Откат и rollback_check — "
+            "только после переключения рабочей среды; отказ до переключения — не откат (раздел «Остановка до переключения»).\n"
             + ("" if cmd else
                "Если в процедуре проекта нет ни дымового скрипта, ни проверки здоровья, стандартом считается сценарий карточки по "
                "её критерию тем же способом, каким его проверяли пробы (их квитанции — в outputs/lean/<ID>/): пройди его шаги на "
                "рабочей среде, квитанции — в release/, при провале в rollback_check — имя проваленного шага критерия. Выпуск без "
                "проверки после переключения запрещён.\n"))
+
+
+def stop_section(tid: str) -> str:
+    """Release brief section (every release brief): a refusal BEFORE the production switch is a stop, not a rollback;
+    a mechanical fix goes back to work (status open + recipe), a person-only decision is a hold (release_stop_effect
+    reads release_outcome, release_stop_reason, hold_resolution)."""
+    return ("## Остановка до переключения\n"
+            "Если до переключения рабочей среды отказал шаг подготовки или допуска (проверка допуска или preflight контроллера, "
+            "сборка, подготовка конфигурации, проверка основы), рабочую среду не трогай: это остановка, а не откат. Запиши "
+            f"release_outcome \"stopped\" и release_stop_reason (до {RELEASE_STOP_CHARS} знаков: какой шаг отказал, на какой версии, "
+            f"что предложил контроллер, путь квитанции в outputs/lean/{tid}/release/). rollback_check и «Откат: …» не пиши: отката "
+            "не было. Исправление механическое на стороне конвейера (пересобрать кандидата на текущей основе, взять "
+            "конфигурацию, которую предложил контроллер, заново прогнать пробы) — верни карточку в работу: status \"open\", "
+            "next (точный рецепт и путь квитанции), lean_note «Остановлен до переключения: <причина>»; hold владельцу не ставь. "
+            "Нужно решение человека (окно, согласование из разрешений проекта, внешний факт) — hold: blocker (что решить), "
+            "blocker_owner, due (ISO, через сутки), hold_resolution \"external\".\n")
 
 
 def release_precheck_note(cfg: Config, version: str) -> str:
@@ -3953,7 +3977,8 @@ def release_precheck_note(cfg: Config, version: str) -> str:
     if not cmd:
         return ""
     return (f" Перед ready прогони на {version} проверку допуска выпуска проекта ({cmd}; LEAN_TASK_ID, LEAN_CANDIDATE={version}, "
-            f"LEAN_PROJECT_ROOT): код 0 — запиши и precheck_candidate \"{version}\"; отказ — hold с причиной контроллера.")
+            f"LEAN_PROJECT_ROOT): код 0 — запиши и precheck_candidate \"{version}\"; отказ — не выкатывай: раздел «Остановка до "
+            "переключения» с причиной контроллера.")
 
 
 def preflight_step(base: dict | None, n: str, train: bool = False, cfg: Config | None = None) -> str:
@@ -3969,7 +3994,8 @@ def preflight_step(base: dict | None, n: str, train: bool = False, cfg: Config |
             f"ленту новостей: сохрани записи всех карточек по приоритету) — собери V' поверх {v} и запиши {cards}: "
             f"candidate \"V'\", release_candidate \"V'\", base \"{v}\", lean_note (из чего собрана), статус ready; "
             "не выкатывай и завершись — конвейер прогонит пробы на V'." + (release_precheck_note(cfg, "V'") if cfg else "") + " Нет, и конфликт в коде продукта требует человека — "
-            "hold: blocker (файлы и конфликтующее изменение), blocker_owner \"владелец\", due (ISO, через сутки).\n")
+            "hold: blocker (файлы и конфликтующее изменение), blocker_owner \"владелец\", due (ISO, через сутки), "
+            "release_outcome \"stopped\", release_stop_reason, hold_resolution \"external\".\n")
 
 
 def release_news_step(cfg: Config, n: str) -> str:
@@ -4024,11 +4050,13 @@ def brief_release(cfg: Config, t: dict, candidate: str, actor: str, base: dict |
 ## Что сделать
 1. Найди процедуру выпуска проекта (стандарт, AGENTS.md, README, скрипты выпуска) и постоянные решения ниже.
 2. Сначала окно: если выпуск сейчас не разрешён, запиши в карточку release_not_before (ISO 8601 с зоной, ближайшее разрешённое время) и lean_note с причиной, статус не меняй и завершись.
-{release_skip_step("2a")}{preflight_step(base, "2b", cfg=cfg)}3. Иначе подготовь откат (как вернуть текущую рабочую версию), переключи рабочую среду на {candidate} по процедуре выпуска проекта и выполни стандартную дымовую проверку (раздел «Дымовая проверка»). Квитанции с кодом выхода — в outputs/lean/{tid}/release/.
-4. Стандартная дымовая проверка прошла: status "released", released_at (ISO сейчас, с зоной), release_candidate "{candidate}", release_evidence (путь квитанции). Поле candidate не меняй.
-{release_news_step(cfg, "4a")}5. Стандартная проверка не прошла: откати на прежнюю версию, убедись, что откат работает, и переведи карточку в hold: blocker (какая проверка не прошла, что откатано, путь квитанции), rollback_check (точное имя проверки), lean_note «Откат: не прошла проверка <имя>», blocker_owner "владелец", due (ISO, через сутки). Поля released_at и release_evidence не пиши: они означают успешный выпуск.
-6. Выпуск требует того, что решает только владелец ({"; ".join(ESCALATE_ONLY)}) — не выпускай: hold с blocker_owner "владелец" и blocker с причиной.
+{release_skip_step("2a")}{preflight_step(base, "2b", cfg=cfg)}2c. Шаг подготовки или допуска отказал до переключения — раздел «Остановка до переключения»; рабочую среду не трогай и завершись.
+3. Иначе подготовь откат (как вернуть текущую рабочую версию), переключи рабочую среду на {candidate} по процедуре выпуска проекта и выполни стандартную дымовую проверку (раздел «Дымовая проверка»). Квитанции с кодом выхода — в outputs/lean/{tid}/release/.
+4. Стандартная дымовая проверка прошла: status "released", release_outcome "released", released_at (ISO сейчас, с зоной), release_candidate "{candidate}", release_evidence (путь квитанции). Поле candidate не меняй.
+{release_news_step(cfg, "4a")}5. Стандартная проверка после переключения не прошла: откати на прежнюю версию, убедись, что откат работает, и переведи карточку в hold: release_outcome "rolled_back", blocker (какая проверка не прошла, что откатано, путь квитанции), rollback_check (точное имя проверки), lean_note «Откат: не прошла проверка <имя>», blocker_owner "владелец", due (ISO, через сутки). Поля released_at и release_evidence не пиши: они означают успешный выпуск.
+6. Выпуск требует того, что решает только владелец ({"; ".join(ESCALATE_ONLY)}) — не выпускай: hold с blocker_owner "владелец", blocker с причиной, release_outcome "stopped", release_stop_reason, hold_resolution "external".
 
+{stop_section(tid)}
 {smoke_section(cfg)}
 {resources_block(cfg)}{authorizations_block(cfg)}
 ## Доска
@@ -4079,11 +4107,13 @@ def brief_release_batch(cfg: Config, cards: list, probes: dict, actor: str, base
    в) версии независимы (разные ветки, образы, артефакты): собери V по стандарту проекта (слияние или сборка) из версий выпускаемых карточек. Конфликт в ленте новостей — механический: сохрани записи всех карточек по приоритету; hold только при конфликте в коде продукта.
 {preflight_step(base, "3a", train=True, cfg=cfg)}4. Выпускать можно только версию, на которой у каждой выпускаемой карточки есть PASS проб: V равна её candidate или (случай а) V — candidate другой карточки пачки с PASS, и изменение этой карточки в V входит.
 5. V не совпадает ни с одной candidate пачки — это новая версия, её никто не проверял: не выкатывай. Каждой карточке, которую выпустишь в V: candidate "V", release_candidate "V", lean_note (из каких версий собрана V), статус ready. released_at, release_evidence и release_receipt не пиши.{release_precheck_note(cfg, "V")} Конвейер проверит V пробами и снова отдаст пачку на выпуск. Завершись.
+5a. Шаг подготовки или допуска отказал до переключения — раздел «Остановка до переключения» для каждой карточки пачки; рабочую среду не трогай и завершись.
 6. Иначе подготовь откат (как вернуть текущую рабочую версию), переключи рабочую среду на V по процедуре выпуска проекта и выполни стандартную дымовую проверку (раздел «Дымовая проверка»). Квитанции с кодом выхода — в outputs/lean/{first}/release/.
-7. Стандартная дымовая проверка прошла: каждой выпущенной карточке status "released", released_at (ISO сейчас, с зоной), release_candidate "V", release_evidence (путь квитанции). Поле candidate не меняй. Невыпущенные карточки остаются ready.
-{release_news_step(cfg, "7a")}8. Стандартная проверка не прошла: откати на прежнюю версию, убедись, что откат работает, и переведи выпускавшиеся карточки в hold: blocker (какая проверка не прошла, что откатано, путь квитанции), rollback_check (точное имя проверки), lean_note «Откат: не прошла проверка <имя>», blocker_owner "владелец", due (ISO, через сутки). Поля released_at и release_evidence не пиши: они означают успешный выпуск.
-9. Выпуск требует того, что решает только владелец ({"; ".join(ESCALATE_ONLY)}) — не выпускай: hold с blocker_owner "владелец" и blocker с причиной.
+7. Стандартная дымовая проверка прошла: каждой выпущенной карточке status "released", release_outcome "released", released_at (ISO сейчас, с зоной), release_candidate "V", release_evidence (путь квитанции). Поле candidate не меняй. Невыпущенные карточки остаются ready.
+{release_news_step(cfg, "7a")}8. Стандартная проверка после переключения не прошла: откати на прежнюю версию, убедись, что откат работает, и переведи выпускавшиеся карточки в hold: release_outcome "rolled_back", blocker (какая проверка не прошла, что откатано, путь квитанции), rollback_check (точное имя проверки), lean_note «Откат: не прошла проверка <имя>», blocker_owner "владелец", due (ISO, через сутки). Поля released_at и release_evidence не пиши: они означают успешный выпуск.
+9. Выпуск требует того, что решает только владелец ({"; ".join(ESCALATE_ONLY)}) — не выпускай: hold с blocker_owner "владелец", blocker с причиной, release_outcome "stopped", release_stop_reason, hold_resolution "external".
 
+{stop_section(first)}
 {smoke_section(cfg)}
 {resources_block(cfg)}{authorizations_block(cfg)}
 ## Доска
@@ -4822,6 +4852,8 @@ def finished_status(r: dict) -> tuple[str, str]:
             return "✓", "выпущено"
         if effect.startswith("отложено"):
             return "✓", "отложено по окну"
+        if effect.startswith(RELEASE_STOP_LABEL):  # refused before the switch: production unchanged, never «откат»
+            return ("⚠" if r.get("violation") else "✓"), clip(effect, 160)
         if effect.startswith("откат") or effect.startswith("сбой"):
             return "⚠", "откат, удержание" if effect.startswith("откат") else "сбой команды выпуска"
         if r.get("status") == "exited":
@@ -5246,11 +5278,33 @@ def note_rebase(state: State, tid: str, base: str) -> int:
 
 ROLLBACK_CHECK_RE = re.compile(r"не прошла проверка\s*[«\"]?([^»\"\n;]{1,160}?)\s*(?:[»\";\n]|\.(?:\s|$)|$)", re.IGNORECASE)
 ROLLBACK_SOURCES = ("rollback_check", "lean_note", "blocker")
+PERSON_HOLD_FIELDS = ("hold_resolution", "escalated_to_owner")  # judged only when the run wrote them
 
 
 def rollback_seen(t: dict) -> dict:
-    """Snapshot of the card's rollback-name fields when a release run starts: release_effect counts only a changed one."""
-    return {k: str(t.get(k) or "").strip() for k in ROLLBACK_SOURCES}
+    """Snapshot of the card's rollback-name and outcome fields when a release run starts: release_effect counts only a
+    changed one."""
+    return {k: str(t.get(k) or "").strip() for k in (*ROLLBACK_SOURCES, *RELEASE_OUTCOME_FIELDS, *PERSON_HOLD_FIELDS, "next")}
+
+
+def _fresh(t: dict, seen: Any, k: str) -> str:
+    """The card's field k if the release run wrote it (differs from the snapshot at its start, or no snapshot of k)."""
+    v = str(t.get(k) or "").strip()
+    return "" if isinstance(seen, dict) and k in seen and v == str(seen.get(k) or "").strip() else v
+
+
+def release_outcome(t: dict, seen: Any = None) -> tuple:
+    """(kind, reason) the release run wrote: kind released | stopped | rolled_back, or "" (field absent, unknown, or left
+    from an earlier run: outcome and reason both unchanged since the run started). A "stopped" with a freshly named
+    rollback (rollback_check, or «не прошла проверка <имя>» in lean_note / blocker: rollback_check()) contradicts itself
+    (a rollback needs a switch): judged as rolled_back."""
+    if isinstance(seen, dict) and all(k in seen for k in RELEASE_OUTCOME_FIELDS) \
+            and not any(_fresh(t, seen, k) for k in RELEASE_OUTCOME_FIELDS):
+        return "", ""
+    kind = RELEASE_OUTCOME_ALIASES.get(str(t.get("release_outcome") or "").strip().lower(), "")
+    if kind == "stopped" and rollback_check(t, seen):
+        kind = "rolled_back"
+    return kind, clip(collapse(t.get("release_stop_reason")), RELEASE_STOP_CHARS)
 
 
 def rollback_check(t: dict, seen: Any = None) -> str:
@@ -5275,6 +5329,89 @@ def rollback_effect(t: dict, seen: Any = None) -> str:
     """Run effect of a rollback hold: the failing check, so the owner/decider tells a real failure from a tooling one."""
     name = rollback_check(t, seen)
     return "откат, удержание · " + (f"проверка: {name}" if name else "проверка не названа (возможен сбой инструмента, а не версии)")
+
+
+RELEASE_STOP_LABEL = "остановлен до переключения"
+RECEIPT_RE = re.compile(r"(?:outputs|release|reports|logs)/[^\s,;«»\"')]+")
+
+
+def release_stop_return_due(cfg: Config, state: State, t: dict, cand: str) -> bool:
+    """A stop before the switch goes back to work once per card and candidate (state["returns"] release-stop:<id>:<cand>),
+    within the card's return budget (limits.max_returns per criterion version, returns_cap in total). Never for a version a
+    release train combined (its mates' changes ride on it: the owner decides)."""
+    rel = (state.data.get("releases") or {}).get(f"{t['id']}:{cand}")
+    if f"release-stop:{t['id']}:{cand}" in state.data["returns"] or (isinstance(rel, dict) and rel.get("recombined")):
+        return False
+    n, total, _ = card_returns(cfg, state, t)
+    return n < int(cfg.limits["max_returns"]) and total < returns_cap(cfg)
+
+
+def release_stop_effect(cfg: Config, state: State, t: dict, cand: str, rel: dict, write: Any, log_ref: str, act: bool) -> tuple:
+    """Judge a release run that stopped BEFORE the production switch (release_outcome "stopped"; production unchanged):
+    never a rollback. Returns (effect, violation or ""). Routing: a hold with a person-only reason (hold_resolution
+    "external" or escalated_to_owner) stays with its addressee; otherwise the card goes back to work once per card and
+    candidate, counted as a return (release_stop_return_due) — the run's own return (status open) or lean's (a hold
+    without a person-only reason: status open, the recipe in next); a repeat past that holds for the owner.
+    write(fields) writes the card and keeps the fresh read in step (raises LeanError)."""
+    tid, status = t["id"], t.get("status")
+    seen = rel.get("rollback_seen")
+    _, reason = release_outcome(t, seen)
+    reason = reason or clip(collapse(_fresh(t, seen, "blocker") or _fresh(t, seen, "lean_note")), RELEASE_STOP_CHARS) or "причина не названа"
+    rel["stopped"] = {"at": iso(), "reason": clip(reason, 160)}
+    head = f"{RELEASE_STOP_LABEL}: {clip(reason, 160)} · рабочая среда не менялась"
+    who = addressee_text(t.get("blocker_owner")) or "владельца"
+    if status == "hold" and (_fresh(t, seen, "hold_resolution") == "external"
+                             or _fresh(t, seen, "escalated_to_owner").lower() in {"yes", "true", "1", "да"}):
+        return (f"{head} · удержание у {who}: решение человека",
+                f"{tid}: выпуск {cand} {RELEASE_STOP_LABEL} ({clip(reason, 120)}), удержание у {who}: решение человека")
+    m = RECEIPT_RE.search(" ".join(_fresh(t, seen, k) for k in ("release_stop_reason", "next", "blocker", "lean_note")))
+    receipt = m.group(0).rstrip(".") if m else log_ref
+    key = f"release-stop:{tid}:{cand}"
+    if not release_stop_return_due(cfg, state, t, cand):
+        if key in state.data["returns"]:
+            why = f"{tid}: выпуск {cand} снова {RELEASE_STOP_LABEL} ({clip(reason, 120)}) — возврат в работу уже был, удержание у владельца"
+        elif rel.get("recombined"):
+            why = (f"{tid}: выпуск {cand} {RELEASE_STOP_LABEL} ({clip(reason, 120)}) — версия собрана поездом выпуска вместе с "
+                   "другими карточками, удержание у владельца")
+        else:
+            why = f"{tid}: выпуск {cand} {RELEASE_STOP_LABEL} ({clip(reason, 120)}) — возвратов не осталось, удержание у владельца"
+        if status == "hold":
+            return f"{head} · повтор, удержание у {who}", why
+        if not act:
+            return f"{head} · повтор · наблюдение: удержание не записано", why
+        try:
+            write({"status": "hold", "blocker_owner": "владелец", "due": iso(now() + timedelta(days=1)), "hold_resolution": "mixed",
+                   "blocker": clip(f"Конвейер: выпуск {cand} повторно {RELEASE_STOP_LABEL} (рабочая среда не менялась): {reason}. "
+                                   f"Квитанция: {receipt}.", 500),
+                   "next": clip(f"Решить: почему механическое исправление не помогло ({receipt}); вернуть в работу или выпустить иначе.", 320)})
+        except LeanError as error:  # never re-run a stop that lean could not settle: the owner settles the board
+            state.event("error", what="release-stop-hold", task_id=tid, error=str(error))
+            rel.update({"failures": int(rel.get("failures", 0)) + 1, "exhausted": True,
+                        "why": f"выпуск {cand} {RELEASE_STOP_LABEL}, удержание не записано"})
+            return f"{head} · повтор, удержание не записано ({clip(error, 80)})", why
+        return f"{head} · повтор, удержание у владельца", why
+    if status not in {"open", "in_progress"}:  # a hold without a person-only reason (or a stop left in ready)
+        if not act:
+            return f"{head} · наблюдение: возврат в работу не записан", ""
+        recipe = _fresh(t, seen, "next") or ("Устранить механически на стороне конвейера: пересобрать кандидата на текущей основе, "
+                                             "взять конфигурацию, предложенную контроллером, или заново прогнать пробы")
+        fields = {"status": "open", **stale_release_fields(t),
+                  **{k: "" for k in ("blocker_owner", "due", "hold_resolution") if str(t.get(k) or "").strip()},
+                  "blocker": clip(f"Выпуск {cand} {RELEASE_STOP_LABEL} (рабочая среда не менялась): {reason}", 500),
+                  "next": clip(f"{recipe}. Квитанция: {receipt}. Затем ready на новом candidate.", 320),
+                  "lean_note": clip(f"Конвейер: выпуск {cand} {RELEASE_STOP_LABEL}, это не откат — карточка возвращена в работу "
+                                    "(механическое исправление, не вопрос владельцу).", 320)}
+        try:
+            write(fields)
+        except LeanError as error:  # the card may stay ready on this candidate: never loop the release on it
+            state.event("error", what="release-stop-return", task_id=tid, error=str(error))
+            rel.update({"failures": int(rel.get("failures", 0)) + 1, "exhausted": True,
+                        "why": f"выпуск {cand} {RELEASE_STOP_LABEL}, возврат в работу не записан"})
+            return (f"{head} · возврат в работу не записан ({clip(error, 80)})",
+                    f"{tid}: выпуск {cand} {RELEASE_STOP_LABEL} ({clip(reason, 120)}), возврат в работу не записан — удержание у владельца")
+    count_return(cfg, state, t, {"retries": 0, "at": iso(), "returned": "release-stop"})
+    state.data["returns"][key] = iso()  # after the count, like a FAIL return
+    return f"{head} · возвращено в работу", ""
 
 
 def release_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, data: dict, out: str) -> str:
@@ -5388,6 +5525,11 @@ def release_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
         return f"отложено до {local_hm(nb, now_)}"
     if r.get("quota") and status == "ready":
         return "упёрся в лимит аккаунта, повтор с другим аккаунтом"  # the account ran dry, not the release
+    if release_outcome(t, rel.get("rollback_seen"))[0] == "stopped" and (status != "ready" or str(t.get("candidate") or "").strip() == cand):
+        effect, violation = release_stop_effect(cfg, state, t, cand, rel, put, log_ref, act)
+        if violation:
+            r["violation"] = violation
+        return effect
     if status == "hold":
         effect = rollback_effect(t, rel.get("rollback_seen"))
         rel["rollback_check"] = rollback_check(t, rel.get("rollback_seen")) or "?"
@@ -5528,6 +5670,11 @@ def release_effect_batch(cfg: Config, state: State, board: Any, run_id: str, r: 
             continue
         if r.get("quota") and status == "ready":
             outcomes[tid] = "лимит аккаунта, повтор"
+            continue
+        if release_outcome(t, rel.get("rollback_seen"))[0] == "stopped" and (cur == cand or status != "ready"):
+            outcomes[tid], violation = release_stop_effect(cfg, state, t, cand, rel, lambda fields, t=t: put(t, fields), log_ref, act)
+            if violation:
+                violations.append(violation)
             continue
         if status == "hold":
             outcomes[tid] = rollback_effect(t, rel.get("rollback_seen"))
@@ -5907,7 +6054,23 @@ def planner_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
 STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate", "release_exhausted", "fix_precheck",
                   "fix_news", "news_catchup", "close_kind", "strategy_hold"}
 RELEASE_FIELDS = ("released_at", "release_evidence", "release_receipt", "release_not_before", "release_candidate", "released_candidate",
-                  "rollback_check", "release_skip")
+                  "rollback_check", "release_skip", *RELEASE_OUTCOME_FIELDS)
+
+
+def clear_release_outcome(state: State, board: Any, t: dict) -> None:
+    """Before a release run: empty the outcome fields an earlier run left (release_outcome, release_stop_reason), so the
+    run's own outcome is never mistaken for a stale one (an identical repeat of a stop). A refused write keeps the
+    fields; the start snapshot (rollback_seen) still tells a stale value from a fresh one."""
+    stale = {k: "" for k in RELEASE_OUTCOME_FIELDS if str(t.get(k) or "").strip()}
+    if not stale:
+        return
+    try:
+        rec = board.write("task", t["id"], stale, t.get("version"))
+    except LeanError as error:
+        state.event("error", what="release-outcome-clear", task_id=t["id"], error=str(error))
+        return
+    t.update(stale)
+    t["version"] = (rec.get("record") or {}).get("version", (t.get("version") or 0) + 1) if isinstance(rec, dict) else t.get("version")
 
 
 def stale_release_fields(t: dict) -> dict:
@@ -6124,6 +6287,8 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 try:
                     if len(cards) != len(act["cards"]):
                         raise LeanError("карточка пачки исчезла с доски до запуска выпуска")
+                    for c in cards:
+                        clear_release_outcome(state, board, by_id[c["task_id"]])
                     try:
                         brief = brief_release_batch(cfg, [(by_id[c["task_id"]], c["candidate"]) for c in cards], a.probes_by_task,
                                                     cfg.actor + "-release", base)
@@ -6151,6 +6316,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                               version_at=t.get("version"), base=str(base.get("version") or ""),
                               env_extra={"LEAN_TASK_ID": tid, "LEAN_CANDIDATE": cand, "LEAN_BASE": str(base.get("version") or "")})
                     else:
+                        clear_release_outcome(state, board, t)
                         try:
                             brief = brief_release(cfg, t, cand, cfg.actor + "-release", base)
                         except Exception as error:  # noqa: BLE001 - an odd card must not abort the tick before the notes
@@ -6905,7 +7071,8 @@ rules = []                       # постоянные решения влад�
 #                                # код 0 — допустим): исполнитель прогоняет её до ready и пишет precheck_candidate; без него
 #                                # готовая карточка возвращается исполнителю (пример: "scripts/release_admission.py --dry-run")
 # smoke_cmd = ""                 # стандартная дымовая проверка проекта после выпуска (пример: "scripts/post_release_smoke.sh");
-#                                # выпускающий не пишет свою проверку, откат — только по её провалу с именем проверки
+#                                # выпускающий не пишет свою проверку, откат — только по её провалу с именем проверки;
+#                                # отказ до переключения (допуск, preflight) — release_outcome = "stopped", не откат
 # batch = 1                      # для mode = "executor": поезд выпуска — до N (1..10) проверенных карточек одним запуском и одной
 #                                # версией; советуем 2–4, если выпуск проекта долгий (репетиция, переключение, дымовая проверка).
 #                                # Новая общая версия сначала проходит пробы, выпускается только версия с PASS каждой карточки

@@ -321,7 +321,8 @@ FUNCTIONS: list[dict] = [
          {"name": "smoke_cmd", "key": "release.smoke_cmd", "type": "str", "label": "Дымовая проверка после выпуска",
           "feature": "release.precheck_cmd", "when": {"release.mode": ["executor"]},
           "hint": "стандартная проверка проекта после выкатки; агент выпуска запускает только её и откатывает "
-                  "только при её провале; пусто — проверка из стандарта или README проекта"},
+                  "только при её провале; отказ до переключения — остановка, не откат; пусто — проверка из стандарта "
+                  "или README проекта"},
      ],
      "requires": [
          {"if": {"release.mode": ["executor", "cmd"]}, "need": {"probes.required": "nonempty"},

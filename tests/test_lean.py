@@ -137,6 +137,10 @@ elif "· выпуск · пачка из" in first:
             fields = {"status": "hold", "blocker": "дымовая проверка пачки упала, откатано", "blocker_owner": "владелец",
                       "rollback_check": "scripts/smoke.sh",
                       "due": (stamp + timedelta(days=1)).isoformat(timespec="seconds")}
+        elif cid in plan.get("stopped", []):  # refused before the switch: production unchanged, held without a person reason
+            fields = {"status": "hold", "blocker": "контроллер отклонил конфигурацию nginx пачки", "blocker_owner": "владелец",
+                      "release_outcome": "stopped", "release_stop_reason": f"preflight контроллера: nginx пачки снимает маршруты; outputs/lean/{ids[0]}/release/preflight.json",
+                      "due": (stamp + timedelta(days=1)).isoformat(timespec="seconds")}
         elif cid in plan.get("later", []):
             fields = {"release_not_before": (stamp + timedelta(hours=2)).isoformat(timespec="seconds"), "lean_note": "окно закрыто"}
         elif cid in plan.get("note", {}):
@@ -167,6 +171,15 @@ elif "· выпуск ·" in first:
         fields = {"status": "hold", "blocker": "дымовая проверка упала, откатано", "blocker_owner": "владелец",
                   "lean_note": "Откат: не прошла проверка «health 7/7».",
                   "due": (stamp + timedelta(days=1)).isoformat(timespec="seconds")}
+    elif mode in ("stopped", "stopped_person", "stopped_open"):  # refused before the production switch
+        fields = {"release_outcome": "stopped",
+                  "release_stop_reason": f"preflight контроллера отклонил nginx кандидата: снимает маршруты рабочей среды; outputs/lean/{tid}/release/preflight.json"}
+        if mode == "stopped_open":
+            fields.update({"status": "open", "next": f"Пересобрать кандидата с конфигурацией контроллера и прогнать пробы; outputs/lean/{tid}/release/preflight.json"})
+        else:
+            fields.update({"status": "hold", "blocker": "выпуск остановлен до переключения", "blocker_owner": "владелец",
+                           "due": (stamp + timedelta(days=1)).isoformat(timespec="seconds"),
+                           **({"hold_resolution": "external", "blocker": "нужно согласование окна у владельца"} if mode == "stopped_person" else {})})
     elif mode == "rollback_unnamed":  # a rollback without naming a check (e.g. the agent's own tool failed)
         fields = {"status": "hold", "blocker": "что-то упало, откатано (повтор)", "blocker_owner": "владелец",
                   "due": (stamp + timedelta(days=1)).isoformat(timespec="seconds")}
@@ -2167,6 +2180,79 @@ def test_release_executor_window_defers_then_rollback_holds(tmp_path):
         h.close()
 
 
+def test_release_stopped_before_switch_returns_to_work_once_then_owner(tmp_path):
+    h = _release_harness(tmp_path, 'mode = "executor"')
+    try:
+        _checked_card(h)
+        h.set_scenario(release="stopped")
+        h.tick()
+        h.wait_workers()
+        out = h.tick()
+        run = _run_of(h, "release")[0]
+        assert run["effect"].startswith("остановлен до переключения: preflight контроллера отклонил nginx"), run
+        assert "рабочая среда не менялась" in run["effect"] and run["effect"].endswith("· возвращено в работу"), run
+        assert "откат" not in run["effect"] and "проверка не названа" not in run["effect"], run
+        assert not any("r1: выпуск" in v for v in out["violations"]), out  # a mechanical stop is work, not an andon
+        card = h.task("r1")
+        assert card["status"] in {"open", "in_progress"} and not card.get("blocker_owner") and not card.get("release_outcome"), card
+        assert "outputs/lean/r1/release/preflight.json" in card["next"], card
+        st = h.state()
+        assert "release-stop:r1:v1" in st["returns"] and st["dispatched"]["r1"]["returns"] == 1, st["dispatched"]
+        rows = json.loads(h.line("agents", "--json").stdout)
+        assert any(r["kind"] == "finished" and r["status_text"].startswith("остановлен до переключения") and r["mark"] == "✓"
+                   for r in rows), rows
+        # The executor rebuilds and hands v1 back; the release stops again on the same version: the owner decides now.
+        for _ in range(6):
+            h.wait_workers()
+            out = h.tick()
+            if len(_run_of(h, "release")) > 1 and all(r["status"] != "running" for r in _run_of(h, "release")):
+                h.wait_workers()
+                out = h.tick()
+                break
+        runs = sorted(_run_of(h, "release"), key=lambda r: r["started_at"])
+        assert len(runs) == 2 and "повтор, удержание у владелец" in runs[-1]["effect"], runs
+        assert h.task("r1")["status"] == "hold", h.task("r1")
+        assert any(v.startswith("r1: выпуск v1 снова остановлен до переключения") for v in out["violations"]), out
+        assert h.state()["dispatched"]["r1"]["returns"] == 1  # the repeat is not a second return
+        # The owner flips the hold back to ready without clearing anything: an identical stop is still a stop.
+        h.post("task", "r1", {"status": "ready"}, h.task("r1")["version"])
+        h.tick()
+        h.wait_workers()
+        h.tick()
+        runs = sorted(_run_of(h, "release"), key=lambda r: r["started_at"])
+        assert len(runs) == 3 and runs[-1]["effect"].startswith("остановлен до переключения"), runs
+    finally:
+        h.close()
+
+
+def test_release_stopped_open_by_worker_and_person_hold(tmp_path):
+    h = _release_harness(tmp_path, 'mode = "executor"')
+    try:
+        _checked_card(h)
+        h.set_scenario(release="stopped_open")
+        h.tick()
+        h.wait_workers()
+        h.tick()
+        run = _run_of(h, "release")[0]
+        assert run["effect"].startswith("остановлен до переключения") and run["effect"].endswith("· возвращено в работу"), run
+        assert "ничего не записано" not in run["effect"] and h.state()["dispatched"]["r1"]["returns"] == 1
+    finally:
+        h.close()
+    h = _release_harness(tmp_path / "p", 'mode = "executor"')
+    try:
+        _checked_card(h)
+        h.set_scenario(release="stopped_person")
+        h.tick()
+        h.wait_workers()
+        out = h.tick()
+        run = _run_of(h, "release")[0]
+        assert "удержание у владелец: решение человека" in run["effect"] and h.task("r1")["status"] == "hold", run
+        assert "release-stop:r1:v1" not in h.state()["returns"]
+        assert any("остановлен до переключения" in v and "решение человека" in v for v in out["violations"]), out
+    finally:
+        h.close()
+
+
 def test_release_executor_nothing_written_retries_once_then_holds(tmp_path):
     h = _release_harness(tmp_path, 'mode = "executor"')
     try:
@@ -3069,6 +3155,24 @@ def test_release_train_rollback_holds_every_card(tmp_path):
         assert not any(x.startswith("сделано · release") for x in out["actions"])
         rows = json.loads(h.line("agents", "--json").stdout)
         assert any(r["kind"] == "finished" and r["mark"] == "⚠" and "откат" in r["status_text"] for r in rows), rows
+    finally:
+        h.close()
+
+
+def test_release_train_stopped_before_switch_returns_cards(tmp_path):
+    h = _train_harness(tmp_path)
+    try:
+        _checked_card(h, "a", "v1")
+        _checked_card(h, "b", "v2")
+        h.set_scenario(train={"stopped": ["a", "b"]})
+        h.tick()
+        h.wait_workers()
+        out = h.tick()
+        run = _train_runs(h)[0]
+        assert run["effect"].startswith("выпущено 0 из 2: a остановлен до переключения: preflight контроллера"), run
+        assert "откат" not in run["effect"] and run["effect"].count("возвращено в работу") == 2, run
+        assert {h.task("a")["status"], h.task("b")["status"]} <= {"open", "in_progress"}
+        assert not any("откатан" in v for v in out["violations"]), out
     finally:
         h.close()
 
@@ -4028,6 +4132,58 @@ def test_rollback_effect_names_the_failing_standard_check(tmp_path):
     eff = mod.release_effect(cfg, state, _Writes(), "rel", r, {"tasks": [dict(old, blocker="повтор")]}, "")
     assert eff.startswith("откат, удержание · проверка не названа"), eff
     assert state.data["releases"]["r1:v1"]["rollback_check"] == "?"
+
+
+def test_release_outcome_taxonomy_offline(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[release]\nmode = "executor"')
+    cfg.enforce = True
+    base = {"id": "r1", "version": 3, "title": "Г", "candidate": "v1"}
+    seen = mod.rollback_seen(dict(base, status="ready"))
+    # (c) switched and rolled back: still «откат» with its check.
+    rb = dict(base, status="hold", blocker_owner="владелец", release_outcome="rolled_back", rollback_check="scripts/smoke.sh")
+    state.data["releases"]["r1:v1"] = {"rollback_seen": seen}
+    r = _release_run(mod, tmp_path, "rel-rb", "executor")
+    assert mod.release_effect(cfg, state, _Writes(), "rel", r, {"tasks": [rb]}, "") == "откат, удержание · проверка: scripts/smoke.sh"
+    # "stopped" with a freshly named rollback_check contradicts itself: a rollback.
+    assert mod.release_outcome(dict(rb, release_outcome="stopped"), seen)[0] == "rolled_back"
+    # (b) stopped, held without a person reason: lean returns it to work and counts the return.
+    st = dict(base, status="hold", blocker_owner="владелец", blocker="стоп", release_outcome="stopped",
+              release_stop_reason="admission отклонил кандидата; outputs/lean/r1/release/admission.json")
+    w = _Writes()
+    state.data["releases"]["r1:v1"] = {"rollback_seen": seen}
+    r = _release_run(mod, tmp_path, "rel-st", "executor")
+    eff = mod.release_effect(cfg, state, w, "rel", r, {"tasks": [dict(st)]}, "")
+    assert eff.startswith("остановлен до переключения: admission отклонил") and eff.endswith("возвращено в работу"), eff
+    assert not r.get("violation") and w.writes[-1][2]["status"] == "open" and w.writes[-1][2]["release_outcome"] == ""
+    assert "outputs/lean/r1/release/admission.json" in w.writes[-1][2]["next"]
+    assert "release-stop:r1:v1" in state.data["returns"] and state.data["dispatched"]["r1"]["returns"] == 1
+    # Repeat on the same card and candidate: stays with the owner, no second return.
+    w = _Writes()
+    r = _release_run(mod, tmp_path, "rel-st2", "executor")
+    eff = mod.release_effect(cfg, state, w, "rel", r, {"tasks": [dict(st)]}, "")
+    assert "повтор, удержание у владелец" in eff and not w.writes and "снова остановлен до переключения" in r["violation"], (eff, r)
+    assert state.data["dispatched"]["r1"]["returns"] == 1
+    assert mod.finished_status(dict(r, effect=eff, role="release"))[0] == "⚠"
+    # A stale outcome left from an earlier run does not count: legacy judgement (today's wording).
+    stale_seen = mod.rollback_seen(st)
+    state.data["releases"]["r1:v1"] = {"rollback_seen": stale_seen}
+    r = _release_run(mod, tmp_path, "rel-old", "executor")
+    eff = mod.release_effect(cfg, state, _Writes(), "rel", r, {"tasks": [dict(st)]}, "")
+    assert eff.startswith("откат, удержание · проверка не названа"), eff
+    # The new fields are cleared when the card goes back to work.
+    assert {"release_outcome", "release_stop_reason"} <= set(mod.RELEASE_FIELDS)
+
+
+def test_release_briefs_describe_stop_before_switch(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[release]\nmode = "executor"\nprecheck_cmd = "scripts/admission.sh"')
+    t = {"id": "r1", "version": 3, "status": "ready", "title": "Г", "candidate": "v1", "criterion": "к"}
+    for brief in (mod.brief_release(cfg, t, "v1", "lean-release"),
+                  mod.brief_release_batch(cfg, [(t, "v1"), (dict(t, id="r2"), "v2")], {}, "lean-release")):
+        assert "## Остановка до переключения" in brief and 'release_outcome \"stopped\"'.replace('\\', '') in brief.replace('\\', '')
+        assert 'release_outcome "rolled_back"' in brief and 'release_outcome "released"' in brief
+        assert 'status "open"' in brief and 'hold_resolution "external"' in brief
+        assert "отказ — hold с причиной контроллера" not in brief
+        assert "только после переключения рабочей среды" in brief
 
 
 @pytest.mark.parametrize("toml,needle", [
@@ -5774,3 +5930,54 @@ def test_resources_config_validation(tmp_path, resource, needle):
     with pytest.raises(mod.LeanError) as err:
         mod.load_config(path)
     assert err.value.code == 2 and needle in str(err.value), str(err.value)
+
+
+def test_release_stop_unit_rollback_named_in_note_wins_and_write_failure_is_bounded(h: Harness):
+    mod = _load_module()
+    cfg = mod.load_config(h.root / ".claude" / "lean.toml")
+    start = {"id": "r1", "status": "ready", "candidate": "v1"}
+    seen = mod.rollback_seen(start)
+    # 1. «stopped» while lean_note names a failed check: production was switched and rolled back.
+    t = {**start, "status": "hold", "release_outcome": "stopped", "release_stop_reason": "preflight",
+         "lean_note": "Откат: не прошла проверка smoke.sh", "blocker": "откатано"}
+    assert mod.rollback_check(t, seen) == "smoke.sh"
+    assert mod.release_outcome(t, seen)[0] == "rolled_back"
+    # A plain stop stays a stop; a stale rollback name from an earlier run does not turn it into a rollback.
+    old = {**start, "lean_note": "Откат: не прошла проверка smoke.sh"}
+    t = {**old, "status": "hold", "release_outcome": "stopped", "release_stop_reason": "preflight"}
+    assert mod.release_outcome(t, mod.rollback_seen(old)) == ("stopped", "preflight")
+
+    def boom(fields):
+        raise mod.LeanError("доска недоступна")
+    # 2. lean cannot write the return: the release is not retried forever on the same candidate.
+    state = mod.State(h.root / "st_unit")
+    rel = {"rollback_seen": seen}
+    t = {**start, "release_outcome": "stopped", "release_stop_reason": "preflight контроллера"}
+    effect, violation = mod.release_stop_effect(cfg, state, t, "v1", rel, boom, "log", True)
+    assert "возврат в работу не записан" in effect and violation and rel["exhausted"] and rel["failures"] == 1, (effect, rel)
+    assert "release-stop:r1:v1" not in state.data["returns"]
+    # ...and the same for the repeat hold.
+    state.data["returns"]["release-stop:r1:v1"] = "x"
+    rel = {"rollback_seen": seen}
+    effect, violation = mod.release_stop_effect(cfg, state, t, "v1", rel, boom, "log", True)
+    assert "удержание не записано" in effect and violation and rel["exhausted"], (effect, rel)
+    # 3. A train-combined version: the andon names the train, not an empty budget.
+    state = mod.State(h.root / "st_unit2")
+    state.data["releases"]["r1:v1"] = {"recombined": 1}
+    rel = {"rollback_seen": seen, "recombined": 1}
+    _, violation = mod.release_stop_effect(cfg, state, {**t, "status": "hold"}, "v1", rel, boom, "log", True)
+    assert "поездом выпуска" in violation and "возвратов не осталось" not in violation, violation
+    # 4. A person-only signal left from an earlier hold does not keep a mechanical stop with the owner.
+    stale = {**start, "hold_resolution": "external", "escalated_to_owner": "yes", "blocker": "старое: reports/old.json"}
+    state = mod.State(h.root / "st_unit3")
+    written = []
+    t = {**stale, "status": "hold", "release_outcome": "stopped", "release_stop_reason": "preflight; outputs/lean/r1/release/pf.json"}
+    effect, violation = mod.release_stop_effect(cfg, state, t, "v1", {"rollback_seen": mod.rollback_seen(stale)},
+                                                written.append, "log", True)
+    assert effect.endswith("возвращено в работу") and not violation, effect
+    assert written[0]["status"] == "open" and "outputs/lean/r1/release/pf.json" in written[0]["next"], written
+    # ...while a freshly written one does.
+    t = {**start, "status": "hold", "release_outcome": "stopped", "release_stop_reason": "окно", "hold_resolution": "external"}
+    effect, violation = mod.release_stop_effect(cfg, mod.State(h.root / "st_unit4"), t, "v1", {"rollback_seen": seen},
+                                                boom, "log", True)
+    assert "решение человека" in effect and violation, effect
