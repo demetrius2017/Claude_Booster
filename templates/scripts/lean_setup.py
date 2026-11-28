@@ -32,7 +32,8 @@ Write: a timestamped backup ``lean.toml.bak-YYYYmmdd-HHMMSS`` next to the config
 replace (tmp + ``os.replace``, file mode preserved). Optional restart of the technologist: ``lean.py stop`` +
 ``start`` (detached when hosted inside the dashboard, which ``stop`` itself shuts down).
 Features the installed ``lean.py`` lacks are hidden: news modes, ``[release] base_cmd``, ``precheck_cmd``/``smoke_cmd`` and ``[strategy]`` are detected by loading
-a synthetic config in a private temp directory (a bogus news mode accepted = news modes unsupported).
+a synthetic config in a private temp directory (a bogus news mode accepted = news modes unsupported; ``[[resources]]``
+known = ``capacity = 0`` refused).
 
 CLI / Examples
 --------------
@@ -55,7 +56,8 @@ Limitations
 Only bare or quoted single keys inside ``[table]`` headers are edited; a key written as a dotted key or inline table
 is refused by the semantic check (edit it by hand once). A list value that spanned several lines is rewritten one
 item per line; comments inside that list are lost only when the list itself changes (the backup keeps them).
-``[[agents.watch]]`` and ``[people]`` are rewritten as whole entries when changed.
+``[[agents.watch]]``, ``[[resources]]`` and ``[people]`` are rewritten as whole entries when changed (comments inside
+those entries are lost then; the backup keeps them). «Общие ресурсы» takes the ``[[resources]]`` list as JSON.
 
 ENV / Files
 -----------
@@ -93,6 +95,7 @@ CHECK_PREFIX = ".lean_setup-check-"
 MAX_BODY = 256 * 1024
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 NEWS_MODES = ("in_release", "after_release", "draft")
+RESOURCE_KEYS = ("name", "capacity", "start_cmd", "stop_cmd", "check_cmd", "idle_stop_minutes", "hint")  # file order
 
 
 class SetupError(RuntimeError):
@@ -237,6 +240,15 @@ FUNCTIONS: list[dict] = [
      "control": "toggle_value", "key": "release.base_cmd", "on_if": "nonempty", "off": "", "feature": "release.base_cmd",
      "keys": ["release.base_cmd"],
      "params": [{"name": "base_cmd", "key": "release.base_cmd", "type": "str", "label": "Команда базы"}]},
+    {"id": "resources", "station": "work", "title": "Общие ресурсы",
+     "explain": "Тяжёлое общее (VM, стенд, GPU) — по местам: агенты запускают его только через «lean.py slot», "
+                "очередь честная, ресурс поднимается по запросу один раз и закрывается технологом после простоя. "
+                "Выключено — раздела [[resources]] нет, линия работает как прежде.",
+     "control": "toggle_value", "key": "resources", "on_if": "nonempty", "off": [], "feature": "resources",
+     "keys": ["resources"],
+     "params": [{"name": "resources", "key": "resources", "type": "resources", "label": "Ресурсы",
+                 "hint": "JSON-список: [{\"name\": \"proof-vm\", \"capacity\": 2, \"start_cmd\": \"…\", "
+                         "\"stop_cmd\": \"…\", \"check_cmd\": \"…\", \"idle_stop_minutes\": 10, \"hint\": \"что запускать через слот\"}]"}]},
     # 4 holds and decisions
     {"id": "parking", "station": "holds", "title": "Парковка удержаний",
      "explain": "Карточка, ждущая человека, уходит на удержание с вопросом и не держит место в работе.",
@@ -450,7 +462,8 @@ def _accepts(lean, text: str) -> bool:
 def detect_features(lean) -> dict:
     """Which optional keys the installed lean.py understands. A bogus news mode accepted = news.mode unknown."""
     base = '[board]\nadapter = "external"\nurl = "http://127.0.0.1:9"\n'
-    feats: dict = {"news.mode": [], "release.base_cmd": False, "release.precheck_cmd": False, "strategy": False}
+    feats: dict = {"news.mode": [], "release.base_cmd": False, "release.precheck_cmd": False, "strategy": False,
+                   "resources": False}
     if not _accepts(lean, base):
         return feats
     if not _accepts(lean, base + '[news]\nmode = "__lean_setup_probe__"\n'):
@@ -467,6 +480,9 @@ def detect_features(lean) -> dict:
     feats["release.precheck_cmd"] = _accepts(lean, base + '[release]\nprecheck_cmd = "true"\nsmoke_cmd = "true"\n')
     # [strategy]: a lean that knows the table refuses a bogus batch (an older one ignores unknown tables).
     feats["strategy"] = _accepts(lean, base + '[strategy]\nbatch = 5\n') and not _accepts(lean, base + '[strategy]\nbatch = 0\n')
+    # [[resources]]: a lean that knows the table refuses capacity = 0 (an older one ignores it).
+    res = '[[resources]]\nname = "probe"\ncapacity = {}\n'
+    feats["resources"] = _accepts(lean, base + res.format(1)) and not _accepts(lean, base + res.format(0))
     return feats
 
 
@@ -476,7 +492,7 @@ def visible_functions(features: dict) -> list[dict]:
     modes = features.get("news.mode") or []
     for f in FUNCTIONS:
         feat = f.get("feature")
-        if feat in {"release.base_cmd", "strategy"} and not features.get(feat):
+        if feat in {"release.base_cmd", "strategy", "resources"} and not features.get(feat):
             continue
         hidden = [p for p in f.get("params", []) if p.get("feature") and not features.get(p["feature"])]
         if hidden:  # params of keys the installed lean.py lacks: not shown, not written
@@ -522,6 +538,9 @@ def effective_values(cfg, raw: dict) -> dict:
             out[key] = {str(k): list(v) for k, v in people.items()} if isinstance(people, dict) else {}
         elif key == "agents.watch":
             out[key] = [dict(x) for x in (cfg.raw.get("agents") or {}).get("watch", [])]
+        elif key == "resources":  # as written in the file (the loader fills defaults the file does not need)
+            items = raw.get("resources")
+            out[key] = [dict(x) for x in items if isinstance(x, dict)] if isinstance(items, list) else []
         else:
             sec, name = key.split(".", 1)
             val = sections.get(sec, {}).get(name)
@@ -690,6 +709,41 @@ def _coerce(p: dict, value: Any, fid: str) -> Any:
                 raise SetupError(f"{label}: «{name or '?'} = {sess or '?'}» — нужно имя и UUID сеанса Codex", fid)
             out.append({"name": name, "codex_session": sess})
         return out
+    elif t == "resources":
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                value = []
+            else:
+                try:
+                    value = json.loads(text)
+                except json.JSONDecodeError as error:
+                    raise SetupError(f"{label}: JSON не разбирается ({error.msg})", fid) from None
+        if isinstance(value, dict):
+            value = [value]
+        if not isinstance(value, list) or not all(isinstance(x, dict) for x in value):
+            raise SetupError(f"{label}: нужен JSON-список ресурсов [{{\"name\": …, \"capacity\": …}}]", fid)
+        out = []
+        for x in value:
+            extra = [k for k in x if k not in RESOURCE_KEYS]
+            if extra:
+                raise SetupError(f"{label}: неизвестные поля {', '.join(map(str, extra))} (есть: {', '.join(RESOURCE_KEYS)})", fid)
+            if not isinstance(x.get("name"), str) or not x["name"].strip():
+                raise SetupError(f"{label}: у каждого ресурса нужно имя (name)", fid)
+            item = {}
+            for k in RESOURCE_KEYS:  # file order; empty strings are not written (the technologist's default)
+                if k not in x or x[k] is None or (isinstance(x[k], str) and not x[k].strip() and k != "name"):
+                    continue
+                v = x[k]
+                if isinstance(v, str):
+                    v = v.strip()
+                    if "\n" in v or "\r" in v:
+                        raise SetupError(f"{label}: {k} — одна строка без переводов строки", fid)
+                elif isinstance(v, float) and v.is_integer():
+                    v = int(v)
+                item[k] = v
+            out.append(item)
+        return out  # ranges and names are checked by the technologist's own loader (guard 4)
     else:
         raise SetupError(f"неизвестный тип параметра {t}", fid)
     if "min" in p and value < p["min"]:
@@ -954,14 +1008,20 @@ def del_key(lines: list[str], section: str, key: str) -> list[str]:
 
 
 def replace_watch(lines: list[str], items: list[dict]) -> list[str]:
+    return replace_tables(lines, ("agents", "watch"), [{"name": x["name"], "codex_session": x["codex_session"]} for x in items])
+
+
+def replace_tables(lines: list[str], name: tuple, items: list[dict]) -> list[str]:
+    """Rewrite every ``[[name]]`` entry as ``items`` (keys in the given order) where the first entry stood."""
+    header = "[[" + ".".join(name) + "]]"
     entries = scan(lines)
-    heads = [e for e in entries if e["kind"] == "header" and e["array"] and e["name"] == ("agents", "watch")]
+    heads = [e for e in entries if e["kind"] == "header" and e["array"] and e["name"] == name]
     blocks = []
     for h in heads:
         keys = [e for e in entries if e["kind"] == "key" and e["block"] == h["i"]]
         end = keys[-1]["j"] if keys else h["i"]
         blocks.append((h["i"], end))
-    first_header = lines[heads[0]["i"]] if heads else "[[agents.watch]]"
+    first_header = lines[heads[0]["i"]] if heads else header
     out = list(lines)
     for start, end in reversed(blocks):
         if (start, end) != blocks[0]:
@@ -974,9 +1034,8 @@ def replace_watch(lines: list[str], items: list[dict]) -> list[str]:
     for k, item in enumerate(items):
         if k:
             new.append("")
-        new.append(first_header if k == 0 else "[[agents.watch]]")
-        new.append("name = " + fmt_value(item["name"]))
-        new.append("codex_session = " + fmt_value(item["codex_session"]))
+        new.append(first_header if k == 0 else header)
+        new += [fmt_key(key) + " = " + fmt_value(value) for key, value in item.items()]
     if not new:
         return out
     if blocks:
@@ -995,6 +1054,8 @@ def edit_text(text: str, changes: dict) -> str:
     for key, value in changes.items():
         if key == "agents.watch":
             lines = replace_watch(lines, value)
+        elif key == "resources":
+            lines = replace_tables(lines, ("resources",), value)
         elif key == "people":
             old = old_raw.get("people") or {}
             for name in old:
@@ -1017,6 +1078,11 @@ def expected_data(old: dict, changes: dict) -> dict:
                 exp.setdefault("agents", {})["watch"] = copy.deepcopy(value)
             else:
                 exp.get("agents", {}).pop("watch", None)
+        elif key == "resources":
+            if value:
+                exp["resources"] = copy.deepcopy(value)
+            else:
+                exp.pop("resources", None)
         elif key == "people":
             exp["people"] = copy.deepcopy(value)
         else:
@@ -1128,8 +1194,8 @@ def _key_ref(funcs: list[dict], message: str) -> tuple[str, str]:
 
 def _present(raw: dict, key: str) -> bool:
     """True when ``key`` is written in the file (not a loader default)."""
-    if key in ("people", "agents.watch"):
-        node = raw.get("people") if key == "people" else (raw.get("agents") or {}).get("watch")
+    if key in ("people", "agents.watch", "resources"):
+        node = raw.get(key) if key != "agents.watch" else (raw.get("agents") or {}).get("watch")
         return node is not None
     sec, name = key.split(".", 1)
     return isinstance(raw.get(sec), dict) and name in raw[sec]
@@ -1487,8 +1553,10 @@ def _show_value(v: Any) -> str:
     if isinstance(v, bool):
         return "да" if v else "нет"
     if isinstance(v, list):
-        if v and isinstance(v[0], dict):
+        if v and isinstance(v[0], dict) and "codex_session" in v[0]:
             return "; ".join(f"{x.get('name')} = {x.get('codex_session')}" for x in v) or "—"
+        if v and isinstance(v[0], dict):  # [[resources]]
+            return "; ".join(f"{x.get('name')} ×{x.get('capacity', 1)}" for x in v) or "—"
         return ", ".join(map(str, v)) or "—"
     if isinstance(v, dict):
         return "; ".join(f"{k}: {', '.join(a)}" for k, a in v.items()) or "—"

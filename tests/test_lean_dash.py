@@ -372,3 +372,33 @@ def test_strategist_waits_are_marked_on_queue_tokens_and_the_role_has_a_label(da
     project.strategy["enabled"] = False
     snap = dash.build_snapshot(lean, project, dash.read_state(lean, project), fixture_board(now_), [], now_)
     assert "strategy" not in next(t for s in snap["stations"] if s["id"] == "queue" for t in s["tokens"] if t["id"] == "q1")
+
+
+def test_shared_resources_are_a_station_with_load_and_read_only(dash, lean, project, tmp_path):
+    now_ = lean.now()
+    snap = dash.build_snapshot(lean, project, dash.read_state(lean, project), fixture_board(now_), [], now_)
+    assert snap["resources"] == []  # no [[resources]]: nothing new on the panel
+    project.resources = lean.load_resources([{"name": "vm", "capacity": 2, "check_cmd": "exit 1", "stop_cmd": "exit 1",
+                                              "hint": "тяжёлые контейнеры"}])
+    d = lean.resource_dir(project, "vm")
+    d.mkdir(parents=True)
+    import fcntl
+    held = open(d / "slot-0.lock", "w")  # a live holder = an exclusive flock (what lean.py slot takes)
+    fcntl.flock(held, fcntl.LOCK_EX)
+    held.write(json.dumps({"pid": os.getpid(), "role": "probe-api", "task_id": "r1", "since": iso(now_), "command": "docker run x"}))
+    held.flush()
+    try:
+        before = sorted(p.name for p in d.rglob("*"))
+        snap = dash.build_snapshot(lean, project, dash.read_state(lean, project), fixture_board(now_), [], now_)
+        assert sorted(p.name for p in d.rglob("*")) == before  # probes only: no file created, no command run
+    finally:
+        held.close()
+    (r,) = snap["resources"]
+    assert (r["name"], r["held"], r["capacity"], r["queue"], r["level"]) == ("vm", 1, 2, 0, "run")
+    assert r["holders"][0]["role"] == "probe-api" and r["holders"][0]["task_id"] == "r1"
+    assert r["line"] == "vm 1/2" and r["hint"] == "тяжёлые контейнеры"
+    assert not any(s["id"] == "vm" for s in snap["stations"]) and "vm" not in snap["counts"]  # CFD/history untouched
+    snap = dash.build_snapshot(lean, project, dash.read_state(lean, project), fixture_board(now_), [], now_)
+    assert snap["resources"][0]["held"] == 0 and snap["resources"][0]["level"] == "idle"
+    page = (ROOT / "templates" / "scripts" / "lean_dash.html").read_text(encoding="utf-8")
+    assert "Общие ресурсы" in page and "renderResources" in page

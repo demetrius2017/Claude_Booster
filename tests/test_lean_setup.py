@@ -335,7 +335,9 @@ def test_detection_without_news_modes(ls):
     # accepts any news.mode: it does not know the key; an older lean also refuses the newer [release] keys
     stub = _stub(lambda d: not {"base_cmd", "precheck_cmd", "smoke_cmd"} & set(d.get("release", {})))
     feats = ls.detect_features(stub)
-    assert feats == {"news.mode": [], "release.base_cmd": False, "release.precheck_cmd": False, "strategy": False}
+    assert feats == {"news.mode": [], "release.base_cmd": False, "release.precheck_cmd": False, "strategy": False,
+                     "resources": False}
+    assert "resources" not in [f["id"] for f in ls.visible_functions(feats)]  # an older lean without [[resources]]
     funcs = ls.visible_functions(feats)
     assert "base_cmd" not in [f["id"] for f in funcs]
     assert not {"strategy", "strategy_release"} & {f["id"] for f in funcs}  # an older lean without [strategy]
@@ -487,7 +489,8 @@ def _states(f):
     if f["control"] == "always":
         return [{}]
     params = {"watch": {"watch": "Один = 11111111-2222-3333-4444-555555555555"}, "people": {"people": "Анна Ким: Анна"},
-              "base_cmd": {"base_cmd": "git rev-parse origin/main"}}.get(f["id"], {})
+              "base_cmd": {"base_cmd": "git rev-parse origin/main"},
+              "resources": {"resources": '[{"name": "vm", "capacity": 2, "stop_cmd": "true"}]'}}.get(f["id"], {})
     return [{"on": True, "params": params}, {"on": False}]
 
 
@@ -641,3 +644,32 @@ def test_strategist_functions_sit_in_readiness_and_release_and_toggle_one_key(ls
 def test_strategy_hidden_for_a_lean_without_it(ls):
     funcs = ls.visible_functions({"news.mode": [], "release.base_cmd": True, "release.precheck_cmd": True, "strategy": False})
     assert not {"strategy", "strategy_release"} & {f["id"] for f in funcs}
+
+
+def test_shared_resources_function_writes_and_removes_the_resources_tables(ls, setup, cfg_path, features, lean):
+    assert features["resources"] is True
+    ids = [x["id"] for x in ls.FUNCTIONS]
+    assert ids.index("base_cmd") < ids.index("resources") < ids.index("parking")
+    f = next(x for x in setup.snapshot()["stations"] if x["id"] == "work")["functions"]
+    assert next(x for x in f if x["id"] == "resources")["on"] is False  # no [[resources]] in the file
+    before = cfg_path.read_text(encoding="utf-8")
+    res = setup.preview({"resources": {"on": True}})
+    assert not res["ok"] and "чтобы включить" in res["errors"][0]["message"]
+    vm = [{"name": "proof-vm", "capacity": 2, "start_cmd": "limactl start x", "stop_cmd": "limactl stop x",
+           "check_cmd": "limactl list x --format '{{.Status}}' | grep -qx Running", "idle_stop_minutes": 10,
+           "hint": "тяжёлые контейнеры", "unused": None}]
+    del vm[0]["unused"]
+    res = setup.apply({"resources": {"on": True, "params": {"resources": json.dumps(vm, ensure_ascii=False)}}})
+    assert res["ok"] and res["written"], res
+    assert res["summary"][0]["text"] == "Общие ресурсы: включается (proof-vm ×2)"
+    text = cfg_path.read_text(encoding="utf-8")
+    assert text.startswith(before.rstrip("\n")) and "[[resources]]" in text  # appended, the rest untouched
+    assert tomllib.loads(text)["resources"] == vm
+    assert lean.load_config(cfg_path).resources[0]["capacity"] == 2
+    res = setup.preview({"resources": {"params": {"resources": '[{"name": "proof-vm", "capacity": 0}]'}}})
+    assert not res["ok"] and res["errors"][0]["function"] == "resources" and "capacity" in res["errors"][0]["message"]
+    res = setup.preview({"resources": {"params": {"resources": "[{"}}})
+    assert not res["ok"] and "JSON не разбирается" in res["errors"][0]["message"]
+    res = setup.apply({"resources": {"on": False}})
+    assert res["ok"] and "[[resources]]" not in cfg_path.read_text(encoding="utf-8")
+    assert "resources" not in tomllib.loads(cfg_path.read_text(encoding="utf-8"))

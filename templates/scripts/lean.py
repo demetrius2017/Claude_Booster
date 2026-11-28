@@ -31,7 +31,10 @@ accumulates. With ``[strategy] enabled`` (opt-in) a one-off strategist filters t
 vision and strategy (``strategy.path``): an open card is dispatched only with ``strategy_verdict`` for its current
 criterion (accept / rewrite of the criterion / reject to deferred or done), and a change is released only with
 ``strategy_release = ok`` for its candidate and news (block = hold to the owner); ``strategy-audit`` reviews released
-cards into the journal note ``lean-strategy`` without changing them.
+cards into the journal note ``lean-strategy`` without changing them. With ``[[resources]]`` (opt-in) heavy shared
+things (a VM, a stand) get places: agents run heavy commands through ``lean.py slot <name> -- cmd`` (FIFO wait,
+capacity places, start on demand once), and the technologist closes a resource nobody holds after
+``idle_stop_minutes`` (``lean.py stop`` closes idle ones at once).
 
 Contract
 --------
@@ -64,6 +67,9 @@ CLI
     lean.py doctor                      check board, codex, accounts, config
     lean.py news-backfill --since ISO   catch-up news cards for cards released since ISO without news
     lean.py strategy-audit --since ISO [--dry-run]   strategist over released cards -> journal lean-strategy (no changes)
+    lean.py slot NAME [--timeout MIN] -- CMD...   run CMD in a place of [[resources]] NAME: exit code = CMD's,
+                                        124 = no place within MIN (default 60), 125 = slot's own failure
+    lean.py slot NAME --status          JSON: capacity, holders, queue, up, idle seconds, last stop
 
 Limitations
 -----------
@@ -91,7 +97,10 @@ code 0 = released, 75 = window closed (retry after release.defer_minutes), 76 = 
 production version (back to an executor, bounded per base), other = hold to the owner.
 Files: ``<project>/.claude/lean.toml``; state under
 ``$XDG_STATE_HOME/claude-booster/lean/<sha256(project)>`` (state.json,
-events.jsonl, lock, runs/<id>/{brief.md,stdout.log,last.md});
+events.jsonl, lock, runs/<id>/{brief.md,stdout.log,last.md}, resources/<name>/{slot-<i>.lock, queue/<n>-<pid>.ticket,
+queue.lock, queue.seq, lifecycle.lock, activity, up, stop.json}); slot exports LEAN_RESOURCE, LEAN_RESOURCE_SLOT to
+the command and runs start_cmd / check_cmd with its own environment, the technologist runs check_cmd / stop_cmd with
+the minimal worker environment plus LEAN_RESOURCE, LEAN_PROJECT_ROOT;
 ``<project>/outputs/lean/{status.md,asks.md,agents.md,<task>/...}``; watched sessions are read (tail only) from
 ``<codex home>/sessions/*/*/*/rollout-*-<uuid>.jsonl``;
 ``~/Library/LaunchAgents/local.claude-booster.lean.<slug>*.plist``;
@@ -119,6 +128,7 @@ import shutil
 import signal
 import subprocess
 import time
+import threading
 import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -251,10 +261,11 @@ class Config:
     release: dict = field(default_factory=lambda: dict(RELEASE_DEFAULTS))
     decider: dict = field(default_factory=lambda: dict(DECIDER_DEFAULTS))
     strategy: dict = field(default_factory=lambda: {**STRATEGY_DEFAULTS, "exempt_sources": []})
+    resources: list = field(default_factory=list)
 
     def enforced(self, action: str) -> bool:
-        if action == "notes":
-            return bool(self.enforce_overrides.get("notes", True))
+        if action in ("notes", "resources"):  # own notes and closing idle shared resources work in observe mode too
+            return bool(self.enforce_overrides.get(action, True))
         return bool(self.enforce_overrides.get(action, self.enforce))
 
     @property
@@ -384,6 +395,7 @@ def load_config(path: Path) -> Config:
         authorizations=list(raw.get("authorizations", {}).get("rules", [])), raw=cfg_raw,
         planner=load_planner(raw.get("planner")), release=release,
         decider=load_decider(raw.get("decider")), strategy=load_strategy(raw.get("strategy")),
+        resources=load_resources(raw.get("resources")),
     )
     if cfg.release["mode"] != "owner" and not list(cfg.probes.get("required") or []):
         raise LeanError(f"release.mode = \"{cfg.release['mode']}\" при probes.required = []: выпуск стартует только после PASS всех "
@@ -939,15 +951,18 @@ def addressee_name(to: Any) -> str:
 
 def run_signals(r: dict, task: dict | None, now_: datetime) -> tuple[datetime, float, float]:
     """(last activity, minutes since it, minutes since start) of a run: the newest of start, the card's
-    ``updated_at`` and the stdout.log mtime. One source for the stall-kill rule and the health indicator."""
+    ``updated_at``, the stdout.log mtime and slot.beat (a ``lean.py slot`` waiting for or holding a shared resource
+    touches it each minute: waiting in the resource queue is not a stall; max_minutes still bounds the run). One
+    source for the stall-kill rule and the health indicator."""
     started = parse_ts(r.get("started_at")) or now_
     signals = [started]
     if task and parse_ts(task.get("updated_at")):
         signals.append(parse_ts(task["updated_at"]))
-    try:
-        signals.append(datetime.fromtimestamp((Path(r["dir"]) / "stdout.log").stat().st_mtime, timezone.utc))
-    except (OSError, KeyError, ValueError, TypeError):
-        pass
+    for fname in ("stdout.log", "slot.beat"):
+        try:
+            signals.append(datetime.fromtimestamp((Path(r["dir"]) / fname).stat().st_mtime, timezone.utc))
+        except (OSError, KeyError, ValueError, TypeError):
+            pass
     last = max(signals)
     return last, (now_ - last).total_seconds() / 60, (now_ - started).total_seconds() / 60
 
@@ -1396,8 +1411,11 @@ def news_catchup_fields(cfg: Config, t: dict) -> dict:
 
 
 def run_shell(cmd: str, cwd: Path, env: dict, timeout: float) -> tuple[int | None, str, str]:
-    """(exit code, stdout, error) of one shell command in its own process group; never raises. On a timeout the whole
-    group is killed (a grandchild holding the pipe cannot hang the tick); code None = timed out or did not start."""
+    """(exit code, stdout, error) of one shell command in its own process group; never raises on its own. On a timeout
+    the whole group is killed (a grandchild holding the pipe cannot hang the tick); code None = timed out or did not
+    start. When the wait is interrupted (a signal handler raising, e.g. lean.py slot's SlotInterrupted) the group is
+    killed too before the exception goes on: no orphaned start_cmd keeps running after its caller released the
+    lifecycle lock."""
     try:
         proc = subprocess.Popen(["/bin/sh", "-c", cmd], cwd=str(cwd), env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, start_new_session=True)
@@ -1415,8 +1433,724 @@ def run_shell(cmd: str, cwd: Path, env: dict, timeout: float) -> tuple[int | Non
         except (subprocess.TimeoutExpired, OSError, ValueError):
             pass
         return None, "", f"не ответила за {timeout:g} с"
+    except BaseException:
+        _kill_shell_group(proc)
+        raise
     return proc.returncode, stdout or "", ("" if proc.returncode == 0 else
                                            f"код {proc.returncode}: {clip(collapse((stderr or '')[-300:] or (stdout or '')[-300:]), 160) or 'без вывода'}")
+
+
+def _kill_shell_group(proc: subprocess.Popen) -> None:
+    """TERM, then (after up to 5 s) KILL of a run_shell group whose caller was interrupted; the forwarded signals are
+    held meanwhile so a second signal cannot cut the cleanup short (they are delivered right after)."""
+    held = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT}
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, held)
+    try:
+        for sig, wait in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+            try:
+                os.killpg(proc.pid, sig)
+            except OSError:
+                break
+            try:
+                proc.communicate(timeout=wait)
+                break
+            except (subprocess.TimeoutExpired, OSError, ValueError):
+                continue
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)  # a grandchild that outlived its shell
+        except OSError:
+            pass
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+# ───────────────────────────── shared resources ([[resources]]) ─────
+# A resource is something heavy several agents share (a VM, a GPU, a test stand). ``lean.py slot <name> -- cmd``
+# takes one of ``capacity`` places (an fcntl.flock on resources/<name>/slot-<i>.lock in the state directory: a dead
+# holder frees its place by itself), waits its turn in FIFO order (one flocked ticket per waiter in queue/), raises
+# the resource once under resources/<name>/lifecycle.lock (check_cmd -> start_cmd) and runs the command. The
+# technologist closes a resource nobody holds after idle_stop_minutes (stop_cmd, once per idle period, under the same
+# lifecycle lock). Observers (status, dashboard) only probe the locks with a shared non-blocking flock and never
+# create files. Absent [[resources]] = none of this runs.
+
+RESOURCE_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,40}")
+RESOURCE_KEYS = ("name", "capacity", "start_cmd", "stop_cmd", "check_cmd", "idle_stop_minutes", "hint")
+RESOURCE_DEFAULTS = {"capacity": 1, "start_cmd": "", "stop_cmd": "", "check_cmd": "", "idle_stop_minutes": 10, "hint": ""}
+RESOURCE_HINT_CHARS = 200
+RESOURCE_CAPACITY_MAX = 16
+SLOT_TIMEOUT_MINUTES = 60          # default --timeout of the wait for a place
+SLOT_TIMEOUT_CODE = 124            # the wait (or the start lock) timed out
+SLOT_ERROR_CODE = 125              # lean.py slot's own failure: config, unknown resource, start failed
+SLOT_POLL_SECONDS = 0.2
+SLOT_NOTE_SECONDS = 60             # "жду <name>: …" at most once a minute
+SLOT_BEAT_SECONDS = 60            # a waiting or holding slot touches <run dir>/slot.beat: the run is not stalled
+SLOT_KILL_AFTER = 3                # the third forwarded signal becomes SIGKILL of the command's process group
+RESOURCE_CHECK_TIMEOUT = 30        # seconds for check_cmd
+RESOURCE_START_TIMEOUT = 900       # seconds for start_cmd
+RESOURCE_STOP_TIMEOUT = 300        # seconds for stop_cmd
+
+
+def load_resources(value: Any) -> list:
+    """[[resources]]: [{name, capacity, start_cmd, stop_cmd, check_cmd, idle_stop_minutes, hint}] with defaults.
+
+    Refuses (code 2) a non-list, an entry that is not a table, unknown keys, a name outside [A-Za-z0-9_-]{1,40} (it
+    is a directory name), a duplicate name, capacity outside 1..16, commands and hint that are not strings, a hint
+    longer than 200 characters and idle_stop_minutes that is not a finite number >= 0. Absent = [] (no resources)."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(x, dict) for x in value):
+        raise LeanError(f"resources должен быть списком таблиц [[resources]], сейчас {value!r}", 2)
+    out, names = [], set()
+    for i, entry in enumerate(value, 1):
+        extra = set(entry) - set(RESOURCE_KEYS)
+        if extra:
+            raise LeanError(f"resources #{i}: неизвестные ключи {sorted(extra)} (допустимы {', '.join(RESOURCE_KEYS)})", 2)
+        name = entry.get("name")
+        if not isinstance(name, str) or not RESOURCE_NAME_RE.fullmatch(name):
+            raise LeanError(f"resources #{i}: name — латиница, цифры, - и _ (до 40 знаков), сейчас {name!r}", 2)
+        if name in names:
+            raise LeanError(f"resources: ресурс «{name}» описан дважды", 2)
+        names.add(name)
+        r = {**RESOURCE_DEFAULTS, **entry}
+        cap = r["capacity"]
+        if type(cap) is not int or not 1 <= cap <= RESOURCE_CAPACITY_MAX:
+            raise LeanError(f"resources.{name}.capacity должен быть целым числом от 1 до {RESOURCE_CAPACITY_MAX}, сейчас {cap!r}", 2)
+        for key in ("start_cmd", "stop_cmd", "check_cmd", "hint"):
+            if not isinstance(r[key], str):
+                raise LeanError(f"resources.{name}.{key} должен быть строкой, сейчас {r[key]!r}", 2)
+            r[key] = r[key].strip()
+        if len(r["hint"]) > RESOURCE_HINT_CHARS or "\n" in r["hint"]:
+            raise LeanError(f"resources.{name}.hint: одна строка до {RESOURCE_HINT_CHARS} знаков", 2)
+        idle = r["idle_stop_minutes"]
+        if isinstance(idle, bool) or not isinstance(idle, (int, float)) or not math.isfinite(idle) or idle < 0:
+            raise LeanError(f"resources.{name}.idle_stop_minutes должен быть числом от 0, сейчас {idle!r}", 2)
+        out.append(r)
+    return out
+
+
+def resource_by_name(cfg: Config, name: str) -> dict:
+    for r in cfg.resources:
+        if r["name"] == name:
+            return r
+    known = ", ".join(r["name"] for r in cfg.resources) or "нет ни одного [[resources]]"
+    raise LeanError(f"ресурс «{name}» не описан в {cfg.path} (есть: {known})", SLOT_ERROR_CODE)
+
+
+def resource_dir(cfg: Config, name: str) -> Path:
+    return cfg.state_dir / "resources" / name
+
+
+def _read_json_fd(fd: int) -> dict:
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        raw = os.read(fd, 8192)
+        value = json.loads(raw.decode("utf-8", "replace")) if raw.strip() else {}
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _probe_lock(path: Path) -> tuple[bool, dict]:
+    """(held, what the holder wrote) of one lock file, without creating it or blocking anyone for long: held = some
+    process has an exclusive flock on it. A shared non-blocking probe never reports another observer as a holder."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return False, {}
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            return True, _read_json_fd(fd)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False, {}
+    finally:
+        os.close(fd)
+
+
+def resource_holders(d: Path) -> list[dict]:
+    """Live holders of a resource (every held slot-<i>.lock, also above a reduced capacity), by slot number."""
+    out = []
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return []
+    for fname in names:
+        m = re.fullmatch(r"slot-(\d+)\.lock", fname)
+        if not m:
+            continue
+        held, info = _probe_lock(d / fname)
+        if held:
+            out.append({"slot": int(m.group(1)), **{k: info[k] for k in ("pid", "role", "task_id", "run", "since", "command")
+                                                   if k in info}})
+    return sorted(out, key=lambda x: x["slot"])
+
+
+def resource_queue(d: Path, reap: bool = False) -> list[dict]:
+    """Live waiters in FIFO order (ticket number). A ticket nobody holds belongs to a dead waiter: with ``reap`` it is
+    removed, so one killed agent can never block the queue."""
+    q = d / "queue"
+    out = []
+    try:
+        names = os.listdir(q)
+    except OSError:
+        return []
+    for fname in names:
+        m = re.fullmatch(r"(\d{12})-(\d+)\.ticket", fname)
+        if not m:
+            continue
+        held, info = _probe_lock(q / fname)
+        if not held:
+            if reap:
+                try:
+                    (q / fname).unlink()
+                except OSError:
+                    pass
+            continue
+        out.append({"ticket": int(m.group(1)), "pid": int(m.group(2)),
+                    **{k: info[k] for k in ("role", "task_id", "run", "since") if k in info}})
+    return sorted(out, key=lambda x: x["ticket"])
+
+
+def resource_activity(d: Path) -> datetime | None:
+    """Last acquire or release of a place (mtime of resources/<name>/activity, touched by every slot)."""
+    try:
+        return datetime.fromtimestamp((d / "activity").stat().st_mtime, timezone.utc).astimezone()
+    except OSError:
+        return None
+
+
+def _touch_activity(d: Path) -> None:
+    try:
+        (d / "activity").touch()
+    except OSError:
+        pass
+
+
+def _read_json_file(path: Path) -> dict:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _write_json_file(path: Path, value: dict) -> None:
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def append_event(cfg: Config, kind: str, **payload) -> None:
+    """One line in events.jsonl from a process that is not the technologist (slot, stop): never prints to stdout,
+    which belongs to the wrapped command."""
+    try:
+        cfg.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with (cfg.state_dir / "events.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"at": iso(), "kind": kind, **payload}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def resource_env(cfg: Config, r: dict, base: dict | None = None) -> dict:
+    env = dict(base) if base is not None else {k: v for k, v in os.environ.items()
+                                               if k in MIN_ENV or k in set(cfg.executors.get("pass_env") or [])}
+    env.update({"LEAN_RESOURCE": r["name"], "LEAN_PROJECT_ROOT": str(cfg.root)})
+    return env
+
+
+def resource_up(cfg: Config, r: dict, d: Path, env: dict | None = None) -> bool | None:
+    """True / False by check_cmd (exit 0 = up; a timeout counts as not up); without check_cmd the marker the last
+    start/stop wrote (resources/<name>/up: "1" / "0"), None when nothing is known."""
+    if r["check_cmd"]:
+        rc, _out, _err = run_shell(r["check_cmd"], cfg.root, env or resource_env(cfg, r), RESOURCE_CHECK_TIMEOUT)
+        return rc == 0
+    try:
+        mark = (d / "up").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return {"1": True, "0": False}.get(mark)
+
+
+def _mark_up(d: Path, up: bool) -> None:
+    try:
+        (d / "up").write_text("1" if up else "0", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _lock_nb(path: Path, deadline: float | None):
+    """An open file with an exclusive flock, polling until ``deadline`` (monotonic; None = one try); None if busy."""
+    fh = open(path, "a+")
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except OSError:
+            if deadline is None or time.monotonic() >= deadline:
+                fh.close()
+                return None
+            time.sleep(SLOT_POLL_SECONDS)
+
+
+def _unlock(fh) -> None:
+    if fh is None:
+        return
+    try:
+        fcntl.flock(fh, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        fh.close()
+    except OSError:
+        pass
+
+
+def _terminal_group() -> bool:
+    """True when slot runs in the terminal's foreground process group (terminal signals reach the whole group)."""
+    try:
+        return os.isatty(0) and os.tcgetpgrp(0) == os.getpgrp()
+    except OSError:
+        return False
+
+
+def run_task_id(run: str, role: str) -> str:
+    """The card of a run id ``<role>-<card>-<YYYYmmdd>-<HHMMSS>-<seq>`` (spawn's format; "" when it is not one)."""
+    m = re.fullmatch(rf"{re.escape(role)}-(.+)-\d{{8}}-\d{{6}}-\d+", run) if role and run else None
+    return m.group(1) if m else ""
+
+
+class SlotInterrupted(Exception):
+    def __init__(self, signum: int):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _holders_text(holders: list[dict]) -> str:
+    return "; ".join(" ".join(str(x) for x in (f"pid {h.get('pid', '?')}", h.get("role"), h.get("task_id")) if x)
+                     for h in holders) or "—"
+
+
+def _take_ticket(d: Path, info: dict) -> tuple[Any, Path]:
+    """A flocked ticket file in queue/ numbered under queue.lock; it becomes visible only once locked (rename)."""
+    q = d / "queue"
+    q.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lk = _lock_nb(d / "queue.lock", time.monotonic() + 30)
+    if lk is None:
+        raise LeanError(f"очередь ресурса не отвечает (занят {d / 'queue.lock'} дольше 30 с)", SLOT_ERROR_CODE)
+    try:
+        resource_queue(d, reap=True)
+        seq_path = d / "queue.seq"
+        try:
+            seq = int(seq_path.read_text(encoding="utf-8").strip() or 0) + 1
+        except (OSError, ValueError):
+            seq = 1
+        seq_path.write_text(str(seq), encoding="utf-8")
+        tmp = q / f".new-{os.getpid()}"
+        fh = open(tmp, "w+")
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        fh.write(json.dumps(info, ensure_ascii=False))
+        fh.flush()
+        path = q / f"{seq:012d}-{os.getpid()}.ticket"
+        os.replace(tmp, path)
+        return fh, path
+    finally:
+        _unlock(lk)
+
+
+def _drop_ticket(fh, path: Path | None) -> None:
+    if path is not None:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    _unlock(fh)
+
+
+def slot_status(cfg: Config, name: str) -> dict:
+    """``lean.py slot <name> --status``: capacity, holders, queue, up (check_cmd runs), idle seconds, last stop."""
+    r = resource_by_name(cfg, name)
+    d = resource_dir(cfg, name)
+    holders, queue = resource_holders(d), resource_queue(d)
+    act = resource_activity(d)
+    idle = None if holders or queue else (round((now() - act).total_seconds()) if act else None)
+    return {"name": name, "capacity": r["capacity"], "held": len(holders), "holders": holders, "queue": queue,
+            "up": resource_up(cfg, r, d, resource_env(cfg, r, os.environ)), "idle_seconds": idle,
+            "idle_stop_minutes": r["idle_stop_minutes"], "hint": r["hint"],
+            "last_stop": _read_json_file(d / "stop.json") or None}
+
+
+def _ensure_up(cfg: Config, r: dict, d: Path, env: dict, deadline: float) -> tuple[int, str]:
+    """(0, "") when the resource is up (started here if needed, once: under the lifecycle lock a racing slot sees
+    check_cmd = 0 and does not start it again); (124, why) when the lock did not come in time; (125, why) on failure."""
+    if not r["start_cmd"] and not r["check_cmd"]:
+        return 0, ""
+    lk = _lock_nb(d / "lifecycle.lock", deadline)
+    if lk is None:
+        return SLOT_TIMEOUT_CODE, f"ресурс {r['name']} занят запуском или остановкой дольше тайм-аута"
+    try:
+        up = resource_up(cfg, r, d, env)
+        if up is True:
+            return 0, ""
+        if not r["start_cmd"]:
+            print(f"lean slot: {r['name']} не поднят (check_cmd ≠ 0), start_cmd не задан — запускаю команду как есть",
+                  file=sys.stderr, flush=True)
+            return 0, ""
+        print(f"lean slot: поднимаю {r['name']}: {r['start_cmd']}", file=sys.stderr, flush=True)
+        try:
+            rc, _out, err = run_shell(r["start_cmd"], cfg.root, env, RESOURCE_START_TIMEOUT)
+        except SlotInterrupted as stop:  # run_shell already killed start_cmd's group: the lock frees with no orphan
+            append_event(cfg, "resource_start", resource=r["name"], rc=None, error=f"прерван сигналом {stop.signum}",
+                         pid=os.getpid(), role=os.environ.get("LEAN_ROLE", ""), task_id=os.environ.get("LEAN_TASK_ID", ""))
+            raise
+        if rc == 0 and r["check_cmd"] and resource_up(cfg, r, d, env) is not True:
+            rc, err = 1, "start_cmd завершился, но check_cmd ≠ 0"
+        append_event(cfg, "resource_start", resource=r["name"], rc=rc, error=err, pid=os.getpid(),
+                     role=os.environ.get("LEAN_ROLE", ""), task_id=os.environ.get("LEAN_TASK_ID", ""))
+        if rc != 0:
+            return SLOT_ERROR_CODE, f"ресурс {r['name']} не поднялся: {err or f'код {rc}'}"
+        _mark_up(d, True)
+        return 0, ""
+    finally:
+        _unlock(lk)
+
+
+def slot_run(cfg: Config, name: str, command: list[str], timeout_minutes: float | None = None) -> int:
+    """``lean.py slot <name> -- cmd…``: wait for a place (FIFO), raise the resource if needed, run ``cmd`` and return
+    its exit code (128+N when a signal ended it; 126/127 when it could not start). 124 = the wait timed out, 125 =
+    slot's own failure (reason on stderr). The place is released on any exit. The command stays in slot's process
+    group, so a group kill (the technologist's kill_run, Ctrl-C at a terminal) reaches both; TERM and HUP sent to slot
+    alone are forwarded to the command, INT and QUIT too unless the terminal already delivered them to the group; the
+    third signal becomes SIGKILL of the command."""
+    r = resource_by_name(cfg, name)
+    if not command:
+        raise LeanError("нет команды: lean.py slot <имя> -- <команда …>", SLOT_ERROR_CODE)
+    minutes = SLOT_TIMEOUT_MINUTES if timeout_minutes is None else timeout_minutes
+    if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or not math.isfinite(minutes) or minutes <= 0:
+        raise LeanError(f"--timeout должен быть положительным числом минут, сейчас {minutes!r}", SLOT_ERROR_CODE)
+    d = resource_dir(cfg, name)
+    try:
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except OSError as error:
+        raise LeanError(f"каталог ресурса не создаётся: {error}", SLOT_ERROR_CODE)
+    deadline = time.monotonic() + minutes * 60
+    role, run = os.environ.get("LEAN_ROLE", ""), os.path.basename(os.environ.get("LEAN_RUN_DIR", ""))
+    info = {"pid": os.getpid(), "role": role, "task_id": os.environ.get("LEAN_TASK_ID", "") or run_task_id(run, role),
+            "run": run, "since": iso(),
+            "command": clip(shlex.join(command), 200)}
+    child: dict = {"proc": None, "signals": 0, "spawning": False, "pending": []}
+
+    def forward(signum):
+        child["signals"] += 1
+        if child["signals"] < SLOT_KILL_AFTER and signum in (signal.SIGINT, signal.SIGQUIT) and _terminal_group():
+            return  # the terminal sent it to the whole foreground group: the command has it already
+        try:
+            os.kill(child["proc"].pid, signal.SIGKILL if child["signals"] >= SLOT_KILL_AFTER else signum)
+        except OSError:
+            pass
+
+    def on_signal(signum, _frame):
+        if child["proc"] is not None:
+            forward(signum)
+        elif child["spawning"]:
+            child["pending"].append(signum)  # forked but not yet known: forwarded as soon as Popen returns
+        else:
+            raise SlotInterrupted(signum)
+
+    beat_path = Path(os.environ["LEAN_RUN_DIR"]) / "slot.beat" if os.environ.get("LEAN_RUN_DIR") else None
+    beat_at = [0.0]
+
+    def beat(force: bool = False):
+        if beat_path is None or (not force and time.monotonic() - beat_at[0] < SLOT_BEAT_SECONDS):
+            return
+        beat_at[0] = time.monotonic()
+        try:
+            if beat_path.parent.is_dir():
+                beat_path.touch()
+        except OSError:
+            pass
+    forwarded = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+    previous = {s: signal.signal(s, on_signal) for s in forwarded}
+    ticket_fh = ticket = slot_fh = None
+    try:
+        try:
+            ticket_fh, ticket = _take_ticket(d, info)
+            mine = int(ticket.name.split("-", 1)[0])
+            noted = 0.0
+            while True:
+                beat()
+                holders = resource_holders(d)
+                held = {h["slot"] for h in holders}
+                free = [i for i in range(r["capacity"]) if i not in held]
+                # Holders above a capacity lowered meanwhile still count: never more than capacity places in use.
+                room = min(len(free), max(0, r["capacity"] - len(holders)))
+                ahead = sum(1 for x in resource_queue(d, reap=True) if x["ticket"] < mine)
+                if ahead < room:
+                    for i in free:
+                        fh = _lock_nb(d / f"slot-{i}.lock", None)
+                        if fh is not None:
+                            fh.seek(0)
+                            fh.truncate()
+                            fh.write(json.dumps({**info, "slot": i}, ensure_ascii=False))
+                            fh.flush()
+                            slot_fh, slot_no = fh, i
+                            break
+                    if slot_fh is not None:
+                        break
+                if time.monotonic() >= deadline:
+                    print(f"lean slot: {name} — не дождался места за {fmt_minutes(minutes)} (занято {len(holders)}/"
+                          f"{r['capacity']}: {_holders_text(holders)}); код {SLOT_TIMEOUT_CODE}", file=sys.stderr, flush=True)
+                    return SLOT_TIMEOUT_CODE
+                if time.monotonic() - noted >= SLOT_NOTE_SECONDS:
+                    noted = time.monotonic()
+                    print(f"жду {name}: занято {len(holders)}/{r['capacity']} ({_holders_text(holders)})"
+                          + (f", впереди в очереди {ahead}" if ahead else ""), file=sys.stderr, flush=True)
+                time.sleep(SLOT_POLL_SECONDS)
+            _drop_ticket(ticket_fh, ticket)
+            ticket_fh = ticket = None
+            _touch_activity(d)
+            env = resource_env(cfg, r, os.environ)
+            env["LEAN_RESOURCE_SLOT"] = str(slot_no)
+            code, why = _ensure_up(cfg, r, d, env, max(deadline, time.monotonic() + 60))
+            if code:
+                print(f"lean slot: {why}; код {code}", file=sys.stderr, flush=True)
+                return code
+        except SlotInterrupted as stop:
+            return 128 + stop.signum
+        child["spawning"] = True  # a signal from here until proc is known is queued, not raised inside Popen
+        try:
+            child["proc"] = subprocess.Popen(command, env=env)  # same process group: a group kill takes both
+        except FileNotFoundError:
+            print(f"lean slot: команда не найдена: {command[0]}", file=sys.stderr, flush=True)
+            return 127
+        except OSError as error:
+            print(f"lean slot: команда не запускается: {error}", file=sys.stderr, flush=True)
+            return 126
+        finally:
+            child["spawning"] = False
+        for signum in child["pending"]:
+            forward(signum)
+        child["pending"].clear()
+        beating = threading.Event()
+
+        def beat_loop():
+            while not beating.wait(SLOT_BEAT_SECONDS):
+                beat(force=True)
+        beater = threading.Thread(target=beat_loop, daemon=True)
+        beater.start()
+        try:
+            rc = child["proc"].wait()  # PEP 475: wait() resumes after each forwarded signal
+        finally:
+            beating.set()
+        return 128 - rc if rc < 0 else rc
+    finally:
+        _drop_ticket(ticket_fh, ticket)
+        if slot_fh is not None:
+            _unlock(slot_fh)
+            _touch_activity(d)
+            _close_if_line_stopped(cfg, r, d)
+        for s, h in previous.items():
+            signal.signal(s, h)
+
+
+CLOSE_WHEN_FREE = "close_when_free"  # resources/<name>/close_when_free: lean.py stop found it held; the last release closes it
+
+
+def _close_if_line_stopped(cfg: Config, r: dict, d: Path) -> None:
+    """After a release: when ``lean.py stop`` left this resource up because it was held (no technologist will close it
+    later), the last holder closes it now (stop_cmd under the lifecycle lock, re-checked: a newer holder or waiter
+    keeps it up and closes it on its own release). ``lean.py start`` clears the mark."""
+    mark = d / CLOSE_WHEN_FREE
+    if not mark.exists():
+        return
+    try:
+        close_idle_resource(cfg, r, {}, now(), force=True, by="stop")
+    except Exception as error:  # noqa: BLE001 - the command's exit code must survive
+        append_event(cfg, "error", what="resource", resource=r["name"], error=f"{type(error).__name__}: {error}")
+        return
+    if not resource_holders(d) and not resource_queue(d):
+        try:
+            mark.unlink()
+        except OSError:
+            pass
+
+
+def close_idle_resource(cfg: Config, r: dict, rec: dict, now_: datetime, force: bool = False, by: str = "technologist",
+                        log=None) -> dict:
+    """Close one resource when nobody holds or waits for it: after ``idle_stop_minutes`` of idle (technologist), or
+    at once (``force``: lean.py stop). One stop attempt per idle period (stop.json "for" = the period start; a new
+    acquire or release starts a new period); never while a place is held (re-checked under the lifecycle lock, which a
+    starting slot also takes). ``rec`` is the caller's memory of this resource (state.json for the technologist): it
+    gets idle_seen, up, held, queue. Returns {"action": "" | "stopped" | "stop_failed", ...}."""
+    name = r["name"]
+    d = resource_dir(cfg, name)
+    holders, queue = resource_holders(d), resource_queue(d, reap=d.is_dir())
+    rec.update({"held": len(holders), "queue": len(queue), "capacity": r["capacity"]})
+    out = {"resource": name, "action": ""}
+    if holders or queue:
+        rec.pop("idle_seen", None)
+        if r["check_cmd"]:
+            rec["up"] = resource_up(cfg, r, d)
+        return out
+    if not parse_ts(rec.get("idle_seen")):
+        rec["idle_seen"] = iso(now_)
+    act = resource_activity(d)
+    start = max(x for x in (act, parse_ts(rec["idle_seen"])) if x is not None)
+    # Microseconds: a whole acquire/release within the same second as the last period start is a new period
+    # (second precision made it look already tried, and the resource stayed up).
+    period = start.isoformat(timespec="microseconds")
+    stop = _read_json_file(d / "stop.json")
+    if stop.get("for") == period and not force:
+        return out  # this idle period already had its one attempt: no check_cmd until new activity
+    up = resource_up(cfg, r, d)
+    rec["up"] = up
+    due = force or (now_ - start).total_seconds() >= float(r["idle_stop_minutes"]) * 60
+    if not due or not r["stop_cmd"] or up is False:
+        return out
+    try:
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+        lk = _lock_nb(d / "lifecycle.lock", None)
+    except OSError:
+        lk = None
+    if lk is None:
+        return out  # a slot is starting it right now
+    try:
+        if resource_holders(d) or resource_queue(d):
+            return out
+        rc, _o, err = run_shell(r["stop_cmd"], cfg.root, resource_env(cfg, r), RESOURCE_STOP_TIMEOUT)
+        idle_min = round((now_ - start).total_seconds() / 60, 1)
+        _write_json_file(d / "stop.json", {"for": period, "at": iso(), "rc": rc, "error": err, "by": by,
+                                           "idle_minutes": idle_min})
+        if rc == 0:
+            _mark_up(d, False)
+            rec["up"] = False
+        payload = {"resource": name, "rc": rc, "error": err, "idle_minutes": idle_min, "by": by}
+        (log or (lambda kind, **p: append_event(cfg, kind, **p)))("resource_stop", **payload)
+        out.update(action="stopped" if rc == 0 else "stop_failed", rc=rc, error=err)
+        return out
+    finally:
+        _unlock(lk)
+
+
+def resources_tick(cfg: Config, state: State, now_: datetime | None = None) -> list[dict]:
+    """Technologist step: close idle resources (``[enforce] resources = false`` turns it off; on by default in both
+    modes — closing an idle VM is what the owner asked for and changes no card). No [[resources]] = no-op."""
+    if not cfg.resources:
+        return []
+    now_ = now_ or now()
+    book = state.data.setdefault("resources", {})
+    for name in [k for k in book if k not in {r["name"] for r in cfg.resources}]:
+        book.pop(name, None)
+    done = []
+    for r in cfg.resources:
+        rec = book.setdefault(r["name"], {})
+        try:
+            if cfg.enforced("resources"):
+                res = close_idle_resource(cfg, r, rec, now_, log=state.event)
+            else:
+                d = resource_dir(cfg, r["name"])
+                rec.update({"held": len(resource_holders(d)), "queue": len(resource_queue(d)), "capacity": r["capacity"]})
+                res = {"action": ""}
+        except Exception as error:  # noqa: BLE001 - one odd resource must not stop the line
+            state.event("error", what="resource", resource=r["name"], error=f"{type(error).__name__}: {error}")
+            continue
+        if res.get("action"):
+            done.append(res)
+    return done
+
+
+def close_resources_now(cfg: Config) -> list[dict]:
+    """``lean.py stop``: close every resource nobody holds or waits for (stop_cmd at once, results in events.jsonl);
+    a held one gets the close_when_free mark, so its last holder closes it on release (no technologist is left)."""
+    out = []
+    for r in cfg.resources:
+        try:
+            res = close_idle_resource(cfg, r, {}, now(), force=True, by="stop")
+        except Exception as error:  # noqa: BLE001
+            res = {"resource": r["name"], "action": "stop_failed", "error": f"{type(error).__name__}: {error}"}
+        if not res.get("action"):
+            d = resource_dir(cfg, r["name"])
+            busy = bool(resource_holders(d) or resource_queue(d))
+            res["action"] = "held" if busy else "idle"
+            if busy:  # nobody will close it after the line stopped: its last holder does, on release
+                try:
+                    _write_json_file(d / CLOSE_WHEN_FREE, {"at": iso(), "by": "stop"})
+                    res["close_when_free"] = True
+                except OSError as error:
+                    res["error"] = f"метка закрытия не записалась: {error}"
+        out.append(res)
+    return out
+
+
+def resource_views(cfg: Config, state: State | None = None) -> list[dict]:
+    """Read-only view of every resource for lean-status, status and the dashboard: live holders and queue (lock
+    probes only, no files created, no commands run), up as last known (technologist's check or the marker), the
+    last stop. [] without [[resources]]."""
+    out = []
+    book = (state.data.get("resources") if state is not None and isinstance(state.data.get("resources"), dict) else {}) or {}
+    now_ = now()
+    for r in cfg.resources:
+        d = resource_dir(cfg, r["name"])
+        holders, queue = resource_holders(d), resource_queue(d)
+        rec = book.get(r["name"]) if isinstance(book.get(r["name"]), dict) else {}
+        up = rec.get("up")
+        if up is None and not r["check_cmd"]:
+            try:
+                up = {"1": True, "0": False}.get((d / "up").read_text(encoding="utf-8").strip())
+            except OSError:
+                up = None
+        act = resource_activity(d)
+        idle = None if holders or queue else (round((now_ - act).total_seconds() / 60, 1) if act else None)
+        out.append({"name": r["name"], "capacity": r["capacity"], "held": len(holders), "holders": holders,
+                    "queue": len(queue), "waiting": queue, "up": up, "idle_minutes": idle,
+                    "idle_stop_minutes": r["idle_stop_minutes"], "hint": r["hint"],
+                    "last_stop": _read_json_file(d / "stop.json") or None})
+    return out
+
+
+def resource_line(views: list[dict], now_: datetime | None = None) -> str:
+    """«Ресурсы: proof-vm 1/2, очередь 1, поднят; build 0/1, закрыт после простоя в 22:40» ("" without resources)."""
+    if not views:
+        return ""
+    now_ = now_ or now()
+    parts = []
+    for v in views:
+        bits = [f"{v['name']} {v['held']}/{v['capacity']}"]
+        if v["queue"]:
+            bits.append(f"очередь {v['queue']}")
+        stop = v.get("last_stop") or {}
+        at = parse_ts(stop.get("at"))
+        if not v["held"] and not v["queue"] and at is not None and stop.get("rc") != 0:
+            bits.append(f"⚠ не закрылся в {local_hm(at, now_)}: {clip(stop.get('error') or 'ошибка', 60)}")
+        elif v["up"] is True:
+            bits.append("поднят")
+        elif not v["held"] and at is not None and stop.get("rc") == 0:
+            bits.append(("закрыт при остановке линии" if stop.get("by") == "stop" else "закрыт после простоя")
+                        + f" в {local_hm(at, now_)}")
+        elif v["up"] is False:
+            bits.append("закрыт")
+        parts.append(", ".join(bits))
+    return "Ресурсы: " + "; ".join(parts)
+
+
+def slot_command(cfg: Config, name: str) -> str:
+    """The exact slot command line a brief names: this installed script with this project's config."""
+    return (f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} --config {shlex.quote(str(cfg.path))} "
+            f"slot {name} --")  # the interpreter running lean (3.11+): an old python3 would exit 2, not 125
+
+
+def resources_block(cfg: Config) -> str:
+    """Brief section for executor, probe and release runs: heavy work goes through a slot ("" without resources)."""
+    if not cfg.resources:
+        return ""
+    lines = []
+    for r in cfg.resources:
+        what = r["hint"] or f"всё, что нагружает {r['name']}"
+        lines.append(f"- Тяжёлое ({what}) запускай только через `{slot_command(cfg, r['name'])} …`; ресурс поднимется "
+                     f"сам и закроется после простоя. Мест {r['capacity']}: при занятых команда ждёт очереди.")
+    return ("## Общие ресурсы\n" + "\n".join(lines) + f"\nКод выхода — код твоей команды; {SLOT_TIMEOUT_CODE} — не "
+            f"дождался места (--timeout МИН, по умолчанию {SLOT_TIMEOUT_MINUTES}), {SLOT_ERROR_CODE} — ошибка слота "
+            "(причина в stderr). Ресурс напрямую, мимо слота, не запускай и не останавливай.\n")
 
 
 def production_base(cfg: Config, tasks: list, state: State | None = None, bad: set | None = None) -> dict:
@@ -2878,7 +3612,7 @@ def brief_executor(cfg: Config, t: dict, actor: str, base: dict | None = None) -
 Лимит запуска {cfg.limits['max_minutes']} мин. Если {cfg.limits['stall_minutes']} мин нет ни записи на доску, ни вывода, запуск снимается. Записывай промежуточный итог в поле timing карточки при долгих шагах.
 
 {executor_steps(cfg, t)}
-{authorizations_block(cfg)}
+{resources_block(cfg)}{authorizations_block(cfg)}
 {api_block(cfg, t['id'], actor)}
 
 ## Стандарт
@@ -2948,7 +3682,7 @@ def brief_probe_result(cfg: Config, t: dict, candidate: str, audit_id: str, acto
 3. Запиши ровно одну запись аудита: POST {cfg.url}/api/workspace с JSON
    {{"kind":"audit","id":"{audit_id}","actor":"{actor}","fields":{{"title":"Проверка результата · {clip(t.get('title',''),60)}","task_id":"{t['id']}","probe":"{RESULT_PROBE}","candidate":"{candidate}","criterion":"<критерий, до 320>","verdict":"PASS|FAIL|НЕ ПРОВЕРЕНО","timing":"<когда, до 160>","result":"<факт, до 600>","body":"<что сверено, до 1200>","next":"<что исправить, до 320>","evidence":["outputs/lean/{t['id']}/probe-result/..."]}}}}
    FAIL только с конкретным расхождением: что заявлено, что найдено. PASS только с квитанцией своей проверки.
-"""
+{resources_block(cfg)}"""
 
 
 def brief_probe(cfg: Config, t: dict, kind: str, candidate: str, audit_id: str, actor: str) -> str:
@@ -2973,7 +3707,7 @@ def brief_probe(cfg: Config, t: dict, kind: str, candidate: str, audit_id: str, 
 3. Запиши ровно одну запись аудита: POST {cfg.url}/api/workspace с JSON
    {{"kind":"audit","id":"{audit_id}","actor":"{actor}","fields":{{"title":"Проба {kind.upper()} · {clip(t.get('title',''),60)}","task_id":"{t['id']}","probe":"{kind}","candidate":"{candidate}","criterion":"<критерий, до 320>","verdict":"PASS|FAIL|НЕ ПРОВЕРЕНО","timing":"<когда, до 160>","result":"<факт, до 600>","body":"<шаги и ожидание, до 1200>","next":"<что исправить или подтвердить, до 320>","evidence":["outputs/lean/{t['id']}/probe-{kind}/..."]}}}}
    FAIL только с воспроизведением: шаги, ожидание, факт. PASS только с квитанцией на точной версии.
-"""
+{resources_block(cfg)}"""
 
 
 def brief_news(cfg: Config, t: dict, actor: str) -> str:
@@ -3108,7 +3842,7 @@ def brief_release(cfg: Config, t: dict, candidate: str, actor: str, base: dict |
 6. Выпуск требует того, что решает только владелец ({"; ".join(ESCALATE_ONLY)}) — не выпускай: hold с blocker_owner "владелец" и blocker с причиной.
 
 {smoke_section(cfg)}
-{authorizations_block(cfg)}
+{resources_block(cfg)}{authorizations_block(cfg)}
 ## Доска
 {board_rules(cfg)} actor: "{actor}".
 
@@ -3163,7 +3897,7 @@ def brief_release_batch(cfg: Config, cards: list, probes: dict, actor: str, base
 9. Выпуск требует того, что решает только владелец ({"; ".join(ESCALATE_ONLY)}) — не выпускай: hold с blocker_owner "владелец" и blocker с причиной.
 
 {smoke_section(cfg)}
-{authorizations_block(cfg)}
+{resources_block(cfg)}{authorizations_block(cfg)}
 ## Доска
 {board_rules(cfg)} actor: "{actor}".
 
@@ -5438,9 +6172,16 @@ def base_status(base: Any) -> str:
 def standing_lines(cfg: Config, a: Assessment, state: State | None = None) -> list[str]:
     """Standing facts shown every tick (release_ok itself is an action only once): cards waiting for the owner's
     release decision, planner proposals in their grace window, the planner's state when it is enabled, news as part
-    of done, the production base."""
+    of done, the production base; shared resources first when [[resources]] are configured."""
     out = []
     now_ = now()
+    if cfg.resources:
+        try:
+            line = resource_line(resource_views(cfg, state), now_)
+        except Exception as error:  # noqa: BLE001 - a display line never stops the notes
+            line = f"Ресурсы: нет данных ({type(error).__name__})"
+        if line:
+            out.append(line)
     if a.awaiting and cfg.release["mode"] == "owner":
         out.append("Ждут вашего решения о выпуске: " + "; ".join(
             f"{x['task_id']} ({x['candidate']}) " + (x["strategy"] if x.get("strategy") else f"с {x['since_hm']}, {fmt_minutes(x['minutes'])}")
@@ -5559,6 +6300,11 @@ def mark_ticking(cfg: Config, state: State, now_: datetime) -> None:
 
 def tick(cfg: Config, state: State, board: Board) -> Assessment:
     mark_ticking(cfg, state, now())
+    closed: list = []
+    try:  # first, and independent of the board: an idle VM closes even while the board is unreachable
+        closed = resources_tick(cfg, state)
+    except Exception as error:  # noqa: BLE001 - resources are a side duty, never a reason to stop the line
+        state.event("error", what="resources", error=f"{type(error).__name__}: {error}")
     data = board.read()
     data = reap(cfg, state, board, data)
     a = assess(data, cfg, state)
@@ -5567,6 +6313,8 @@ def tick(cfg: Config, state: State, board: Board) -> Assessment:
     except Exception as error:  # noqa: BLE001 - the base is advice to workers, never a reason to stop the line
         state.event("error", what="base", error=f"{type(error).__name__}: {error}")
     done = apply(cfg, state, board, data, a)
+    done += [f"ресурс {x['resource']}: " + ("закрыт после простоя" if x["action"] == "stopped" else
+                                            f"не закрылся ({clip(x.get('error') or x.get('rc'), 80)})") for x in closed]
     try:
         publish_news(cfg, state, board, data, a)
     except Exception as error:  # noqa: BLE001 - a publish or feed failure must not stop the line
@@ -5671,6 +6419,11 @@ def daemon_argv(python: str, cfg: Config) -> list[str]:
 
 
 def start(cfg: Config, foreground: bool) -> int:
+    for r in cfg.resources:  # the line runs again: the technologist closes idle resources, not their last holder
+        try:
+            (resource_dir(cfg, r["name"]) / CLOSE_WHEN_FREE).unlink()
+        except OSError:
+            pass
     if foreground:
         return run_loop(cfg, once=False)
     python = shutil.which("python3") or sys.executable
@@ -5737,7 +6490,10 @@ def stop(cfg: Config, kill: bool = False) -> int:
             res = launchctl("bootout", f"{domain}/{path.stem}")
             stopped.append({"agent": path.stem, "rc": res.returncode})
     killed = kill_runs(cfg, None) if kill else []
-    print(json.dumps({"stopped": stopped, "killed": killed}, ensure_ascii=False))
+    out: dict = {"stopped": stopped, "killed": killed}
+    if cfg.resources:  # the line stops: close the shared resources nobody holds (held ones stay up)
+        out["resources"] = close_resources_now(cfg)
+    print(json.dumps(out, ensure_ascii=False))
     return 0
 
 
@@ -5767,6 +6523,8 @@ def status(cfg: Config, as_json: bool) -> int:
     info["last_tick"] = state.data.get("last_tick", {}).get("at")
     rows = agent_health(cfg, state, now(), visible_tasks(data, cfg))
     info["agent_health"] = rows
+    if cfg.resources:
+        info["resources"] = resource_views(cfg, state)
     if as_json:
         print(json.dumps(info, ensure_ascii=False, indent=1))
         return 0
@@ -5785,6 +6543,8 @@ def status(cfg: Config, as_json: bool) -> int:
             print("  ? " + q)
     else:
         print("Доска: " + info.get("board_error", ""))
+        if info.get("resources"):
+            print("  · " + resource_line(info["resources"]))
     print("Агенты:")
     for row in rows:
         print("  " + health_line(row))
@@ -6216,6 +6976,34 @@ def doctor(cfg: Config) -> int:
         elif doc["missing"]:
             warnings.append(f"strategy.path: в {st['path']} нет разделов {', '.join('«' + x + '»' for x in doc['missing'])} "
                             "(заголовок Markdown с этим словом) — стратег судит по неполному документу")
+    if cfg.resources:
+        report["resources"] = []
+        for r in cfg.resources:
+            item = {"name": r["name"], "capacity": r["capacity"], "idle_stop_minutes": r["idle_stop_minutes"]}
+            for key in ("start_cmd", "stop_cmd", "check_cmd"):
+                cmd = r[key]
+                item[key] = bool(cmd)
+                if not cmd:
+                    continue
+                try:
+                    first = (shlex.split(cmd) or [""])[0]
+                except ValueError as error:
+                    warnings.append(f"resources.{r['name']}.{key} не разбирается как команда оболочки: {error}")
+                    continue
+                if not (shutil.which(first) or (cfg.root / first).is_file()):
+                    warnings.append(f"resources.{r['name']}.{key}: «{first}» не найден в PATH и в корне проекта")
+            if r["start_cmd"] and not r["check_cmd"]:
+                warnings.append(f"resources.{r['name']}: start_cmd без check_cmd — поднят ли ресурс, видно только по "
+                                "последнему запуску из слота; поднятый вручную ресурс будет запущен ещё раз")
+            if r["stop_cmd"] and not r["check_cmd"]:
+                warnings.append(f"resources.{r['name']}: stop_cmd без check_cmd — технолог закрывает, не проверив, поднят ли ресурс")
+            if r["start_cmd"] and not r["stop_cmd"]:
+                warnings.append(f"resources.{r['name']}: start_cmd без stop_cmd — поднятый ресурс не закроется после простоя")
+            if r["stop_cmd"] and not r["start_cmd"]:
+                warnings.append(f"resources.{r['name']}: stop_cmd без start_cmd — закрытый после простоя ресурс слот сам не поднимет")
+            if not r["hint"]:
+                warnings.append(f"resources.{r['name']}: hint пуст — в брифе не сказано, что запускать через слот")
+            report["resources"].append(item)
     report["warnings"] = warnings
     print(json.dumps(report, ensure_ascii=False, indent=1))
     return 0 if report.get("board_ok") and report["worker_bin"] else 1
@@ -6223,7 +7011,30 @@ def doctor(cfg: Config) -> int:
 
 # ───────────────────────────── CLI ───────────────────────────────────
 
+def slot_main(args, command: list[str] | None) -> int:
+    """``slot``: every own failure is 125 (config included), so it never looks like the wrapped command's exit code."""
+    try:
+        cfg = require_config(args.config)
+        if args.status:
+            print(json.dumps(slot_status(cfg, args.name), ensure_ascii=False, indent=1))
+            return 0
+        if command is None:
+            raise LeanError("нет команды: lean.py slot <имя> [--timeout МИН] -- <команда …>", SLOT_ERROR_CODE)
+        return slot_run(cfg, args.name, command, args.timeout)
+    except LeanError as error:
+        print(f"lean slot: {error}", file=sys.stderr, flush=True)
+        return SLOT_ERROR_CODE
+    except Exception as error:  # noqa: BLE001 - an own crash is still "slot failed", not the command's code
+        print(f"lean slot: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+        return SLOT_ERROR_CODE
+
+
 def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    command = None
+    if "slot" in argv and "--" in argv and argv.index("slot") < argv.index("--"):
+        cut = argv.index("--")  # everything after the first "--" is the wrapped command, untouched by argparse
+        argv, command = argv[:cut], argv[cut + 1:]
     ap = argparse.ArgumentParser(prog="lean.py", description="Claude Booster lean: task-to-release conveyor")
     ap.add_argument("--config", help="path to .claude/lean.toml (default: search upwards from cwd)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -6268,7 +7079,18 @@ def main(argv=None) -> int:
     p = sub.add_parser("strategy-audit")
     p.add_argument("--since", required=True, help="ISO 8601: released cards since then, checked against [strategy] path")
     p.add_argument("--dry-run", action="store_true", help="print the strategist brief, start nothing")
-    args = ap.parse_args(argv)
+    p = sub.add_parser("slot", help="run a command in a place of a shared [[resources]] entry: slot NAME [--timeout MIN] -- CMD...")
+    p.add_argument("name")
+    p.add_argument("--timeout", type=float, help=f"minutes to wait for a place (default {SLOT_TIMEOUT_MINUTES}); exit {SLOT_TIMEOUT_CODE}")
+    p.add_argument("--status", action="store_true", help="print capacity, holders, queue, up, idle seconds as JSON")
+    try:
+        args = ap.parse_args(argv)
+    except SystemExit as error:
+        if "slot" in argv[:3]:
+            return SLOT_ERROR_CODE if error.code else 0
+        raise
+    if args.cmd == "slot":
+        return slot_main(args, command)
     try:
         if args.cmd == "init":
             return init(args)

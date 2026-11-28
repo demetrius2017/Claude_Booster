@@ -16,7 +16,8 @@ Contract
 Input: ``--config <project>/.claude/lean.toml``. Reads the board
 (``GET /api/workspace``) and the technologist's state directory
 (``state.json``, ``runs/<id>/{stdout.log,last.md}``). Never locks the state,
-never writes the state or the board. The only file it writes is its own history
+never writes the state or the board; shared resources (``[[resources]]``) are read by probing their slot locks with a
+shared non-blocking flock (no file is created, no resource command runs). The only file it writes is its own history
 ``<project>/outputs/lean/dash/history.jsonl`` (one sample a minute, bounded by
 age and line count, compacted via tmp + os.replace).
 Output: HTTP on ``--host`` (default 127.0.0.1) and ``--port`` (default 0 = a free
@@ -355,11 +356,12 @@ def build_snapshot(lean, cfg, state, data: dict | None, history: list[dict], now
     swim = swim_block(lean, cfg, state, health, history, now_)
     asks = asks_block(lean, a.groups, now_)
     last_tick = state.data.get("last_tick") if isinstance(state.data.get("last_tick"), dict) else {}
+    resources = resources_block(lean, cfg, state, now_)
     snap = {
         "schema": 1, "project": cfg.name, "generated_at": _iso(now_), "board_url": cfg.url,
         "board_ok": data is not None and not error, "error": error, "stale_board_at": stale_at,
         "andon": andon, "flow": flow, "stations": [stations[k] for k, _ in STATIONS], "siding": stations["people"],
-        "agents": agents, "takt": takt, "cfd": cfd, "swimlanes": swim, "asks": asks,
+        "agents": agents, "takt": takt, "cfd": cfd, "swimlanes": swim, "asks": asks, "resources": resources,
         "counts": _counts(stations),
         "metrics": {k: a.metrics.get(k) for k in ("queue", "in_progress", "ready", "holds", "asks", "asks_overdue",
                                                   "released_24h", "released_7d", "lead_hours_median", "idle_minutes",
@@ -374,6 +376,36 @@ def build_snapshot(lean, cfg, state, data: dict | None, history: list[dict], now
         "poll_seconds": REFRESH_SECONDS,
     }
     return snap
+
+
+def resources_block(lean, cfg, state, now_: datetime) -> list:
+    """Shared resources ([[resources]]) as stations with load: places held / capacity, queue, up, idle, last stop.
+    Read-only (lean only probes the slot locks with a shared non-blocking flock; no command runs). [] without
+    resources or on a lean without them; a failure becomes one row with ``error``."""
+    if not getattr(cfg, "resources", None) or not hasattr(lean, "resource_views"):
+        return []
+    try:
+        views = lean.resource_views(cfg, state)
+    except Exception as e:  # noqa: BLE001 — the panel shows the failure instead of the station
+        return [{"name": "?", "error": f"{type(e).__name__}: {e}"}]
+    out = []
+    for v in views:
+        stop = v.get("last_stop") or {}
+        at = _ts(lean, stop.get("at"))
+        if v["held"] or v["queue"]:
+            level = "busy" if v["held"] >= v["capacity"] or v["queue"] else "run"
+        else:
+            level = "idle"
+        if not v["held"] and not v["queue"] and at is not None and stop.get("rc") != 0:
+            level = "stop"
+        out.append({"name": v["name"], "capacity": v["capacity"], "held": v["held"], "queue": v["queue"],
+                    "up": v["up"], "idle_minutes": v["idle_minutes"], "idle_stop_minutes": v["idle_stop_minutes"],
+                    "hint": v["hint"], "level": level, "line": lean.resource_line([v], now_).removeprefix("Ресурсы: "),
+                    "holders": [{"role": h.get("role") or "", "task_id": h.get("task_id") or "", "pid": h.get("pid"),
+                                 "since": h.get("since"), "command": h.get("command") or ""} for h in v["holders"]],
+                    "last_stop": {"at": _iso(at), "ok": stop.get("rc") == 0, "by": stop.get("by") or "",
+                                  "error": lean.clip(stop.get("error") or "", 160)} if at else None})
+    return out
 
 
 def _andon_cause(violations: list, prefix: str) -> str:
@@ -807,7 +839,7 @@ def error_snapshot(cfg, error: str) -> dict:
             "agents": [], "takt": {"released_1h": 0, "target": None, "released_24h": 0, "hours": [0] * 24},
             "cfd": {"bands": [{"id": k, "label": label} for k, label in CFD_BANDS], "points": []},
             "flow": {"bottleneck": None, "queue_block": "", "work_note": "", "full": [], "blocked": [], "state": "stop"},
-            "swimlanes": {"lanes": [], "watch": []}, "asks": [], "counts": {}, "violations": [], "causes": [],
+            "swimlanes": {"lanes": [], "watch": []}, "asks": [], "resources": [], "counts": {}, "violations": [], "causes": [],
             "last_tick": {}, "poll_seconds": REFRESH_SECONDS}
 
 

@@ -175,6 +175,25 @@ svg[data-flow="stop"] .rail { stroke: rgba(139,147,184,0.45); }
 .pg li.late .due { color: #FF8197; }
 .empty { color: var(--muted); font-size: 13px; }
 
+/* Shared resources ([[resources]]): one station card per resource with its load */
+.res { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px 14px; }
+.rs { border-radius: 10px; background: rgba(11,16,38,0.4); border: 1px solid var(--panel-line); padding: 10px 12px; min-width: 0; }
+.rs[data-level="busy"] { border-color: rgba(255,181,71,0.5); }
+.rs[data-level="stop"] { border-color: rgba(255,77,106,0.55); }
+.rs .head { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; }
+.rs .nm { font-weight: 600; font-size: 14px; overflow-wrap: anywhere; }
+.rs .ld { font: 600 15px var(--display); color: var(--flow); white-space: nowrap; }
+.rs[data-level="busy"] .ld { color: var(--wait); }
+.rs .places { display: flex; gap: 4px; margin: 8px 0 6px; flex-wrap: wrap; }
+.rs .pl { width: 18px; height: 8px; border-radius: 4px; background: rgba(139,147,184,0.22); }
+.rs .pl.on { background: var(--run); }
+.rs .pl.q { background: var(--wait); opacity: .7; }
+.rs .st { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.rs .st.bad { color: #FF8197; }
+.rs ul { margin: 6px 0 0; padding: 0; list-style: none; }
+.rs li { font-size: 12px; color: var(--muted); padding: 3px 0; border-top: 1px solid rgba(139,147,184,0.1); overflow-wrap: anywhere; }
+.rs li b { color: var(--text); font-weight: 500; }
+
 /* Tooltip */
 .tip { position: fixed; z-index: 10; max-width: 360px; pointer-events: none; opacity: 0; transform: translateY(4px);
   transition: opacity .12s, transform .12s; padding: 12px 14px; border-radius: 12px; font-size: 13px;
@@ -193,6 +212,7 @@ svg[data-flow="stop"] .rail { stroke: rgba(139,147,184,0.45); }
   .andon { flex-wrap: wrap; align-items: flex-start; }
   header.top h1 { font-size: 18px; }
   .people { grid-template-columns: 1fr; }
+  .res { grid-template-columns: 1fr; }
 }
 @media (prefers-reduced-motion: reduce) {
   .ecg, .flowline, .andon[data-level="stop"] .lamp { animation: none !important; }
@@ -249,6 +269,11 @@ svg[data-flow="stop"] .rail { stroke: rgba(139,147,184,0.45); }
   <section class="panel" style="margin-top:16px">
     <h2>Люди<span class="hint" id="people-hint"></span></h2>
     <div class="people" id="people"></div>
+  </section>
+
+  <section class="panel" style="margin-top:16px" id="res-panel" hidden>
+    <h2>Общие ресурсы<span class="hint" id="res-hint"></span></h2>
+    <div class="res" id="res"></div>
   </section>
 </div>
 <div class="tip" id="tip" role="tooltip"></div>
@@ -1110,6 +1135,41 @@ function renderPeople() {
   }
 }
 
+function renderResources() {
+  const items = snap.resources || [];
+  const panel = document.getElementById("res-panel");
+  panel.hidden = !items.length;
+  const box = document.getElementById("res"); box.replaceChildren();
+  if (!items.length) return;
+  const held = items.reduce((n, r) => n + (r.held || 0), 0), cap = items.reduce((n, r) => n + (r.capacity || 0), 0);
+  document.getElementById("res-hint").textContent = `занято ${held} из ${cap}`;
+  for (const r of items) {
+    const card = h("div", "rs", null, box);
+    card.dataset.level = r.level || "idle";
+    if (r.error) { h("div", "st bad", `Нет данных о ресурсах: ${r.error}`, card); continue; }
+    const head = h("div", "head", null, card);
+    h("span", "nm", r.name, head);
+    h("span", "ld", `${r.held}/${r.capacity}`, head);
+    const places = h("div", "places", null, card);
+    places.setAttribute("aria-label", `занято ${r.held} из ${r.capacity}${r.queue ? `, в очереди ${r.queue}` : ""}`);
+    for (let i = 0; i < r.capacity; i++) h("span", "pl" + (i < r.held ? " on" : ""), null, places);
+    for (let i = 0; i < Math.min(r.queue || 0, 8); i++) h("span", "pl q", null, places);
+    const stopBad = r.last_stop && !r.last_stop.ok && !r.held && !r.queue;
+    h("div", "st" + (stopBad ? " bad" : ""), r.line || "", card);
+    if (r.hint) h("div", "st", `через слот: ${r.hint}`, card);
+    if (!r.held && !r.queue && r.up === true && r.idle_minutes !== null && r.idle_minutes !== undefined)
+      h("div", "st", `простой ${fmtMin(r.idle_minutes)} из ${fmtMin(r.idle_stop_minutes)} до закрытия`, card);
+    if ((r.holders || []).length) {
+      const ul = h("ul", null, null, card);
+      for (const x of r.holders) {
+        const li = h("li", null, null, ul);
+        h("b", null, [x.role || "не конвейер", x.task_id].filter(Boolean).join(" · "), li);
+        li.appendChild(document.createTextNode(` — ${clipText(x.command || "", 90)}${x.since ? `, с ${hm(x.since)}` : ""}`));
+      }
+    }
+  }
+}
+
 /* ───────────── loop ───────────── */
 function render() {
   renderAndon();
@@ -1118,6 +1178,7 @@ function render() {
   renderCfd();
   renderSwim();
   renderPeople();
+  renderResources();
 }
 function setConn(text) {
   const c = document.getElementById("conn");

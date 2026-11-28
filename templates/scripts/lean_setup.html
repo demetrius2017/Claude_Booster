@@ -282,6 +282,7 @@ function toText(p, v) {
   if (p.type === "list" || p.type === "set") return (v || []).join("\n");
   if (p.type === "people") return Object.entries(v || {}).map(([n, a]) => n + ": " + a.join(", ")).join("\n");
   if (p.type === "watch") return (v || []).map((x) => x.name + " = " + x.codex_session).join("\n");
+  if (p.type === "resources") return (v && v.length) ? JSON.stringify(v, null, 1) : "";
   return v === null || v === undefined ? "" : String(v);
 }
 function fromText(p, t) {
@@ -294,6 +295,7 @@ function fromText(p, t) {
   }
   if (p.type === "watch") return t.split("\n").map((x) => x.trim()).filter(Boolean).map((line) => {
     const i = line.lastIndexOf("="); return {name: (i < 0 ? line : line.slice(0, i)).trim(), codex_session: i < 0 ? "" : line.slice(i + 1).trim()}; });
+  if (p.type === "resources") { if (!t.trim()) return []; try { return JSON.parse(t); } catch (e) { return t; } }  // the server explains bad JSON
   return t;
 }
 
@@ -384,7 +386,7 @@ function paramHtml(f, p, vals) {
     return `<div class="param"><span class="plabel">${esc(p.label || p.name)}</span><div class="ro">${esc(toText(p, v) || "—")}</div>` +
       `<small>${p.hint ? esc(p.hint) + "; " : ""}меняется в lean.toml</small></div>`;
   }
-  const wide = ["list", "set", "people", "watch"].includes(p.type) || (p.type === "str" && (p.max || 0) > 200);
+  const wide = ["list", "set", "people", "watch", "resources"].includes(p.type) || (p.type === "str" && (p.max || 0) > 200);
   const text = id in rawText ? rawText[id] : toText(p, v);
   const err = keyErrors[p.key];
   const aria = err ? ` aria-invalid="true" aria-describedby="e-${id}"` : (p.hint ? ` aria-describedby="h-${id}"` : "");

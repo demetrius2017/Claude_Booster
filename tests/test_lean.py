@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -4930,3 +4931,450 @@ def test_strategy_line_reaches_the_lean_status_note(tmp_path):
     _, notes = _notes(mod, cfg, state, a)
     assert "Стратег: запуск · ждут сверки: на входе 1" in notes["lean-status"]["body"], notes["lean-status"]["body"]
     assert "отклонено 1, переписано 0, остановлено выпусков 1" in notes["lean-status"]["body"]
+
+
+# ───────────── shared resources: [[resources]] and lean.py slot ─────────────
+# Fake start/stop/check commands only (files in the test project): no VM, no docker, nothing outside tmp_path.
+
+def _res_project(tmp_path, resource: str = "", extra: str = ""):
+    """A project with one [[resources]] entry (``resource`` = its extra keys) and its own XDG_STATE_HOME."""
+    root = tmp_path / "rproj"
+    (root / ".claude").mkdir(parents=True)
+    cfg_path = root / ".claude" / "lean.toml"
+    body = f"""
+[project]
+name = "Ресурсы"
+root = {json.dumps(str(root))}
+[board]
+adapter = "external"
+url = "http://127.0.0.1:9"
+{extra}
+"""
+    if resource is not None:
+        body += f"""
+[[resources]]
+name = "vm"
+{resource}
+"""
+    cfg_path.write_text(body, encoding="utf-8")
+    env = {**os.environ, "XDG_STATE_HOME": str(tmp_path / "rstate")}
+    env.pop("LEAN_ROLE", None)
+    return root, cfg_path, env
+
+
+FAKE_VM = """capacity = {cap}
+start_cmd = "echo start >> starts.log; sleep 0.4; touch up.flag"
+check_cmd = "test -f up.flag"
+stop_cmd = "echo stop >> stops.log; rm -f up.flag"
+idle_stop_minutes = {idle}
+hint = "тяжёлые контейнеры в тестовой VM"
+"""
+
+
+def _slot(cfg_path, env, *args, **kw):
+    return subprocess.Popen([sys.executable, "-B", str(LINE), "--config", str(cfg_path), "slot", *args],
+                            cwd=str(cfg_path.parent.parent), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, **kw)
+
+
+def _slot_status(cfg_path, env) -> dict:
+    out = subprocess.run([sys.executable, "-B", str(LINE), "--config", str(cfg_path), "slot", "vm", "--status"],
+                         cwd=str(cfg_path.parent.parent), env=env, capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+def _until(pred, timeout=15.0, what=""):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        value = pred()
+        if value:
+            return value
+        time.sleep(0.05)
+    raise AssertionError(f"не дождались: {what}")
+
+
+def _gate_cmd(root, tag):
+    """A command that logs its start, waits for the file gate-<tag>, logs its end (concurrency is read from the log)."""
+    code = ("import os,sys,time;p=sys.argv[1];t=sys.argv[2];open(os.path.join(p,'run.log'),'a').write('start '+t+'\\n');"
+            "g=os.path.join(p,'gate-'+t)\nwhile not os.path.exists(g): time.sleep(0.02)\n"
+            "open(os.path.join(p,'run.log'),'a').write('end '+t+'\\n')")
+    return [sys.executable, "-c", code, str(root), tag]
+
+
+def test_slot_preserves_exit_code_and_own_errors_are_125(tmp_path):
+    root, cfg_path, env = _res_project(tmp_path, FAKE_VM.format(cap=1, idle=10))
+    p = _slot(cfg_path, env, "vm", "--", sys.executable, "-c", "import sys; print('out'); sys.exit(7)")
+    out, err = p.communicate(timeout=30)
+    assert p.returncode == 7 and out == "out\n", (out, err)  # stdout belongs to the command alone
+    assert (root / "starts.log").read_text().count("start") == 1 and (root / "up.flag").exists()
+    p = _slot(cfg_path, env, "vm", "--", "true")
+    assert p.wait(timeout=30) == 0 and (root / "starts.log").read_text().count("start") == 1  # up: no second start
+    for args in (["nope", "--", "true"], ["vm"], ["vm", "--timeout", "0", "--", "true"]):
+        p = _slot(cfg_path, env, *args)
+        _out, err = p.communicate(timeout=30)
+        assert p.returncode == 125 and "lean slot:" in err, (args, err)
+    p = _slot(cfg_path, env, "vm", "--", str(root / "no-such-binary"))
+    assert p.wait(timeout=30) == 127
+    st = _slot_status(cfg_path, env)
+    assert (st["capacity"], st["held"], st["queue"], st["up"]) == (1, 0, [], True)
+    # A worker's slot names its role and card from the environment spawn() gives every run (LEAN_ROLE, LEAN_RUN_DIR).
+    run = tmp_path / "runs" / "probe-api-card-7-20261128-120000-3"
+    wenv = {**env, "LEAN_ROLE": "probe-api", "LEAN_RUN_DIR": str(run)}
+    holder = _slot(cfg_path, wenv, "vm", "--", *_gate_cmd(root, "w"))
+    try:
+        st = _until(lambda: (lambda x: x if x["held"] else None)(_slot_status(cfg_path, env)), what="держатель-проба")
+        assert {k: st["holders"][0][k] for k in ("role", "task_id", "run")} == {
+            "role": "probe-api", "task_id": "card-7", "run": run.name}
+    finally:
+        (root / "gate-w").touch()
+        holder.wait(timeout=30)
+    events = [json.loads(x) for x in next((tmp_path / "rstate").rglob("events.jsonl")).read_text().splitlines()]
+    assert [e["kind"] for e in events] == ["resource_start"] and events[0]["rc"] == 0
+
+
+def test_slot_start_failure_is_125_and_releases_the_place(tmp_path):
+    root, cfg_path, env = _res_project(tmp_path, 'start_cmd = "exit 3"\ncheck_cmd = "test -f up.flag"')
+    p = _slot(cfg_path, env, "vm", "--", "touch", str(root / "ran"))
+    _out, err = p.communicate(timeout=30)
+    assert p.returncode == 125 and "не поднялся" in err and not (root / "ran").exists()
+    assert _slot_status(cfg_path, env)["held"] == 0
+
+
+def test_slot_capacity_limits_concurrency(tmp_path):
+    root, cfg_path, env = _res_project(tmp_path, FAKE_VM.format(cap=2, idle=10))
+    procs = [_slot(cfg_path, env, "vm", "--", *_gate_cmd(root, str(i))) for i in range(4)]
+    try:
+        _until(lambda: _slot_status(cfg_path, env)["held"] == 2 and len(_slot_status(cfg_path, env)["queue"]) == 2,
+               what="2 держателя и 2 в очереди")
+        _until(lambda: (root / "run.log").exists() and (root / "run.log").read_text().count("start") == 2,
+               what="две команды идут")  # the second holder waits for the first one's start_cmd, then runs
+        time.sleep(0.5)
+        assert (root / "run.log").read_text().count("start") == 2  # the other two stay queued
+        st = _slot_status(cfg_path, env)
+        assert {h["pid"] for h in st["holders"]} <= {p.pid for p in procs} and st["idle_seconds"] is None
+        for i in range(4):
+            (root / f"gate-{i}").touch()
+        assert [p.wait(timeout=30) for p in procs] == [0, 0, 0, 0]
+    finally:
+        for p in procs:
+            p.kill() if p.poll() is None else None
+    live = peak = 0
+    for line in (root / "run.log").read_text().splitlines():
+        live += 1 if line.startswith("start") else -1
+        peak = max(peak, live)
+    assert peak == 2, (root / "run.log").read_text()
+    assert (root / "starts.log").read_text().count("start") == 1  # raised once although two slots raced for it
+
+
+def test_slot_queue_is_fifo(tmp_path):
+    root, cfg_path, env = _res_project(tmp_path, "capacity = 1")
+    order = root / "order.log"
+    first = _slot(cfg_path, env, "vm", "--", *_gate_cmd(root, "a"))
+    procs = [first]
+    try:
+        _until(lambda: _slot_status(cfg_path, env)["held"] == 1, what="первый держатель")
+        for n, tag in enumerate(["b", "c", "d"], 1):
+            procs.append(_slot(cfg_path, env, "vm", "--", sys.executable, "-c",
+                               f"open({str(order)!r}, 'a').write('{tag}\\n')"))
+            _until(lambda: len(_slot_status(cfg_path, env)["queue"]) == n, what=f"{n} в очереди")
+        (root / "gate-a").touch()
+        assert [p.wait(timeout=30) for p in procs] == [0, 0, 0, 0]
+    finally:
+        for p in procs:
+            p.kill() if p.poll() is None else None
+    assert order.read_text().split() == ["b", "c", "d"]
+
+
+def test_slot_wait_times_out_with_124_and_says_who_holds(tmp_path):
+    root, cfg_path, env = _res_project(tmp_path, "capacity = 1")
+    holder = _slot(cfg_path, env, "vm", "--", *_gate_cmd(root, "a"))
+    try:
+        _until(lambda: _slot_status(cfg_path, env)["held"] == 1, what="держатель")
+        p = _slot(cfg_path, env, "vm", "--timeout", "0.02", "--", "touch", str(root / "ran"))
+        _out, err = p.communicate(timeout=30)
+        assert p.returncode == 124 and not (root / "ran").exists()
+        assert f"жду vm: занято 1/1 (pid {holder.pid}" in err, err
+        assert _slot_status(cfg_path, env)["queue"] == []  # the timed-out waiter left the queue
+    finally:
+        (root / "gate-a").touch()
+        holder.wait(timeout=30)
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def test_slot_released_when_holder_dies_and_signals_reach_the_command(tmp_path):
+    root, cfg_path, env = _res_project(tmp_path, "capacity = 1")
+    pidfile = root / "child.pid"
+    # A run killed the way the technologist kills a stalled worker: SIGKILL of its whole process group.
+    holder = _slot(cfg_path, env, "vm", "--", "sh", "-c", f"echo $$ > {pidfile}; exec sleep 60", start_new_session=True)
+    try:
+        _until(lambda: pidfile.exists() and pidfile.read_text().strip(), what="команда держателя")
+        child = int(pidfile.read_text().strip())
+        os.killpg(holder.pid, 9)  # no finally runs in slot: the kernel drops the flock
+        holder.wait(timeout=10)
+        _until(lambda: not _pid_alive(child), what="команда снята вместе с группой")  # no orphan under a free place
+        p = _slot(cfg_path, env, "vm", "--timeout", "0.2", "--", "true")
+        assert p.wait(timeout=30) == 0
+    finally:
+        try:
+            os.kill(int(pidfile.read_text().strip()), 9)
+        except (OSError, ValueError):
+            pass
+    got = root / "got"
+    code = (f"import signal,sys,time\ndef h(*a): open({str(got)!r},'w').write('TERM'); sys.exit(5)\n"
+            "signal.signal(signal.SIGTERM, h)\nopen(sys.argv[1],'w').write('ready')\ntime.sleep(60)")
+    ready = root / "ready"
+    p = _slot(cfg_path, env, "vm", "--", sys.executable, "-c", code, str(ready))
+    _until(ready.exists, what="команда готова")
+    p.send_signal(15)
+    assert p.wait(timeout=30) == 5 and got.read_text() == "TERM"  # forwarded, and the command's code is kept
+    assert _slot_status(cfg_path, env)["held"] == 0
+
+
+def test_idle_resource_closed_once_after_idle_minutes_and_never_while_held(tmp_path, monkeypatch):
+    root, cfg_path, env = _res_project(tmp_path, FAKE_VM.format(cap=1, idle=10))
+    monkeypatch.setenv("XDG_STATE_HOME", env["XDG_STATE_HOME"])
+    mod = _load_module()
+    cfg = mod.load_config(cfg_path)
+    state = mod.State(cfg.state_dir)
+    holder = _slot(cfg_path, env, "vm", "--", *_gate_cmd(root, "a"))
+    try:
+        _until(lambda: (root / "up.flag").exists() and _slot_status(cfg_path, env)["held"] == 1, what="держатель")
+        later = mod.now() + mod.timedelta(minutes=60)
+        assert mod.resources_tick(cfg, state, later) == [] and not (root / "stops.log").exists()  # held: never closed
+        assert state.data["resources"]["vm"]["held"] == 1 and state.data["resources"]["vm"]["up"] is True
+    finally:
+        (root / "gate-a").touch()
+        assert holder.wait(timeout=30) == 0
+    t0 = mod.now()
+    assert mod.resources_tick(cfg, state, t0) == []  # the technologist notices the idle resource here
+    assert mod.resources_tick(cfg, state, t0 + mod.timedelta(minutes=5)) == []  # idle 5 of 10 minutes
+    assert not (root / "stops.log").exists()
+    done = mod.resources_tick(cfg, state, t0 + mod.timedelta(minutes=11))
+    assert [x["action"] for x in done] == ["stopped"] and not (root / "up.flag").exists()
+    assert mod.resources_tick(cfg, state, t0 + mod.timedelta(minutes=30)) == []  # one attempt per idle period
+    assert (root / "stops.log").read_text().count("stop") == 1
+    events = [json.loads(x) for x in state.events.read_text().splitlines()]
+    stop = [e for e in events if e["kind"] == "resource_stop"]
+    assert len(stop) == 1 and stop[0]["rc"] == 0 and stop[0]["resource"] == "vm" and stop[0]["by"] == "technologist"
+    line = mod.resource_line(mod.resource_views(cfg, state))
+    assert line.startswith("Ресурсы: vm 0/1, закрыт после простоя в "), line
+    # A new request raises it again, and its release starts a new idle period that closes again.
+    p = _slot(cfg_path, env, "vm", "--", "true")
+    assert p.wait(timeout=30) == 0 and (root / "starts.log").read_text().count("start") == 2
+    assert [x["action"] for x in mod.resources_tick(cfg, state, mod.now() + mod.timedelta(minutes=11))] == ["stopped"]
+    assert (root / "stops.log").read_text().count("stop") == 2
+
+
+def test_failed_stop_is_logged_once_and_shown(tmp_path, monkeypatch):
+    root, cfg_path, env = _res_project(tmp_path, 'check_cmd = "true"\nstop_cmd = "echo x >> stops.log; exit 4"\nidle_stop_minutes = 0')
+    monkeypatch.setenv("XDG_STATE_HOME", env["XDG_STATE_HOME"])
+    mod = _load_module()
+    cfg = mod.load_config(cfg_path)
+    state = mod.State(cfg.state_dir)
+    assert [x["action"] for x in mod.resources_tick(cfg, state)] == ["stop_failed"]
+    assert mod.resources_tick(cfg, state) == [] and (root / "stops.log").read_text().count("x") == 1
+    assert "vm 0/1, ⚠ не закрылся в" in mod.resource_line(mod.resource_views(cfg, state))
+
+
+def test_line_stop_closes_idle_resources(tmp_path, monkeypatch):
+    root, cfg_path, env = _res_project(tmp_path, FAKE_VM.format(cap=1, idle=600))
+    monkeypatch.setenv("XDG_STATE_HOME", env["XDG_STATE_HOME"])
+    assert _slot(cfg_path, env, "vm", "--", "true").wait(timeout=30) == 0 and (root / "up.flag").exists()
+    mod = _load_module()
+    cfg = mod.load_config(cfg_path)
+    monkeypatch.setattr(mod.shutil, "which", lambda name: None)  # no launchctl in this test
+    import io
+    import contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        assert mod.stop(cfg) == 0
+    out = json.loads(buf.getvalue())
+    assert out["resources"] == [{"resource": "vm", "action": "stopped", "rc": 0, "error": ""}]
+    assert not (root / "up.flag").exists()
+    assert "закрыт при остановке линии" in mod.resource_line(mod.resource_views(cfg))
+
+
+def test_signal_during_start_kills_start_cmd_and_next_slot_does_not_start_twice_in_parallel(tmp_path):
+    slow = ('capacity = 2\nstart_cmd = "echo start $$ >> starts.log; sleep 1.5; echo end >> starts.log; touch up.flag"\n'
+            'check_cmd = "test -f up.flag"')
+    root, cfg_path, env = _res_project(tmp_path, slow)
+    log = root / "starts.log"
+    a = _slot(cfg_path, env, "vm", "--", "true")
+    _until(lambda: log.exists() and "start" in log.read_text(), what="start_cmd пошёл")
+    first = int(log.read_text().split()[1])
+    a.send_signal(15)
+    assert a.wait(timeout=30) == 143
+    assert not _pid_alive(first)  # start_cmd's group went down with the slot: no orphan finishing the start
+    b = _slot(cfg_path, env, "vm", "--", "true")
+    assert b.wait(timeout=30) == 0
+    time.sleep(0.3)
+    assert [x.split()[0] for x in log.read_text().splitlines()] == ["start", "start", "end"], log.read_text()
+    events = [json.loads(x) for x in next((tmp_path / "rstate").rglob("events.jsonl")).read_text().splitlines()]
+    starts = [e for e in events if e["kind"] == "resource_start"]
+    assert [e["rc"] for e in starts] == [None, 0] and "прерван сигналом 15" in starts[0]["error"]
+
+
+def test_lowered_capacity_counts_holders_above_it(tmp_path):
+    root, cfg_path, env = _res_project(tmp_path, "capacity = 2")
+    holders = [_slot(cfg_path, env, "vm", "--", *_gate_cmd(root, t)) for t in ("a", "b")]
+    try:
+        st = _until(lambda: (lambda x: x if x["held"] == 2 else None)(_slot_status(cfg_path, env)), what="2 держателя")
+        by_pid = {h["pid"]: h["slot"] for h in st["holders"]}
+        low = 0 if by_pid[holders[0].pid] == 0 else 1  # the holder of slot 0 leaves, slot 1 stays held
+        cfg_path.write_text(cfg_path.read_text().replace("capacity = 2", "capacity = 1"), encoding="utf-8")
+        (root / f"gate-{'ab'[low]}").touch()
+        assert holders[low].wait(timeout=30) == 0
+        p = _slot(cfg_path, env, "vm", "--timeout", "0.02", "--", "touch", str(root / "ran"))
+        assert p.wait(timeout=30) == 124 and not (root / "ran").exists()  # 1 holder already fills capacity 1
+    finally:
+        for t in "ab":
+            (root / f"gate-{t}").touch()
+        for h in holders:
+            h.wait(timeout=30)
+    assert _slot(cfg_path, env, "vm", "--", "touch", str(root / "ran")).wait(timeout=30) == 0
+
+
+def test_signal_while_popen_forks_is_forwarded_to_the_command(tmp_path, monkeypatch):
+    root, cfg_path, env = _res_project(tmp_path, "capacity = 1")
+    monkeypatch.setenv("XDG_STATE_HOME", env["XDG_STATE_HOME"])
+    mod = _load_module()
+    cfg = mod.load_config(cfg_path)
+    real, seen = mod.subprocess.Popen, {}
+
+    def popen(*args, **kw):  # the signal lands after fork, before slot knows the child
+        proc = real(*args, **kw)
+        seen["pid"] = proc.pid
+        os.kill(os.getpid(), signal.SIGTERM)
+        return proc
+    monkeypatch.setattr(mod.subprocess, "Popen", popen)
+    started = time.monotonic()
+    assert mod.slot_run(cfg, "vm", ["sleep", "30"]) == 143
+    assert time.monotonic() - started < 10 and not _pid_alive(seen["pid"])  # forwarded, not left running
+    assert mod.resource_holders(mod.resource_dir(cfg, "vm")) == []
+
+
+def test_stop_leaves_held_resource_to_its_last_holder_and_waiting_slot_is_not_stalled(tmp_path, monkeypatch):
+    root, cfg_path, env = _res_project(tmp_path, FAKE_VM.format(cap=1, idle=600))
+    monkeypatch.setenv("XDG_STATE_HOME", env["XDG_STATE_HOME"])
+    mod = _load_module()
+    cfg = mod.load_config(cfg_path)
+    monkeypatch.setattr(mod.shutil, "which", lambda name: None)
+    run = tmp_path / "runs" / "executor-c1-20261128-120000-1"
+    run.mkdir(parents=True)
+    holder = _slot(cfg_path, env, "vm", "--", *_gate_cmd(root, "a"))
+    waiter = _slot(cfg_path, {**env, "LEAN_ROLE": "executor", "LEAN_RUN_DIR": str(run)}, "vm", "--", "true")
+    try:
+        _until(lambda: (root / "up.flag").exists() and len(_slot_status(cfg_path, env)["queue"]) == 1, what="держатель и очередь")
+        # A worker waiting in the queue writes nothing to stdout.log, but its slot.beat keeps it from a stall kill.
+        _until((run / "slot.beat").exists, what="slot.beat")
+        r = {"dir": str(run), "started_at": mod.iso(mod.now() - mod.timedelta(minutes=50))}
+        _last, minutes, hard = mod.run_signals(r, None, mod.now())
+        assert minutes < 1 and hard >= 49
+        import io
+        import contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            assert mod.stop(cfg) == 0
+        out = json.loads(buf.getvalue())
+        assert out["resources"] == [{"resource": "vm", "action": "held", "close_when_free": True}]
+        assert (root / "up.flag").exists() and not (root / "stops.log").exists()
+        (root / "gate-a").touch()
+        assert holder.wait(timeout=30) == 0 and waiter.wait(timeout=30) == 0
+    finally:
+        (root / "gate-a").touch()
+        for p in (holder, waiter):
+            p.kill() if p.poll() is None else None
+    # The holder handed over to the waiter (no stop in between); the last release closed the resource once.
+    assert (root / "stops.log").read_text().count("stop") == 1 and not (root / "up.flag").exists()
+    assert (root / "starts.log").read_text().count("start") == 1
+    d = mod.resource_dir(cfg, "vm")
+    assert not (d / mod.CLOSE_WHEN_FREE).exists()
+    # A started line takes the closing back: the mark is cleared, the technologist closes after idle again.
+    mod._write_json_file(d / mod.CLOSE_WHEN_FREE, {"by": "stop"})
+    monkeypatch.setattr(mod, "run_loop", lambda cfg, once=False: 0)
+    assert mod.start(cfg, foreground=True) == 0 and not (d / mod.CLOSE_WHEN_FREE).exists()
+
+
+def test_resources_reach_briefs_status_note_and_doctor(tmp_path, monkeypatch):
+    root, cfg_path, env = _res_project(tmp_path, FAKE_VM.format(cap=2, idle=10).replace('check_cmd = "test -f up.flag"\n', ""))
+    monkeypatch.setenv("XDG_STATE_HOME", env["XDG_STATE_HOME"])
+    mod = _load_module()
+    cfg = mod.load_config(cfg_path)
+    card = {"id": "c1", "version": 1, "status": "open", "title": "Карточка", "criterion": "крит", "candidate": "v1"}
+    q = mod.shlex.quote
+    want = (f"Тяжёлое (тяжёлые контейнеры в тестовой VM) запускай только через `{q(sys.executable)} {q(str(LINE.resolve()))} "
+            f"--config {q(str(cfg_path))} slot vm -- …`; ресурс поднимется сам и закроется после простоя")
+    briefs = {"executor": mod.brief_executor(cfg, card, "a"), "ui": mod.brief_probe(cfg, card, "ui", "v1", "x", "a"),
+              "result": mod.brief_probe(cfg, card, "result", "v1", "x", "a"),
+              "release": mod.brief_release(cfg, card, "v1", "a")}
+    for role, text in briefs.items():
+        assert want in text, role
+    state = mod.State(cfg.state_dir)
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    _, notes = _notes(mod, cfg, state, a)
+    assert "Ресурсы: vm 0/2" in notes["lean-status"]["body"], notes["lean-status"]["body"]
+    import io
+    import contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        mod.doctor(cfg)
+    report = json.loads(buf.getvalue())
+    assert report["resources"][0] == {"name": "vm", "capacity": 2, "idle_stop_minutes": 10, "start_cmd": True,
+                                      "stop_cmd": True, "check_cmd": False}
+    assert any("start_cmd без check_cmd" in w for w in report["warnings"])
+
+
+def test_without_resources_nothing_changes(tmp_path, monkeypatch):
+    root, cfg_path, env = _res_project(tmp_path, resource=None)
+    monkeypatch.setenv("XDG_STATE_HOME", env["XDG_STATE_HOME"])
+    mod = _load_module()
+    cfg = mod.load_config(cfg_path)
+    assert cfg.resources == [] and mod.resources_block(cfg) == ""
+    state = mod.State(cfg.state_dir)
+    assert mod.resources_tick(cfg, state) == [] and "resources" not in state.data
+    card = {"id": "c1", "version": 1, "status": "open", "title": "Карточка", "criterion": "крит"}
+    assert "Общие ресурсы" not in mod.brief_executor(cfg, card, "a") and "slot" not in mod.brief_executor(cfg, card, "a")
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    assert not any(x.startswith("Ресурсы") for x in mod.standing_lines(cfg, a, state))
+    monkeypatch.setattr(mod.shutil, "which", lambda name: None)
+    import io
+    import contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        mod.stop(cfg)
+    assert json.loads(buf.getvalue()) == {"stopped": [], "killed": []}
+    assert not (cfg.state_dir / "resources").exists()
+    p = _slot(cfg_path, env, "vm", "--", "true")
+    _out, err = p.communicate(timeout=30)
+    assert p.returncode == 125 and "нет ни одного [[resources]]" in err
+
+
+@pytest.mark.parametrize("resource,needle", [
+    ('name = "vm"\ncapacity = 0', "capacity"),
+    ('name = "vm"\ncapacity = 17', "capacity"),
+    ('name = "vm x"', "name"),
+    ('name = "../vm"', "name"),
+    ('name = "vm"\nidle_stop_minutes = -1', "idle_stop_minutes"),
+    ('name = "vm"\nstart_cmd = 1', "start_cmd"),
+    ('name = "vm"\nunknown = 1', "неизвестные ключи"),
+    ('name = "vm"\n[[resources]]\nname = "vm"', "дважды"),
+])
+def test_resources_config_validation(tmp_path, resource, needle):
+    mod = _load_module()
+    root = tmp_path / "bad"
+    (root / ".claude").mkdir(parents=True)
+    path = root / ".claude" / "lean.toml"
+    path.write_text(f'[board]\nadapter = "external"\nurl = "http://127.0.0.1:9"\n[[resources]]\n{resource}\n', encoding="utf-8")
+    with pytest.raises(mod.LeanError) as err:
+        mod.load_config(path)
+    assert err.value.code == 2 and needle in str(err.value), str(err.value)
