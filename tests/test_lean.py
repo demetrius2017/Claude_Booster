@@ -110,6 +110,7 @@ elif "· выпуск · пачка из" in first:
             fields = {"candidate": plan["recombine"][cid], "release_candidate": plan["recombine"][cid], "lean_note": "собрана общая версия"}
         elif cid in plan.get("rollback", []):
             fields = {"status": "hold", "blocker": "дымовая проверка пачки упала, откатано", "blocker_owner": "владелец",
+                      "rollback_check": "scripts/smoke.sh",
                       "due": (stamp + timedelta(days=1)).isoformat(timespec="seconds")}
         elif cid in plan.get("later", []):
             fields = {"release_not_before": (stamp + timedelta(hours=2)).isoformat(timespec="seconds"), "lean_note": "окно закрыто"}
@@ -137,6 +138,10 @@ elif "· выпуск ·" in first:
         fields = {"release_not_before": (stamp + timedelta(hours=2)).isoformat(timespec="seconds"), "lean_note": "окно закрыто"}
     elif mode == "rollback":
         fields = {"status": "hold", "blocker": "дымовая проверка упала, откатано", "blocker_owner": "владелец",
+                  "lean_note": "Откат: не прошла проверка «health 7/7».",
+                  "due": (stamp + timedelta(days=1)).isoformat(timespec="seconds")}
+    elif mode == "rollback_unnamed":  # a rollback without naming a check (e.g. the agent's own tool failed)
+        fields = {"status": "hold", "blocker": "что-то упало, откатано (повтор)", "blocker_owner": "владелец",
                   "due": (stamp + timedelta(days=1)).isoformat(timespec="seconds")}
     else:
         sys.exit(0)
@@ -2094,10 +2099,20 @@ def test_release_executor_window_defers_then_rollback_holds(tmp_path):
         h.wait_workers()
         out = h.tick()
         runs = sorted(_run_of(h, "release"), key=lambda r: r["started_at"])
-        assert runs[-1]["effect"] == "откат, удержание", runs
+        assert runs[-1]["effect"] == "откат, удержание · проверка: health 7/7", runs
         assert h.task("r1")["status"] == "hold" and any(v.startswith("r1: выпуск v1 откатан, удержание у владелец") for v in out["violations"]), out
         rows = json.loads(h.line("agents", "--json").stdout)
         assert any(r["kind"] == "finished" and r["status_text"] == "откат, удержание" and r["mark"] == "⚠" for r in rows), rows
+        # The owner returns the card to ready for a retry of the same version; the retry rolls back without naming a
+        # check: the stale «health 7/7» left on the card from the first rollback must not be reported again.
+        h.post("task", "r1", {"status": "ready"}, h.task("r1")["version"])
+        h.set_scenario(release="rollback_unnamed")
+        out = h.tick()
+        assert any(a.startswith("сделано · release r1") for a in out["actions"]), out
+        h.wait_workers()
+        h.tick()
+        runs = sorted(_run_of(h, "release"), key=lambda r: r["started_at"])
+        assert runs[-1]["effect"].startswith("откат, удержание · проверка не названа"), runs
     finally:
         h.close()
 
@@ -2235,7 +2250,8 @@ def test_release_proof_rules():
 
 def test_owner_mode_keeps_release_to_the_owner(tmp_path):
     mod, cfg, state = _offline(tmp_path, "idle_minutes = 60")
-    assert cfg.release == {"mode": "owner", "cmd": "", "windows_note": "", "defer_minutes": 30, "batch": 1, "base_cmd": ""}
+    assert cfg.release == {"mode": "owner", "cmd": "", "windows_note": "", "defer_minutes": 30, "batch": 1, "base_cmd": "",
+                           "precheck_cmd": "", "smoke_cmd": ""}
     card = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1", "released_at": "2026-01-01T10:00:00+00:00"}
     a = mod.assess({"tasks": [card], "entries": _probe_audits("r1", "v1")}, cfg, state)
     assert [x["type"] for x in a.actions] == ["release_ok"]
@@ -2996,9 +3012,10 @@ def test_release_train_rollback_holds_every_card(tmp_path):
         h.wait_workers()
         out = h.tick()
         run = _train_runs(h)[0]
-        assert run["effect"] == "выпущено 0 из 2: a откат, удержание; b откат, удержание", run
+        assert run["effect"] == ("выпущено 0 из 2: a откат, удержание · проверка: scripts/smoke.sh; "
+                                 "b откат, удержание · проверка: scripts/smoke.sh"), run
         assert {h.task("a")["status"], h.task("b")["status"]} == {"hold"}
-        assert any(v.startswith("a: выпуск v1 откатан, удержание у владелец; b: выпуск v2 откатан") for v in out["violations"]), out
+        assert any(v.startswith("a: выпуск v1 откатан, удержание у владелец (проверка: scripts/smoke.sh); b: выпуск v2 откатан") for v in out["violations"]), out
         assert not any(x.startswith("сделано · release") for x in out["actions"])
         rows = json.loads(h.line("agents", "--json").stdout)
         assert any(r["kind"] == "finished" and r["mark"] == "⚠" and "откат" in r["status_text"] for r in rows), rows
@@ -3857,3 +3874,120 @@ def test_doctor_warns_when_automatic_release_has_no_base_cmd(tmp_path, capsys):
     mod2, cfg2, _ = _offline(tmp_path / "b", extra_toml='[release]\nmode = "executor"\nbase_cmd = "git rev-parse prod"\n')
     mod2.doctor(cfg2)
     assert not any(w.startswith("release.base_cmd") for w in json.loads(capsys.readouterr().out)["warnings"])
+
+
+# ── release admission (precheck_cmd) and the standard smoke check (smoke_cmd) ─────────────────────────────────────
+
+PRECHECK = '[release]\nmode = "executor"\nprecheck_cmd = "scripts/admit.py --dry-run"\nsmoke_cmd = "scripts/smoke.sh"'
+
+
+def test_briefs_with_and_without_precheck_and_smoke_keys(tmp_path):
+    mod, cfg, _ = _offline(tmp_path, extra_toml=PRECHECK)
+    card = {"id": "c1", "title": "Экспорт", "candidate": "v1", "criterion": "к"}
+    ex = mod.brief_executor(cfg, card, "e")
+    assert "3b. Допуск выпуска" in ex and "scripts/admit.py --dry-run" in ex and "LEAN_CANDIDATE=ВЕРСИЯ" in ex and "<candidate" not in ex
+    assert "LEAN_TASK_ID=c1" in ex and "precheck_candidate" in ex and "outputs/lean/c1/precheck.txt" in ex
+    assert "blocker_owner по причине" in ex and "процедуру выпуска" in ex
+    probe = mod.brief_probe(cfg, card, "api", "v1", "a", "p")
+    assert "outputs/lean/c1/precheck.txt" in probe and "precheck_candidate должен быть v1" in probe
+    rel = mod.brief_release(cfg, card, "v1", "r", {"version": "b1"})
+    assert "`scripts/smoke.sh`" in rel and "Не пиши свою разовую проверку" in rel and "rollback_check" in rel
+    assert "Откат — только при провале стандартной" in rel and "Shadow DOM" in rel
+    assert "precheck_candidate \"V'\"" in rel  # a version the release run rebuilds is admitted before ready too
+    mod0, cfg0, _ = _offline(tmp_path / "plain", extra_toml='[release]\nmode = "executor"')
+    ex0 = mod0.brief_executor(cfg0, card, "e")
+    assert "Допуск выпуска" not in ex0 and "precheck_candidate" not in ex0
+    assert "precheck" not in mod0.brief_probe(cfg0, card, "api", "v1", "a", "p")
+    rel0 = mod0.brief_release(cfg0, card, "v1", "r", {"version": "b1"})
+    # The standard-smoke rule holds without smoke_cmd too: the project's standard / README scripts, never ad hoc.
+    assert "Не пиши свою разовую проверку" in rel0 and "README" in rel0 and "precheck_candidate" not in rel0
+    # A project without any standard smoke script: the card's criterion scenario is the standard, never no check.
+    assert "нет ни дымового скрипта" in rel0 and "сценарий карточки по её критерию" in rel0 and "без проверки" in rel0
+    assert "нет ни дымового скрипта" not in rel  # smoke_cmd set: the project's command is the standard
+
+
+def test_release_train_brief_forbids_ad_hoc_smoke(tmp_path):
+    mod, cfg, _ = _offline(tmp_path, extra_toml=PRECHECK + "\nbatch = 3", extra_board="")
+    cards = [({"id": "a", "title": "А", "candidate": "v1"}, "v1"), ({"id": "b", "title": "Б", "candidate": "v2"}, "v2")]
+    brief = mod.brief_release_batch(cfg, cards, {}, "r", {"version": "b1"})
+    assert "## Дымовая проверка" in brief and "`scripts/smoke.sh`" in brief and "Не пиши свою разовую проверку" in brief
+    assert "стандартную дымовую проверку" in brief and "rollback_check" in brief
+    assert "precheck_candidate \"V\"" in brief and "precheck_candidate \"V'\"" in brief
+
+
+def test_ready_without_precheck_receipt_goes_back_once_then_owner(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml=PRECHECK)
+    cfg.enforce = True
+    card = {"id": "c1", "version": 2, "status": "ready", "title": "Т", "candidate": "v1", "criterion": "к"}
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    assert [x["type"] for x in a.actions] == ["fix_precheck"], a.actions  # no probes on an inadmissible version
+    board = _Writes()
+    done = mod.apply(cfg, state, board, {"tasks": [card], "entries": []}, a)
+    assert any(d.startswith("сделано · fix_precheck c1") for d in done), done
+    fields = board.writes[0][2]
+    assert fields["status"] == "open" and "допуска выпуска" in fields["lean_note"] and "precheck_candidate" in fields["lean_note"]
+    # Back in ready on the same version still without the receipt: the owner decides, not a loop.
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    assert [x["type"] for x in a.actions] == ["probe_blocked"] and "без допуска выпуска" in a.actions[0]["blocker"]
+    assert any(v.startswith("c1: снова готово без допуска выпуска") for v in a.violations)
+    # With the receipt for the current candidate: probes run; a receipt for an older candidate does not count.
+    st = mod.State(tmp_path / "s-ok")
+    ok = mod.assess({"tasks": [dict(card, precheck_candidate="v1")], "entries": []}, cfg, st)
+    assert sorted(x["type"] for x in ok.actions) == ["probe", "probe"], ok.actions
+    old = mod.assess({"tasks": [dict(card, precheck_candidate="v0")], "entries": []}, cfg, mod.State(tmp_path / "s-old"))
+    assert [x["type"] for x in old.actions] == ["fix_precheck"]
+    # Already all-PASS on this version (checked before the key was set): not returned, the release goes on.
+    st2 = mod.State(tmp_path / "s-pass")
+    a2 = mod.assess({"tasks": [card], "entries": _probe_audits("c1", "v1")}, cfg, st2)
+    assert "fix_precheck" not in [x["type"] for x in a2.actions] and "release" in [x["type"] for x in a2.actions]
+    # Without precheck_cmd nothing changes.
+    mod0, cfg0, st0 = _offline(tmp_path / "plain", extra_toml='[release]\nmode = "executor"')
+    assert sorted(x["type"] for x in mod0.assess({"tasks": [card], "entries": []}, cfg0, st0).actions) == ["probe", "probe"]
+
+
+def test_precheck_return_observed_when_return_is_not_enforced(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml=PRECHECK)
+    cfg.enforce, cfg.enforce_overrides["return"] = True, False
+    card = {"id": "c1", "version": 2, "status": "ready", "title": "Т", "candidate": "v1", "criterion": "к"}
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    assert sorted(x["type"] for x in a.actions) == ["probe", "probe"]  # no silent stall
+    assert any("без допуска выпуска" in v and "[enforce] return выключен" in v for v in a.violations)
+
+
+def test_rollback_effect_names_the_failing_standard_check(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml=PRECHECK)
+    card = {"id": "r1", "version": 3, "status": "hold", "title": "Г", "candidate": "v1", "blocker_owner": "владелец",
+            "blocker": "health упал, откатано на b1, outputs/lean/r1/release/smoke.txt"}
+    for extra, want in [({"rollback_check": "scripts/smoke.sh"}, "проверка: scripts/smoke.sh"),
+                        ({"lean_note": "Откат: не прошла проверка «health 7/7»."}, "проверка: health 7/7"),
+                        ({}, "проверка не названа")]:
+        r = _release_run(mod, tmp_path, f"rel-{len(extra)}-{want[:9]}", "executor")
+        eff = mod.release_effect(cfg, state, _Writes(), "rel", r, {"tasks": [dict(card, **extra)]}, "")
+        assert eff.startswith("откат, удержание · " + want), eff
+        assert want in r["violation"]
+    assert "rollback_check" in mod.RELEASE_FIELDS  # an old name is cleared when the card goes back to work
+    # A dotted name in lean_note keeps its extension; the closing period is dropped.
+    assert mod.rollback_check({"lean_note": "Откат: не прошла проверка post_release_smoke.sh."}) == "post_release_smoke.sh"
+    # Fields left as they were when the run started are a stale name from an earlier release: not counted.
+    old = dict(card, rollback_check="health 7/7", lean_note="Откат: не прошла проверка «health 7/7».")
+    seen = mod.rollback_seen(old)
+    assert mod.rollback_check(dict(old, blocker="повтор: упало"), seen) == ""
+    assert mod.rollback_check(dict(old, rollback_check="scripts/smoke.sh"), seen) == "scripts/smoke.sh"
+    r = _release_run(mod, tmp_path, "rel-stale", "executor")
+    state.data["releases"]["r1:v1"] = {"rollback_seen": seen}
+    eff = mod.release_effect(cfg, state, _Writes(), "rel", r, {"tasks": [dict(old, blocker="повтор")]}, "")
+    assert eff.startswith("откат, удержание · проверка не названа"), eff
+    assert state.data["releases"]["r1:v1"]["rollback_check"] == "?"
+
+
+@pytest.mark.parametrize("toml,needle", [
+    ('[release]\nprecheck_cmd = 5', "release.precheck_cmd"),
+    ('[release]\nsmoke_cmd = ["a"]', "release.smoke_cmd"),
+    ('[release]\nsmoke_command = "x"', "неизвестные ключи"),
+])
+def test_release_precheck_and_smoke_config_validation(tmp_path, toml, needle):
+    with pytest.raises(Exception) as err:
+        _offline(tmp_path, extra_toml=toml)
+    assert needle in str(err.value)
+    mod, cfg, _ = _offline(tmp_path / "ok", extra_toml='[release]\nprecheck_cmd = "  a.sh  "\nsmoke_cmd = "b.sh"')
+    assert cfg.release["precheck_cmd"] == "a.sh" and cfg.release["smoke_cmd"] == "b.sh"

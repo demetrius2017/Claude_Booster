@@ -74,7 +74,9 @@ tests). Exports to workers: CODEX_HOME (rotated account), LEAN_ACCOUNT,
 LEAN_BRIEF, LEAN_LAST, LEAN_RUN_DIR, LEAN_BOARD_URL, LEAN_PROJECT_ROOT, LEAN_ROLE;
 to the news publisher (one call per tick for every card due): LEAN_TASK_ID (first), LEAN_TASK_IDS
 (space-separated), LEAN_NEWS_DRAFT (first file), LEAN_NEWS_FILES (newline-separated), LEAN_CANDIDATE; to
-release.base_cmd: LEAN_PROJECT_ROOT, LEAN_BOARD_URL (stdout = production version); to the release command
+release.base_cmd: LEAN_PROJECT_ROOT, LEAN_BOARD_URL (stdout = production version); release.precheck_cmd and
+release.smoke_cmd are run by the executor / release agents (named in their briefs) with LEAN_TASK_ID, LEAN_CANDIDATE,
+LEAN_PROJECT_ROOT — lean itself only checks the card field precheck_candidate == candidate; to the release command
 (minimal worker environment): LEAN_TASK_ID, LEAN_CANDIDATE, LEAN_BASE, LEAN_PROJECT_ROOT, LEAN_BOARD_URL; its exit
 code 0 = released, 75 = window closed (retry after release.defer_minutes), 76 = the candidate lacks the
 production version (back to an executor, bounded per base), other = hold to the owner.
@@ -406,7 +408,8 @@ def load_planner(value: Any) -> dict:
     return out
 
 
-RELEASE_DEFAULTS = {"mode": "owner", "cmd": "", "windows_note": "", "defer_minutes": 30, "batch": 1, "base_cmd": ""}
+RELEASE_DEFAULTS = {"mode": "owner", "cmd": "", "windows_note": "", "defer_minutes": 30, "batch": 1, "base_cmd": "",
+                    "precheck_cmd": "", "smoke_cmd": ""}
 RELEASE_MODES = ("owner", "executor", "cmd")
 RELEASE_DEFER_CODE = 75   # release.cmd exit code "not now" (EX_TEMPFAIL): the window is closed, retry after defer_minutes
 DECIDER_RELEASE_RETRIES = 1  # returns to ready by the owner-decision agent after failed releases of one candidate
@@ -417,8 +420,12 @@ BASE_CMD_TIMEOUT = 20     # seconds for release.base_cmd (prints the production 
 
 
 def load_release(value: Any) -> dict:
-    """[release]: {mode, cmd, windows_note, defer_minutes, batch, base_cmd}. base_cmd (optional, any mode) prints the
-    production version; it overrides the base derived from the board (resolve_base). mode owner (default: the owner releases, the conveyor
+    """[release]: {mode, cmd, windows_note, defer_minutes, batch, base_cmd, precheck_cmd, smoke_cmd}. base_cmd (optional,
+    any mode) prints the production version; it overrides the base derived from the board (resolve_base). precheck_cmd
+    (optional, any mode): the project's release admission check for a candidate (LEAN_TASK_ID, LEAN_CANDIDATE,
+    LEAN_PROJECT_ROOT; exit 0 = admissible) — the executor runs it before ready and writes precheck_candidate, and lean
+    returns a ready card without it (precheck_gate). smoke_cmd (optional): the project's standard post-release smoke
+    check named in the release briefs (the release run never improvises its own). mode owner (default: the owner releases, the conveyor
     only reports), executor (a one-off release run per checked card, or per train of up to ``batch`` cards) or cmd (the
     project's release command). Refuses (code 2) a non-table, unknown keys, an unknown mode, non-string values, mode cmd
     without a command, windows_note in mode cmd (a command cannot read prose: it keeps the windows itself and exits 75
@@ -434,7 +441,7 @@ def load_release(value: Any) -> dict:
     out = {**RELEASE_DEFAULTS, **value}
     if out["mode"] not in RELEASE_MODES:
         raise LeanError(f"release.mode должен быть одним из {', '.join(RELEASE_MODES)}, сейчас {out['mode']!r}", 2)
-    for key in ("cmd", "windows_note", "base_cmd"):
+    for key in ("cmd", "windows_note", "base_cmd", "precheck_cmd", "smoke_cmd"):
         if not isinstance(out[key], str):
             raise LeanError(f"release.{key} должен быть строкой, сейчас {out[key]!r}", 2)
         out[key] = out[key].strip()
@@ -1062,6 +1069,14 @@ def news_exhausted(cfg: Config, p: dict, t: dict) -> bool:
     return bool(p.get("exhausted")) and p.get("fp") == news_fp(cfg, t) and p.get("cfg") == news_publish_digest(cfg)
 
 
+def precheck_missing(cfg: Config, t: dict, cand: str) -> bool:
+    """release.precheck_cmd is set and the card's precheck_candidate (written by whoever ran the project's release
+    admission check and got exit 0) is not exactly its candidate."""
+    if not str(cfg.release.get("precheck_cmd") or "").strip():
+        return False
+    return norm_candidate(str(t.get("precheck_candidate") or "")) != norm_candidate(cand)
+
+
 def news_only_card(cfg: Config, t: dict) -> bool:
     """A catch-up news card (news_for) in after_release whose text lean publishes (publish_cmd): there is no code to
     ship, so after both probes PASS it goes straight to publishing (no production release, no release slot)."""
@@ -1491,6 +1506,28 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                                     "blocker": "Конвейер: карточка повторно готова без новости (нет news_title и news_skip). "
                                                "Решить: какая новость нужна этому изменению или почему она не нужна."})
             continue
+        if precheck_missing(cfg, t, cand) and not (news_bypass or t["id"] in releasing or news_text_card(cfg, t)):
+            if cfg.enforced("probe") and not cfg.enforced("return"):  # observe the return: a report, the probes run
+                violations.append(f"{t['id']}: готово без допуска выпуска на {cand} (precheck_candidate) — [enforce] return выключен, пробы идут")
+            else:
+                # Release admission is checked before the probes, not discovered at the release: back to the executor
+                # (twice per card at most), then the owner decides.
+                key = f"fix-precheck:{t['id']}:{cand}"
+                tries = sum(1 for k in state.data["returns"] if k.startswith(f"fix-precheck:{t['id']}:"))
+                if key not in state.data["returns"] and tries < 2:
+                    actions.append({"type": "fix_precheck", "task_id": t["id"], "key": key, "candidate": cand,
+                                    "why": f"готово без допуска выпуска на {cand}: precheck_candidate не равен candidate — возврат исполнителю"})
+                else:
+                    owner_wait[t["id"]] = "probes"
+                    bkey = f"precheck-blocked:{t['id']}:{cand}"
+                    violations.append(f"{t['id']}: снова готово без допуска выпуска на {cand} — нужен владелец")
+                    if bkey not in state.data["returns"]:
+                        actions.append({"type": "probe_blocked", "task_id": t["id"], "key": bkey, "candidate": cand,
+                                        "why": "карточка повторно готова без допуска выпуска",
+                                        "blocker": clip(f"Конвейер: карточка повторно готова на {cand} без допуска выпуска "
+                                                        f"(проверка допуска проекта: {cfg.release['precheck_cmd']}; поле precheck_candidate "
+                                                        "не равно candidate). Решить: что мешает допуску и меняется ли процедура выпуска.", 500)})
+                continue
         pending = [k for k in required if k not in have]
         running = [r for r in running_probes if r.get("task_id") == t["id"] and r.get("candidate") == cand]
         attempted = state.data["probes"].get(f"{t['id']}:{cand}", [])
@@ -2125,7 +2162,7 @@ def decider_gate(cfg: Config, state: State, now_: datetime, decide_ids: list, ac
 def card_block(t: dict) -> str:
     keep = ("id", "title", "status", "priority", "workstream", "criterion", "tags", "owner", "due", "candidate", "result",
             "blocker", "blocker_owner", "hold_resolution", "hold_verdict", "next", "evidence", "version",
-            "base", "news_title", "news_path", "news_text", "news_skip", "news_for")
+            "base", "precheck_candidate", "news_title", "news_path", "news_text", "news_skip", "news_for")
     slim = {}
     for k in keep:
         v = t.get(k)
@@ -2163,6 +2200,25 @@ def release_line(cfg: Config) -> str:
     return ("6. Выпуск в рабочую среду делает конвейер отдельным запуском после проб: сам не выпускай. Если процедура проекта "
             "всё же заставила выкатить версию, запиши в карточку released_at (ISO с зоной), release_candidate и release_evidence "
             "(путь квитанции выпуска).\n")
+
+
+def precheck_env(cfg: Config, task_id: str, candidate: str) -> str:
+    """The exact command line of the project's release admission check (release.precheck_cmd) for one candidate."""
+    return (f"LEAN_TASK_ID={shlex.quote(task_id)} LEAN_CANDIDATE={candidate} LEAN_PROJECT_ROOT={shlex.quote(str(cfg.root))} "
+            f"{cfg.release['precheck_cmd']}")
+
+
+def precheck_step(cfg: Config, t: dict) -> str:
+    """Executor step 3b (release.precheck_cmd set): the release admission check runs on the candidate before ready."""
+    if not str(cfg.release.get("precheck_cmd") or "").strip():
+        return ""
+    tid = t["id"]
+    return (f"3b. Допуск выпуска: перед ready запусти проверку допуска выпуска проекта на своей версии:\n"
+            f"```\n{precheck_env(cfg, tid, 'ВЕРСИЯ')}\n```\n"
+            f"   Вместо ВЕРСИЯ подставь свою версию (значение поля candidate). Вывод и код выхода сохрани в outputs/lean/{tid}/precheck.txt и добавь путь в evidence. Код 0 — запиши в карточку "
+            "precheck_candidate, равный candidate. Отказ — измени работу так, чтобы версия стала допустимой, и прогони снова; если "
+            "без человека допуск невозможен — hold: blocker (причина отказа контроллера), blocker_owner по причине (\"владелец\", "
+            "если менять нужно саму процедуру выпуска), due. Без precheck_candidate на текущей версии конвейер вернёт карточку.\n")
 
 
 def news_step(cfg: Config, t: dict) -> str:
@@ -2207,7 +2263,7 @@ def brief_executor(cfg: Config, t: dict, actor: str, base: dict | None = None) -
 1. Прочитай критерий карточки и её доказательства (только их). Сформулируй в одном абзаце, что изменится для пользователя и как это проверить на конкретном примере.
 2. Сделай изменение в коде/данных проекта по правилам репозитория (AGENTS.md проекта). Собери точную версию: коммит, образ или сборку. Это поле candidate.
 3. Проверь сам затронутый сценарий на точной версии и сохрани квитанцию с кодом выхода в outputs/lean/{t['id']}/.
-{news_step(cfg, t)}4. Запиши на доску: status "ready", candidate, base, result (что сделано и как проверено), evidence (пути квитанций), next (что проверить пробам). Независимые пробы UI и бэкенда запустит конвейер, не ты.
+{news_step(cfg, t)}{precheck_step(cfg, t)}4. Запиши на доску: status "ready", candidate, base,{" precheck_candidate," if cfg.release.get("precheck_cmd") else ""} result (что сделано и как проверено), evidence (пути квитанций), next (что проверить пробам). Независимые пробы UI и бэкенда запустит конвейер, не ты.
 5. Если части работы не хватает факта или решения человека — сначала выпусти то, что можно сделать и проверить без него (ready с candidate), а недостающее опиши в next и blocker как следующий шаг. hold только если без человека нельзя сделать ничего полезного: blocker (чего не хватает), blocker_owner (кто снимает), due (срок). Не придумывай обходную работу и не выдавай догадку за факт.
 {release_line(cfg)}
 {authorizations_block(cfg)}
@@ -2251,6 +2307,9 @@ def brief_probe(cfg: Config, t: dict, kind: str, candidate: str, audit_id: str, 
     what = {"ui": "пользовательский интерфейс: открой реальный экран на точной версии и пройди сценарий критерия как пользователь, с сохранением и повторным открытием, где применимо",
             "api": "бэкенд: вызови реальные точки входа, проверь данные, коды ответов и побочные эффекты на точной версии"}[kind]
     cmd = f"\nОбязательная команда пробы (запусти и приложи вывод и код выхода):\n```\n{command}\n```\n" if command else ""
+    if cfg.release.get("precheck_cmd"):
+        cmd += (f"\nДопуск выпуска: исполнитель прогнал проверку допуска проекта ({cfg.release['precheck_cmd']}); квитанция — "
+                f"outputs/lean/{t['id']}/precheck.txt (в evidence). Можешь прочитать её; precheck_candidate должен быть {candidate}.\n")
     return f"""# Задание конвейера · независимая проба {kind.upper()} · карточка {t['id']} · версия {candidate}
 Проект {cfg.name}, корень {cfg.root}. Ты независимый аудитор. Исполнитель заявил готовность; твоя задача опровергнуть её. Проверяй {what}. Не чини код и не меняй карточку.
 {cmd}
@@ -2294,7 +2353,37 @@ def board_rules(cfg: Config) -> str:
             "Поля — строки (evidence и tags — списки строк). Лимиты: result и decision 600, blocker 500, next и escalation_reason 320 символов.")
 
 
-def preflight_step(base: dict | None, n: str, train: bool = False) -> str:
+def smoke_section(cfg: Config) -> str:
+    """Release brief section (every release brief): the project's standard smoke and health checks only; a rollback
+    only on their failure, naming the exact check (release_effect reads it)."""
+    cmd = str(cfg.release.get("smoke_cmd") or "").strip()
+    std = (f"команда проекта `{cmd}` (окружение LEAN_TASK_ID, LEAN_CANDIDATE — выпущенная версия, LEAN_PROJECT_ROOT; код 0 — прошла) "
+           "и проверки здоровья из процедуры выпуска" if cmd else
+           "дымовой скрипт и проверки здоровья из процедуры выпуска проекта (стандарт, README, скрипты выпуска)")
+    return ("## Дымовая проверка\n"
+            f"Только стандартная проверка проекта после выпуска: {std}. Не пиши свою разовую проверку и не подменяй стандартную "
+            "поиском текста на странице, своими скриптами или ручным осмотром: разовая проверка ошибается (например, не видит "
+            "Shadow DOM) и откатывает здоровую версию. Сбой твоего инструмента — не провал версии. Откат — только при провале "
+            "стандартной дымовой проверки или проверки здоровья: тогда запиши в rollback_check точное имя проваленной проверки "
+            "(команда или шаг стандарта), в lean_note «Откат: не прошла проверка <имя>», путь квитанции — в blocker. "
+            "rollback_check и lean_note пиши заново в этом запуске: имя из прошлого выпуска не считается.\n"
+            + ("" if cmd else
+               "Если в процедуре проекта нет ни дымового скрипта, ни проверки здоровья, стандартом считается сценарий карточки по "
+               "её критерию тем же способом, каким его проверяли пробы (их квитанции — в outputs/lean/<ID>/): пройди его шаги на "
+               "рабочей среде, квитанции — в release/, при провале в rollback_check — имя проваленного шага критерия. Выпуск без "
+               "проверки после переключения запрещён.\n"))
+
+
+def release_precheck_note(cfg: Config, version: str) -> str:
+    """Release brief sentence for a version the release run builds (V'/V) when release.precheck_cmd is set."""
+    cmd = str(cfg.release.get("precheck_cmd") or "").strip()
+    if not cmd:
+        return ""
+    return (f" Перед ready прогони на {version} проверку допуска выпуска проекта ({cmd}; LEAN_TASK_ID, LEAN_CANDIDATE={version}, "
+            f"LEAN_PROJECT_ROOT): код 0 — запиши и precheck_candidate \"{version}\"; отказ — hold с причиной контроллера.")
+
+
+def preflight_step(base: dict | None, n: str, train: bool = False, cfg: Config | None = None) -> str:
     """Release brief step: does the version to ship contain the production version (never erase a released change)."""
     v = (base or {}).get("version")
     what = "V" if train else "кандидат"
@@ -2306,7 +2395,7 @@ def preflight_step(base: dict | None, n: str, train: bool = False) -> str:
             "состав сборки). Да — дальше. Нет, и пересборка поверх основы чистая (только механические конфликты, включая "
             f"ленту новостей: сохрани записи всех карточек по приоритету) — собери V' поверх {v} и запиши {cards}: "
             f"candidate \"V'\", release_candidate \"V'\", base \"{v}\", lean_note (из чего собрана), статус ready; "
-            "не выкатывай и завершись — конвейер прогонит пробы на V'. Нет, и конфликт в коде продукта требует человека — "
+            "не выкатывай и завершись — конвейер прогонит пробы на V'." + (release_precheck_note(cfg, "V'") if cfg else "") + " Нет, и конфликт в коде продукта требует человека — "
             "hold: blocker (файлы и конфликтующее изменение), blocker_owner \"владелец\", due (ISO, через сутки).\n")
 
 
@@ -2349,11 +2438,12 @@ def brief_release(cfg: Config, t: dict, candidate: str, actor: str, base: dict |
 ## Что сделать
 1. Найди процедуру выпуска проекта (стандарт, AGENTS.md, README, скрипты выпуска) и постоянные решения ниже.
 2. Сначала окно: если выпуск сейчас не разрешён, запиши в карточку release_not_before (ISO 8601 с зоной, ближайшее разрешённое время) и lean_note с причиной, статус не меняй и завершись.
-{preflight_step(base, "2a")}3. Иначе подготовь откат (как вернуть текущую рабочую версию), переключи рабочую среду на {candidate}, выполни дымовую проверку сценария карточки. Квитанции с кодом выхода — в outputs/lean/{tid}/release/.
-4. Дымовая проверка прошла: status "released", released_at (ISO сейчас, с зоной), release_candidate "{candidate}", release_evidence (путь квитанции). Поле candidate не меняй.
-{release_news_step(cfg, "4a")}5. Не прошла: откати на прежнюю версию, убедись, что откат работает, и переведи карточку в hold: blocker (что сломалось, что откатано, путь квитанции), blocker_owner "владелец", due (ISO, через сутки). Поля released_at и release_evidence не пиши: они означают успешный выпуск.
+{preflight_step(base, "2a", cfg=cfg)}3. Иначе подготовь откат (как вернуть текущую рабочую версию), переключи рабочую среду на {candidate} по процедуре выпуска проекта и выполни стандартную дымовую проверку (раздел «Дымовая проверка»). Квитанции с кодом выхода — в outputs/lean/{tid}/release/.
+4. Стандартная дымовая проверка прошла: status "released", released_at (ISO сейчас, с зоной), release_candidate "{candidate}", release_evidence (путь квитанции). Поле candidate не меняй.
+{release_news_step(cfg, "4a")}5. Стандартная проверка не прошла: откати на прежнюю версию, убедись, что откат работает, и переведи карточку в hold: blocker (какая проверка не прошла, что откатано, путь квитанции), rollback_check (точное имя проверки), lean_note «Откат: не прошла проверка <имя>», blocker_owner "владелец", due (ISO, через сутки). Поля released_at и release_evidence не пиши: они означают успешный выпуск.
 6. Выпуск требует того, что решает только владелец ({"; ".join(ESCALATE_ONLY)}) — не выпускай: hold с blocker_owner "владелец" и blocker с причиной.
 
+{smoke_section(cfg)}
 {authorizations_block(cfg)}
 ## Доска
 {board_rules(cfg)} actor: "{actor}".
@@ -2401,13 +2491,14 @@ def brief_release_batch(cfg: Config, cards: list, probes: dict, actor: str, base
    а) версии — коммиты одной истории, и самая новая содержит остальные (они её предки): посмотри журнал между версией в рабочей среде (последний выпуск) и самой новой. Там только изменения карточек пачки — V = самая новая, выпускаются все;
    б) в этом журнале есть изменения карточек вне пачки без PASS проб или изменения без карточки: выпусти только карточки, чьи изменения входят чисто (V — самая новая из их версий без постороннего), или одну карточку на её версии; остальным — короткий lean_note с причиной, статус и поля не трогай;
    в) версии независимы (разные ветки, образы, артефакты): собери V по стандарту проекта (слияние или сборка) из версий выпускаемых карточек. Конфликт в ленте новостей — механический: сохрани записи всех карточек по приоритету; hold только при конфликте в коде продукта.
-{preflight_step(base, "3a", train=True)}4. Выпускать можно только версию, на которой у каждой выпускаемой карточки есть PASS проб: V равна её candidate или (случай а) V — candidate другой карточки пачки с PASS, и изменение этой карточки в V входит.
-5. V не совпадает ни с одной candidate пачки — это новая версия, её никто не проверял: не выкатывай. Каждой карточке, которую выпустишь в V: candidate "V", release_candidate "V", lean_note (из каких версий собрана V), статус ready. released_at, release_evidence и release_receipt не пиши. Конвейер проверит V пробами и снова отдаст пачку на выпуск. Завершись.
-6. Иначе подготовь откат (как вернуть текущую рабочую версию), переключи рабочую среду на V, выполни дымовую проверку сценариев всех выпускаемых карточек. Квитанции с кодом выхода — в outputs/lean/{first}/release/.
-7. Дымовая проверка прошла: каждой выпущенной карточке status "released", released_at (ISO сейчас, с зоной), release_candidate "V", release_evidence (путь квитанции). Поле candidate не меняй. Невыпущенные карточки остаются ready.
-{release_news_step(cfg, "7a")}8. Не прошла: откати на прежнюю версию, убедись, что откат работает, и переведи выпускавшиеся карточки в hold: blocker (что сломалось, что откатано, путь квитанции), blocker_owner "владелец", due (ISO, через сутки). Поля released_at и release_evidence не пиши: они означают успешный выпуск.
+{preflight_step(base, "3a", train=True, cfg=cfg)}4. Выпускать можно только версию, на которой у каждой выпускаемой карточки есть PASS проб: V равна её candidate или (случай а) V — candidate другой карточки пачки с PASS, и изменение этой карточки в V входит.
+5. V не совпадает ни с одной candidate пачки — это новая версия, её никто не проверял: не выкатывай. Каждой карточке, которую выпустишь в V: candidate "V", release_candidate "V", lean_note (из каких версий собрана V), статус ready. released_at, release_evidence и release_receipt не пиши.{release_precheck_note(cfg, "V")} Конвейер проверит V пробами и снова отдаст пачку на выпуск. Завершись.
+6. Иначе подготовь откат (как вернуть текущую рабочую версию), переключи рабочую среду на V по процедуре выпуска проекта и выполни стандартную дымовую проверку (раздел «Дымовая проверка»). Квитанции с кодом выхода — в outputs/lean/{first}/release/.
+7. Стандартная дымовая проверка прошла: каждой выпущенной карточке status "released", released_at (ISO сейчас, с зоной), release_candidate "V", release_evidence (путь квитанции). Поле candidate не меняй. Невыпущенные карточки остаются ready.
+{release_news_step(cfg, "7a")}8. Стандартная проверка не прошла: откати на прежнюю версию, убедись, что откат работает, и переведи выпускавшиеся карточки в hold: blocker (какая проверка не прошла, что откатано, путь квитанции), rollback_check (точное имя проверки), lean_note «Откат: не прошла проверка <имя>», blocker_owner "владелец", due (ISO, через сутки). Поля released_at и release_evidence не пиши: они означают успешный выпуск.
 9. Выпуск требует того, что решает только владелец ({"; ".join(ESCALATE_ONLY)}) — не выпускай: hold с blocker_owner "владелец" и blocker с причиной.
 
+{smoke_section(cfg)}
 {authorizations_block(cfg)}
 ## Доска
 {board_rules(cfg)} actor: "{actor}".
@@ -3393,6 +3484,39 @@ def note_rebase(state: State, tid: str, base: str) -> int:
     return cur["n"]
 
 
+ROLLBACK_CHECK_RE = re.compile(r"не прошла проверка\s*[«\"]?([^»\"\n;]{1,160}?)\s*(?:[»\";\n]|\.(?:\s|$)|$)", re.IGNORECASE)
+ROLLBACK_SOURCES = ("rollback_check", "lean_note", "blocker")
+
+
+def rollback_seen(t: dict) -> dict:
+    """Snapshot of the card's rollback-name fields when a release run starts: release_effect counts only a changed one."""
+    return {k: str(t.get(k) or "").strip() for k in ROLLBACK_SOURCES}
+
+
+def rollback_check(t: dict, seen: Any = None) -> str:
+    """The exact standard check a release run named for its rollback: the card's rollback_check, else «не прошла
+    проверка <имя>» in lean_note / blocker. Empty = not named (a tooling failure cannot be told from a real one).
+    seen (rollback_seen at the run's start): a field left as it was before the run is a stale name from an earlier
+    release and does not count."""
+    seen = seen if isinstance(seen, dict) else {}
+    fresh = {k: str(t.get(k) or "").strip() for k in ROLLBACK_SOURCES}
+    fresh = {k: ("" if k in seen and v == str(seen.get(k) or "").strip() else v) for k, v in fresh.items()}
+    named = fresh["rollback_check"]
+    if named:
+        return clip(named, 160)
+    for k in ("lean_note", "blocker"):
+        m = ROLLBACK_CHECK_RE.search(fresh[k])
+        if m and m.group(1).strip(" <>"):
+            return clip(m.group(1).strip(), 160)
+    return ""
+
+
+def rollback_effect(t: dict, seen: Any = None) -> str:
+    """Run effect of a rollback hold: the failing check, so the owner/decider tells a real failure from a tooling one."""
+    name = rollback_check(t, seen)
+    return "откат, удержание · " + (f"проверка: {name}" if name else "проверка не названа (возможен сбой инструмента, а не версии)")
+
+
 def release_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, data: dict, out: str) -> str:
     """Judge a finished release run by the fresh board. Executor mode: "выпущено" / "отложено до HH:MM" /
     "откат, удержание" / "ничего не записано" (the last two are failures: r["violation"]; repeated nothing-written
@@ -3499,8 +3623,11 @@ def release_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
     if r.get("quota") and status == "ready":
         return "упёрся в лимит аккаунта, повтор с другим аккаунтом"  # the account ran dry, not the release
     if status == "hold":
-        r["violation"] = f"{tid}: выпуск {cand} откатан, удержание у {addressee_text(t.get('blocker_owner')) or 'владельца'}"
-        return "откат, удержание"
+        effect = rollback_effect(t, rel.get("rollback_seen"))
+        rel["rollback_check"] = rollback_check(t, rel.get("rollback_seen")) or "?"
+        r["violation"] = (f"{tid}: выпуск {cand} откатан, удержание у {addressee_text(t.get('blocker_owner')) or 'владельца'}"
+                          f" ({effect.split(' · ', 1)[1]})")
+        return effect
     cur = str(t.get("candidate") or "").strip()
     if status == "ready" and cur and cur != cand:
         # Release preflight: the candidate lacked production, the run rebuilt it on the base: re-probe, not a failure.
@@ -3632,8 +3759,10 @@ def release_effect_batch(cfg: Config, state: State, board: Any, run_id: str, r: 
             outcomes[tid] = "лимит аккаунта, повтор"
             continue
         if status == "hold":
-            outcomes[tid] = "откат, удержание"
-            violations.append(f"{tid}: выпуск {cand} откатан, удержание у {addressee_text(t.get('blocker_owner')) or 'владельца'}")
+            outcomes[tid] = rollback_effect(t, rel.get("rollback_seen"))
+            rel["rollback_check"] = rollback_check(t, rel.get("rollback_seen")) or "?"
+            violations.append(f"{tid}: выпуск {cand} откатан, удержание у {addressee_text(t.get('blocker_owner')) or 'владельца'}"
+                              f" ({outcomes[tid].split(' · ', 1)[1]})")
             continue
         pending.append((tid, cand, t, rel))
     acted = any(not w.startswith("лимит") for w in outcomes.values())
@@ -3843,9 +3972,10 @@ def planner_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
 
 # ───────────────────────────── actions ───────────────────────────────
 
-STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate",
+STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate", "fix_precheck",
                   "fix_news", "news_catchup"}
-RELEASE_FIELDS = ("released_at", "release_evidence", "release_receipt", "release_not_before", "release_candidate", "released_candidate")
+RELEASE_FIELDS = ("released_at", "release_evidence", "release_receipt", "release_not_before", "release_candidate", "released_candidate",
+                  "rollback_check")
 
 
 def stale_release_fields(t: dict) -> dict:
@@ -3889,7 +4019,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
             continue
         enforce = cfg.enforced({"dispatch": "dispatch", "redispatch": "dispatch", "probe": "probe", "return": "return",
                                 "gate": "gate", "park": "park", "unpark": "park", "news": "news", "kill": "dispatch",
-                                "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "fix_candidate": "return", "plan": "plan",
+                                "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "fix_candidate": "return", "fix_precheck": "return", "plan": "plan",
                                 "release": "release", "adopt_release": "release", "decide": "decide",
                                 "fix_news": "news", "news_catchup": "news", "news_link": "news"}.get(kind, kind))
         if not enforce:
@@ -3968,6 +4098,13 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 board.write("task", tid, {"status": "open", "lean_note": "Конвейер: в поле candidate нужна точная версия одним идентификатором (коммит, образ или «коммит/образ»), без подписей. Исправь поле и верни карточку в ready; повторная сборка не нужна, если версия уже есть.",
                                           **stale_release_fields(t)}, t["version"])
                 state.data["returns"][act["key"]] = iso()
+            elif kind == "fix_precheck" and t:
+                board.write("task", tid, {"status": "open", "lean_note": clip(
+                    f"Конвейер: нет допуска выпуска на версии {act['candidate']}. Запусти проверку допуска проекта "
+                    f"({cfg.release['precheck_cmd']}) на этой версии, приложи квитанцию в evidence и запиши precheck_candidate "
+                    "равным candidate; отказ — измени работу или hold с причиной контроллера. Затем верни карточку в ready.", 320),
+                    **stale_release_fields(t)}, t["version"])
+                state.data["returns"][act["key"]] = iso()
             elif kind == "fix_news" and t:
                 how = ("запись новости в ленте в той же версии" if cfg.news["mode"] == "in_release" else "текст новости")
                 board.write("task", tid, {"status": "open", "lean_note": clip(
@@ -4039,8 +4176,9 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                         rel["exhausted"] = rel["failures"] > int(cfg.limits["executor_retries"])
                     state.save()
                     raise
-                for rel in rels:
-                    rel.update({"attempts": int(rel.get("attempts", 0)) + 1, "last": iso()})
+                for c, rel in zip(cards, rels):
+                    rel.update({"attempts": int(rel.get("attempts", 0)) + 1, "last": iso(),
+                                "rollback_seen": rollback_seen(by_id[c["task_id"]])})
                 state.save()
             elif kind == "release" and t:
                 cand = act["candidate"]
@@ -4062,7 +4200,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                     rel["exhausted"] = rel["failures"] > int(cfg.limits["executor_retries"])
                     state.save()
                     raise
-                rel.update({"attempts": int(rel.get("attempts", 0)) + 1, "last": iso()})
+                rel.update({"attempts": int(rel.get("attempts", 0)) + 1, "last": iso(), "rollback_seen": rollback_seen(t)})
                 state.save()
             elif kind == "adopt_release" and t:
                 at = parse_ts(str(t.get("released_at") or "").strip())
@@ -4757,6 +4895,11 @@ rules = []                       # постоянные решения влад�
 # windows_note = ""              # для mode = "executor": окна выпуска свободным текстом в бриф (пример: "будни 10:00–18:00 МСК")
 # base_cmd = ""                  # команда, печатающая версию в рабочей среде (основа для исполнителей и выпуска), 20 с;
 #                                # пусто = основа по доске (версия последней выпущенной карточки)
+# precheck_cmd = ""              # проверка допуска выпуска проекта для кандидата (LEAN_TASK_ID, LEAN_CANDIDATE, LEAN_PROJECT_ROOT;
+#                                # код 0 — допустим): исполнитель прогоняет её до ready и пишет precheck_candidate; без него
+#                                # готовая карточка возвращается исполнителю (пример: "scripts/release_admission.py --dry-run")
+# smoke_cmd = ""                 # стандартная дымовая проверка проекта после выпуска (пример: "scripts/post_release_smoke.sh");
+#                                # выпускающий не пишет свою проверку, откат — только по её провалу с именем проверки
 # batch = 1                      # для mode = "executor": поезд выпуска — до N (1..10) проверенных карточек одним запуском и одной
 #                                # версией; советуем 2–4, если выпуск проекта долгий (репетиция, переключение, дымовая проверка).
 #                                # Новая общая версия сначала проходит пробы, выпускается только версия с PASS каждой карточки
@@ -4900,6 +5043,22 @@ def doctor(cfg: Config) -> int:
         report["release"]["cmd_found"] = bool(shutil.which(first) or (cfg.root / first).is_file())
         if not report["release"]["cmd_found"]:
             warnings.append(f"release.cmd: «{first}» не найден в PATH и в корне проекта")
+    for key in ("precheck_cmd", "smoke_cmd"):
+        cmd = str(cfg.release.get(key) or "").strip()
+        if not cmd:
+            continue
+        try:
+            first = (shlex.split(cmd) or [""])[0]
+        except ValueError as error:
+            warnings.append(f"release.{key} не разбирается как команда оболочки: {error}")
+            continue
+        found = bool(shutil.which(first) or (cfg.root / first).is_file())
+        report.setdefault("release", {})[f"{key}_found"] = found
+        if not found:
+            warnings.append(f"release.{key}: «{first}» не найден в PATH и в корне проекта")
+    if cfg.release.get("smoke_cmd") and cfg.release["mode"] != "executor":
+        warnings.append(f"release.smoke_cmd задан при release.mode = {cfg.release['mode']}: её называет только бриф агента выпуска "
+                        "(mode = \"executor\"); команда выпуска и владелец проверяют сами")
     report["decider"] = {"enabled": cfg.decider["enabled"], "owner_names": cfg.decider["owner_names"]}
     if cfg.decider["enabled"] and not cfg.authorizations:
         warnings.append("decider включён без [authorizations]: агент решений будет почти всё эскалировать")

@@ -31,7 +31,7 @@ Every error carries ``function`` and ``key`` (when known) so the page shows it u
 Write: a timestamped backup ``lean.toml.bak-YYYYmmdd-HHMMSS`` next to the config (last 10 kept), then an atomic
 replace (tmp + ``os.replace``, file mode preserved). Optional restart of the technologist: ``lean.py stop`` +
 ``start`` (detached when hosted inside the dashboard, which ``stop`` itself shuts down).
-Features the installed ``lean.py`` lacks are hidden: news modes and ``[release] base_cmd`` are detected by loading
+Features the installed ``lean.py`` lacks are hidden: news modes, ``[release] base_cmd`` and ``precheck_cmd``/``smoke_cmd`` are detected by loading
 a synthetic config in a private temp directory (a bogus news mode accepted = news modes unsupported).
 
 CLI / Examples
@@ -251,7 +251,8 @@ FUNCTIONS: list[dict] = [
     # 6 release
     {"id": "release", "station": "release", "title": "Кто выпускает",
      "explain": "После PASS всех обязательных проб версию выкатывает владелец, агент выпуска или команда проекта.",
-     "control": "radio", "keys": ["release.mode", "release.cmd", "release.windows_note", "limits.release_slots"],
+     "control": "radio", "keys": ["release.mode", "release.cmd", "release.windows_note", "limits.release_slots",
+                                  "release.precheck_cmd", "release.smoke_cmd"],
      "options": [
          {"value": "owner", "label": "Владелец", "explain": "конвейер только сообщает, что версия готова",
           "sets": {"release.mode": "owner"}, "match": {"release.mode": ["owner"]}},
@@ -267,6 +268,14 @@ FUNCTIONS: list[dict] = [
           "when": {"release.mode": ["executor", "owner"]}, "max": 600},
          {"name": "release_slots", "key": "limits.release_slots", "type": "int", "min": 1, "max": 5,
           "label": "Выпусков одновременно", "when": {"release.mode": ["executor", "cmd"]}},
+         {"name": "precheck_cmd", "key": "release.precheck_cmd", "type": "str", "label": "Проверка допуска выпуска",
+          "feature": "release.precheck_cmd",
+          "hint": "команда проекта, которая заранее говорит, пропустит ли выпуск эту версию (код 0 — пропустит); "
+                  "исполнитель запускает её до сдачи работы, чтобы отказ не всплыл только при выпуске; пусто — не проверять"},
+         {"name": "smoke_cmd", "key": "release.smoke_cmd", "type": "str", "label": "Дымовая проверка после выпуска",
+          "feature": "release.precheck_cmd", "when": {"release.mode": ["executor"]},
+          "hint": "стандартная проверка проекта после выкатки; агент выпуска запускает только её и откатывает "
+                  "только при её провале; пусто — проверка из стандарта или README проекта"},
      ],
      "requires": [
          {"if": {"release.mode": ["executor", "cmd"]}, "need": {"probes.required": "nonempty"},
@@ -403,7 +412,7 @@ def _accepts(lean, text: str) -> bool:
 def detect_features(lean) -> dict:
     """Which optional keys the installed lean.py understands. A bogus news mode accepted = news.mode unknown."""
     base = '[board]\nadapter = "external"\nurl = "http://127.0.0.1:9"\n'
-    feats: dict = {"news.mode": [], "release.base_cmd": False}
+    feats: dict = {"news.mode": [], "release.base_cmd": False, "release.precheck_cmd": False}
     if not _accepts(lean, base):
         return feats
     if not _accepts(lean, base + '[news]\nmode = "__lean_setup_probe__"\n'):
@@ -417,6 +426,7 @@ def detect_features(lean) -> dict:
             return False
         feats["news.mode"] = [m for m in NEWS_MODES if ok(m)]
     feats["release.base_cmd"] = _accepts(lean, base + '[release]\nbase_cmd = "true"\n')
+    feats["release.precheck_cmd"] = _accepts(lean, base + '[release]\nprecheck_cmd = "true"\nsmoke_cmd = "true"\n')
     return feats
 
 
@@ -428,6 +438,12 @@ def visible_functions(features: dict) -> list[dict]:
         feat = f.get("feature")
         if feat == "release.base_cmd" and not features.get("release.base_cmd"):
             continue
+        hidden = [p for p in f.get("params", []) if p.get("feature") and not features.get(p["feature"])]
+        if hidden:  # params of keys the installed lean.py lacks: not shown, not written
+            f = copy.deepcopy(f)
+            drop = {p["key"] for p in hidden}
+            f["params"] = [p for p in f["params"] if p["key"] not in drop]
+            f["keys"] = [k for k in f["keys"] if k not in drop]
         if f["id"] == "news":
             f = copy.deepcopy(f)
             opts = []

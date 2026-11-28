@@ -332,11 +332,15 @@ def _stub(accept):
 
 
 def test_detection_without_news_modes(ls):
-    stub = _stub(lambda d: "base_cmd" not in d.get("release", {}))  # accepts any news.mode: it does not know the key
+    # accepts any news.mode: it does not know the key; an older lean also refuses the newer [release] keys
+    stub = _stub(lambda d: not {"base_cmd", "precheck_cmd", "smoke_cmd"} & set(d.get("release", {})))
     feats = ls.detect_features(stub)
-    assert feats == {"news.mode": [], "release.base_cmd": False}
+    assert feats == {"news.mode": [], "release.base_cmd": False, "release.precheck_cmd": False}
     funcs = ls.visible_functions(feats)
     assert "base_cmd" not in [f["id"] for f in funcs]
+    release = next(f for f in funcs if f["id"] == "release")
+    assert not {"release.precheck_cmd", "release.smoke_cmd"} & ({p["key"] for p in release["params"]} | set(release["keys"]))
+    assert "release.precheck_cmd" in {p["key"] for p in next(f for f in ls.FUNCTIONS if f["id"] == "release")["params"]}
     news = next(f for f in funcs if f["id"] == "news")
     assert [o["value"] for o in news["options"]] == ["draft", "off"]
     assert news["options"][0]["sets"] == {"news.enabled": True}
@@ -577,3 +581,17 @@ def test_cli_json_after_subcommand_and_enforce_alias(ls, cfg_path, capsys):
     assert json.loads(capsys.readouterr().out)["master"]["option"] == "observe"
     assert ls.main(["--config", str(cfg_path), "set", "enforce", "on", "--dry-run"]) == 0
     assert "+enforce = true             # наблюдение" in capsys.readouterr().out
+
+
+def test_release_function_shows_precheck_and_smoke_params(setup, cfg_path, lean):
+    snap = setup.snapshot()
+    release = next(f for s in snap["stations"] for f in s["functions"] if f["id"] == "release")
+    params = {p["key"]: p for p in release["params"]}
+    assert {"release.precheck_cmd", "release.smoke_cmd"} <= set(params)
+    assert "до сдачи работы" in params["release.precheck_cmd"]["hint"] and "код 0" in params["release.precheck_cmd"]["hint"]
+    assert "откатывает только при её провале" in params["release.smoke_cmd"]["hint"]
+    res = setup.apply({"release": {"option": "executor", "params": {"precheck_cmd": "scripts/admit.py --dry-run",
+                                                                   "smoke_cmd": "scripts/smoke.sh"}}})
+    assert res["ok"] and res["written"], res
+    cfg = lean.load_config(cfg_path)  # validated through lean as every other key
+    assert cfg.release["precheck_cmd"] == "scripts/admit.py --dry-run" and cfg.release["smoke_cmd"] == "scripts/smoke.sh"
