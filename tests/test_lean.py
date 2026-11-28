@@ -660,6 +660,29 @@ def test_return_cap_hands_card_to_owner(tmp_path):
         h.close()
 
 
+def test_return_budget_restarts_when_the_criterion_is_rewritten(tmp_path):
+    # Same loop as test_return_cap_hands_card_to_owner, but the criterion changes before the second FAIL: the old
+    # criterion's return does not spend the new one's budget, and lean's own writes keep the digest stable.
+    h = Harness(tmp_path, max_returns=1)
+    try:
+        h.post("task", "loop", {"title": "Петля", "status": "ready", "candidate": "v1", "criterion": "крит"}, 0)
+        h.set_scenario(probe={"ui": "PASS", "api": "FAIL"}, executor="ready", candidate="v2")
+        h.tick(); h.wait_workers()
+        out = h.tick()
+        assert any(a.startswith("сделано · return loop") for a in out["actions"]), out
+        h.tick(); h.wait_workers()
+        t = h.task("loop")
+        h.post("task", "loop", {"criterion": "крит переписан"}, t["version"])
+        h.tick(); h.wait_workers()
+        out = h.tick()
+        assert any(a.startswith("сделано · return loop") for a in out["actions"]), out
+        assert not any("probe_blocked loop" in a for a in out["actions"]), out
+        d = h.state()["dispatched"]["loop"]
+        assert d["returns"] == 1 and d["returns_total"] == 2
+    finally:
+        h.close()
+
+
 def test_card_without_criterion_is_a_question_not_work(h: Harness):
     h.post("task", "vague", {"title": "Сделать хорошо", "status": "open"}, 0)
     out = h.tick()
@@ -4937,6 +4960,147 @@ def test_strategy_block_on_a_recombined_train_card_goes_to_the_owner_not_to_rewo
     assert effect.startswith("выпуск: допущено 0, остановлено 1") and "на доработку" not in effect
     assert t["status"] == "hold" and t["blocker_owner"] == "Иван Петров" and t["escalated_to_owner"] == "yes"
     assert "strategy-block-hold:a:m" in state.data["returns"] and not any(k.startswith("strategy-rework:") for k in state.data["returns"])
+
+
+def _fail_card(mod, cfg, crit="крит новый"):
+    card = {"id": "c1", "version": 2, "status": "ready", "title": "Готово", "candidate": "v3", "criterion": crit}
+    return card, [{"id": "probe-ui-c1-vv3", "kind": "audit", "task_id": "c1", "candidate": "v3", "verdict": "FAIL",
+                   "probe": "ui", "result": "не то"}]
+
+
+def test_returns_count_per_criterion_version_old_fails_do_not_spend_the_new_budget(tmp_path):
+    mod, cfg, state = _strategy(tmp_path)  # max_returns = 2
+    old = mod.strategy_crit(cfg, {"criterion": "крит старый"})
+    card, audits = _fail_card(mod, cfg)
+    state.data["dispatched"]["c1"] = {"returns": 2, "returns_total": 2, "returns_crit": old}
+    a = mod.assess({"tasks": [card], "entries": audits}, cfg, state)
+    assert _types(a, "return") and not _types(a, "probe_blocked")
+    # Unchanged criterion: the same two returns are the limit, the repeated FAIL goes to the owner as before.
+    state.data["dispatched"]["c1"]["returns_crit"] = mod.strategy_crit(cfg, card)
+    a = mod.assess({"tasks": [card], "entries": audits}, cfg, state)
+    blocked = _types(a, "probe_blocked")
+    assert not _types(a, "return") and len(blocked) == 1 and "2 возвратов по карточке на текущем критерии" in blocked[0]["why"]
+
+
+def test_returns_hard_cap_across_criterion_versions_holds_for_the_owner(tmp_path):
+    mod, cfg, state = _strategy(tmp_path)
+    card, audits = _fail_card(mod, cfg)
+    state.data["dispatched"]["c1"] = {"returns": 1, "returns_total": 6, "returns_crit": "другой"}
+    assert mod.returns_cap(cfg) == 6
+    a = mod.assess({"tasks": [card], "entries": audits}, cfg, state)
+    blocked = _types(a, "probe_blocked")
+    assert not _types(a, "return") and len(blocked) == 1 and "за все версии критерия (предел 6)" in blocked[0]["why"]
+    assert not mod.strategy_rework_due(cfg, state, "c1", "v3", card)
+
+
+def test_count_return_restarts_on_a_new_criterion_and_keeps_the_total(tmp_path):
+    mod, cfg, state = _strategy(tmp_path)
+    card = {"id": "c1", "criterion": "крит A"}
+    mod.count_return(cfg, state, card, {"retries": 0})
+    mod.count_return(cfg, state, card, {"retries": 0})
+    assert state.data["dispatched"]["c1"]["returns"] == 2
+    card_b = {"id": "c1", "criterion": "крит B"}
+    rec = mod.count_return(cfg, state, card_b, {"retries": 0})
+    assert rec["returns"] == 1 and rec["returns_total"] == 3 and rec["returns_crit"] == mod.strategy_crit(cfg, card_b)
+    # Back to A: the old count is not resurrected, the total keeps growing toward the hard cap.
+    rec = mod.count_return(cfg, state, card, {"retries": 0})
+    assert rec["returns"] == 1 and rec["returns_total"] == 4
+
+
+def test_strategy_block_after_a_criterion_rewrite_goes_to_rework_not_the_owner(tmp_path):
+    # Live defect: two probe FAILs spent max_returns under the old criterion, the strategist rewrote the criterion,
+    # and the first release block on the new criterion went straight to the owner as «returns are used up».
+    mod, cfg, state = _strategy(tmp_path, extra='[decider]\nowner_names = ["Иван Петров"]')
+    card = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1", "criterion": "крит новый"}
+    fp = mod.strategy_release_fp(cfg, card)
+    cfg.enforce = True
+
+    class B:
+        def write(self, kind, key, fields, version=None):
+            return {"record": {"version": (version or 0) + 1}}
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "last.md").write_text(json.dumps({"releases": [{"id": "r1", "candidate": "v1", "verdict": "block", "why": "против"}]}),
+                                     encoding="utf-8")
+    old = mod.strategy_crit(cfg, {"criterion": "крит старый"})
+    state.data["dispatched"]["r1"] = {"returns": 2, "returns_total": 2, "returns_crit": old}
+    r = {"dir": str(run_dir), "batch": {}, "releases": {"r1": {"candidate": "v1", "fp": fp}}}
+    t = dict(card)
+    mod.strategist_effect(cfg, state, B(), "s1", r, {"tasks": [t]})
+    assert t["status"] == "open" and "strategy-rework:r1:v1" in state.data["returns"]
+    d = state.data["dispatched"]["r1"]
+    assert d["returns"] == 1 and d["returns_total"] == 3 and d["rework_crit"] == mod.strategy_crit(cfg, card)
+    # A second block under the same criterion is the owner's, as before.
+    t = {**card, "candidate": "v2"}
+    (run_dir / "last.md").write_text(json.dumps({"releases": [{"id": "r1", "candidate": "v2", "verdict": "block", "why": "против"}]}),
+                                     encoding="utf-8")
+    mod.strategist_effect(cfg, state, B(), "s2", {"dir": str(run_dir), "batch": {},
+                                                  "releases": {"r1": {"candidate": "v2", "fp": mod.strategy_release_fp(cfg, t)}}},
+                          {"tasks": [t]})
+    assert t["status"] == "hold" and t["blocker_owner"] == "Иван Петров"
+
+
+def test_rework_due_without_the_card_uses_the_raw_counter(tmp_path):
+    mod, cfg, state = _strategy(tmp_path)
+    state.data["dispatched"]["c1"] = {"returns": 2, "returns_crit": "x"}
+    assert not mod.strategy_rework_due(cfg, state, "c1", "v1")
+    state.data["dispatched"]["c1"] = {"returns": 1, "returns_crit": "x"}
+    assert mod.strategy_rework_due(cfg, state, "c1", "v1")
+
+
+def test_fix_candidate_once_per_criterion_version(tmp_path):
+    mod, cfg, state = _strategy(tmp_path)
+    card = {"id": "c1", "version": 2, "status": "ready", "title": "Готово", "candidate": "", "criterion": "крит A"}
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    fix = _types(a, "fix_candidate")
+    assert len(fix) == 1
+    state.data["returns"][fix[0]["key"]] = mod.iso()
+    assert not _types(mod.assess({"tasks": [card], "entries": []}, cfg, state), "fix_candidate")  # same criterion: once
+    card["criterion"] = "крит B"
+    assert _types(mod.assess({"tasks": [card], "entries": []}, cfg, state), "fix_candidate")  # rewritten: work again
+    state.data["returns"] = {"bad-candidate:c1": mod.iso()}  # legacy key without a digest: the current criterion
+    assert not _types(mod.assess({"tasks": [card], "entries": []}, cfg, state), "fix_candidate")
+
+
+def test_legacy_return_counter_before_a_strategist_rewrite_belongs_to_the_old_criterion(tmp_path):
+    mod, cfg, state = _strategy(tmp_path)
+    card, audits = _fail_card(mod, cfg)
+    state.data["dispatched"]["c1"] = {"returns": 2}  # written before per-criterion counting: no digest
+    state.data["returns"] = {"c1:probe-ui-c1-vv1": "2026-11-20T10:00:00+00:00", "c1:probe-ui-c1-vv2": "2026-11-21T10:00:00+00:00"}
+    assert mod.card_returns(cfg, state, card)[0] == 2  # no rewrite by the strategist: the counter is the current one
+    card.update({"strategy_rewritten_from": "крит старый", "strategy_at": "2026-11-22T10:00:00+00:00"})
+    assert mod.card_returns(cfg, state, card)[:2] == (0, 2)
+    assert _types(mod.assess({"tasks": [card], "entries": audits}, cfg, state), "return")
+
+
+def test_capped_old_fail_is_not_returned_after_the_criterion_changes(tmp_path):
+    mod, cfg, state = _strategy(tmp_path)  # max_returns = 2
+    card, audits = _fail_card(mod, cfg, crit="крит A")
+    state.data["dispatched"]["c1"] = {"returns": 2, "returns_total": 2, "returns_crit": mod.strategy_crit(cfg, card)}
+    a = mod.assess({"tasks": [card], "entries": audits}, cfg, state)
+    blocked = _types(a, "probe_blocked")
+    assert len(blocked) == 1 and not _types(a, "return")
+    state.data["returns"][blocked[0]["key"]] = mod.iso()  # the owner hold was written
+    # The owner answers the hold: a new criterion B, back to ready on the same version, no fresh probes yet.
+    card = {**card, "criterion": "крит B", "version": 3}
+    a = mod.assess({"tasks": [card], "entries": audits}, cfg, state)
+    assert not _types(a, "return") and not _types(a, "probe_blocked")
+    assert mod.card_returns(cfg, state, card)[:2] == (0, 2)  # the new criterion's budget is untouched
+
+
+def test_fail_older_than_a_criterion_change_on_the_same_version_is_not_returned(tmp_path):
+    mod, cfg, state = _strategy(tmp_path)
+    card, audits = _fail_card(mod, cfg, crit="крит B")
+    state.data["tasks"] = {"c1": {"first_seen": "2026-11-01T00:00:00+00:00", "status": "ready",
+                                 "status_since": "2026-11-01T00:00:00+00:00"}}
+    audits[0]["updated_at"] = "2026-11-20T10:00:00+00:00"
+    state.data["probe_crit"] = {"c1:v3": {"digest": mod.sha(mod.json.dumps([card.get(f) for f in cfg.raw["board"]["criterion_fields"]],
+                                                                            ensure_ascii=False, sort_keys=True, default=str)),
+                                          "since": "2026-11-21T10:00:00+00:00"}}
+    assert not _types(mod.assess({"tasks": [card], "entries": audits}, cfg, state), "return")
+    audits[0]["updated_at"] = "2026-11-22T10:00:00+00:00"  # a verdict on the new criterion: returned as before
+    assert _types(mod.assess({"tasks": [card], "entries": audits}, cfg, state), "return")
 
 
 def test_strategy_reworked_card_ready_again_on_the_same_version_is_held_for_the_owner(tmp_path):

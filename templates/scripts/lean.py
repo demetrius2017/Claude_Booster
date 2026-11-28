@@ -1320,18 +1320,77 @@ def strategy_rejected(t: dict) -> bool:
         and not any(str(t.get(k) or "").strip() for k in ("released_at", *RELEASE_PROOF_FIELDS))
 
 
-def strategy_rework_due(cfg: Config, state: State, tid: str, cand: str = "") -> bool:
-    """A strategist block returns the card to work instead of the owner once per card: no earlier rework of this card
-    (state["returns"] strategy-rework:<id>:<candidate>) and returns left (limits.max_returns, shared with probe FAILs).
-    Never for a card a release train returned on a combined version (releases[<id>:<cand>]["recombined"]): that version
-    carries its mates' changes too, a rework would leave them waiting on a version nobody can ship — the owner decides."""
+RETURNS_HARD_CAP_FACTOR = 3  # returns of one card across all its criterion versions: RETURNS_HARD_CAP_FACTOR × max_returns
+RETURN_LEDGER = ("returns", "returns_total", "returns_crit", "rework_crit")  # kept when a dispatch rewrites the record
+
+
+def returns_cap(cfg: Config) -> int:
+    """Hard cap on a card's returns across criterion versions: a person flipping the criterion back and forth never
+    buys an endless loop of fresh budgets."""
+    return RETURNS_HARD_CAP_FACTOR * max(1, int(cfg.limits["max_returns"]))
+
+
+def return_ledger(state: State, tid: str) -> dict:
+    """The return counters of a card's dispatch record (carried over when a dispatch rewrites the record)."""
+    d = state.data["dispatched"].get(tid)
+    return {k: d[k] for k in RETURN_LEDGER if isinstance(d, dict) and k in d}
+
+
+def _legacy_crit(cfg: Config, state: State, t: dict, prefixes: tuple) -> str:
+    """Criterion a counter without its digest (written before counting per criterion) belongs to: the current one,
+    unless lean's strategist rewrote the criterion (strategy_rewritten_from, strategy_at) after every recorded return
+    of this card — then the counter belongs to the old criterion ("legacy")."""
+    cur = strategy_crit(cfg, t)
+    at = parse_ts(t.get("strategy_at")) if str(t.get("strategy_rewritten_from") or "").strip() else None
+    if at is None:
+        return cur
+    stamps = [parse_ts(v) for k, v in state.data["returns"].items() if str(k).startswith(prefixes)]
+    return "legacy" if stamps and all(x is not None and x < at for x in stamps) else cur
+
+
+def card_returns(cfg: Config, state: State, t: dict) -> tuple:
+    """(returns under the card's current criterion, returns across all its criterion versions, current digest).
+    The budget limits.max_returns (probe FAILs, strategist rework) counts per criterion version (strategy_crit): a
+    rewritten criterion is new work and starts from zero; the total is bounded by returns_cap."""
+    tid = t["id"]
+    d = state.data["dispatched"].get(tid)
+    cur = strategy_crit(cfg, t)
+    if not isinstance(d, dict):
+        return 0, 0, cur
+    n = int(d.get("returns", 0) or 0)
+    total = max(n, int(d.get("returns_total", n) or 0))
+    crit = d.get("returns_crit") or (_legacy_crit(cfg, state, t, (f"{tid}:", f"strategy-rework:{tid}:")) if n else cur)
+    return (n if crit == cur else 0), total, cur
+
+
+def count_return(cfg: Config, state: State, t: dict, rec: dict) -> dict:
+    """Store the card's new dispatch record `rec` with one more return under its current criterion."""
+    n, total, cur = card_returns(cfg, state, t)
+    rec = {**return_ledger(state, t["id"]), **rec, "returns": n + 1, "returns_total": total + 1, "returns_crit": cur}
+    state.data["dispatched"][t["id"]] = rec
+    return rec
+
+
+def strategy_rework_due(cfg: Config, state: State, tid: str, cand: str = "", t: dict | None = None) -> bool:
+    """A strategist block returns the card to work instead of the owner once per card and criterion version: no
+    earlier rework under this criterion (state["returns"] strategy-rework:<id>:<candidate>, dispatched rework_crit)
+    and returns left under this criterion (limits.max_returns, shared with probe FAILs) and across all criteria
+    (returns_cap). Never for a card a release train returned on a combined version (releases[<id>:<cand>]["recombined"]):
+    that version carries its mates' changes too, a rework would leave them waiting on a version nobody can ship — the
+    owner decides."""
     rel = (state.data.get("releases") or {}).get(f"{tid}:{cand}") if cand else None
     if isinstance(rel, dict) and rel.get("recombined"):
         return False
-    if any(str(k).startswith(f"strategy-rework:{tid}:") for k in state.data["returns"]):
-        return False
     d = state.data["dispatched"].get(tid) if isinstance(state.data["dispatched"].get(tid), dict) else {}
-    return int(d.get("returns", 0)) < int(cfg.limits["max_returns"])
+    reworked = any(str(k).startswith(f"strategy-rework:{tid}:") for k in state.data["returns"])
+    if not isinstance(t, dict):  # no card at hand: the raw counters, any earlier rework counts
+        n = int(d.get("returns", 0) or 0)
+        total = max(n, int(d.get("returns_total", n) or 0))
+        return not reworked and n < int(cfg.limits["max_returns"]) and total < returns_cap(cfg)
+    n, total, cur = card_returns(cfg, state, t)
+    if reworked and (d.get("rework_crit") or _legacy_crit(cfg, state, t, (f"strategy-rework:{tid}:",))) == cur:
+        return False
+    return n < int(cfg.limits["max_returns"]) and total < returns_cap(cfg)
 
 
 def strategy_rework_section(t: dict) -> str:
@@ -2559,14 +2618,27 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         audit_at = parse_ts(a.get("updated_at"))
         if first_seen and audit_at and audit_at < first_seen:
             continue  # pre-conveyor audit: history, not a new signal
-        returns_so_far = int(state.data["dispatched"].get(t["id"], {}).get("returns", 0))
-        if returns_so_far >= int(cfg.limits["max_returns"]):
-            cap_key = f"return-cap:{t['id']}:{a['id']}"
+        crit_since = parse_ts((probe_crit.get(f"{t['id']}:{str(t.get('candidate') or '').strip()}") or {}).get("since")) \
+            if t["status"] == "ready" else None
+        if crit_since and audit_at and audit_at < crit_since:
+            continue  # the criterion changed on this version after the verdict: it judged the old criterion
+        returns_so_far, returns_total, crit_now = card_returns(cfg, state, t)  # per criterion version, capped in total
+        cap_key = f"return-cap:{t['id']}:{a['id']}"
+        capped = returns_so_far >= int(cfg.limits["max_returns"]) or returns_total >= returns_cap(cfg)
+        if not capped and cap_key in state.data["returns"]:
+            # This FAIL already went to the owner past the budget: a later criterion version (fresh budget) does not
+            # turn the old verdict into a return — only new probes on the new criterion can.
+            continue
+        if capped:
             if t["status"] == "ready":
                 owner_wait[t["id"]] = "probes"  # repeated FAIL past max_returns: the owner decides, not the line
             if cap_key not in state.data["returns"]:
+                why_cap = (f"{returns_so_far} возвратов по карточке на текущем критерии ({crit_now[:8]}), FAIL {a['id']} повторился"
+                           if returns_so_far >= int(cfg.limits["max_returns"]) else
+                           f"{returns_total} возвратов по карточке за все версии критерия (предел {returns_cap(cfg)}), "
+                           f"FAIL {a['id']} повторился")
                 actions.append({"type": "probe_blocked", "task_id": t["id"], "key": cap_key, "candidate": t.get("candidate", ""),
-                                "why": f"{returns_so_far} возвратов по карточке, FAIL {a['id']} повторился"})
+                                "why": why_cap})
             continue
         if parse_ts(a.get("updated_at")) and parse_ts(t.get("updated_at")) and parse_ts(a["updated_at"]) < parse_ts(t["updated_at"]) \
                 and t.get("candidate") and a.get("candidate") and t["candidate"] != a["candidate"]:
@@ -2603,8 +2675,13 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         if bad_cand:
             # A ready card without a usable version cannot be probed and blocks the check column: back to work once
             # per card version (the executor fixes the field), then it is a violation for a human.
-            key = f"bad-candidate:{t['id']}"  # once per card: a second unusable version is a question, not a loop
-            if key not in state.data["returns"]:
+            # once per card and criterion version (the legacy key without a digest counts as the current criterion),
+            # at most returns_cap per card: a second unusable version is a question, not a loop
+            key = f"bad-candidate:{t['id']}:{strategy_crit(cfg, t)}"
+            tries_bc = sum(1 for k in state.data["returns"] if str(k) == f"bad-candidate:{t['id']}" or str(k).startswith(f"bad-candidate:{t['id']}:"))
+            legacy_bc = f"bad-candidate:{t['id']}" in state.data["returns"] \
+                and _legacy_crit(cfg, state, t, (f"bad-candidate:{t['id']}",)) == strategy_crit(cfg, t)
+            if key not in state.data["returns"] and not legacy_bc and tries_bc < returns_cap(cfg):
                 actions.append({"type": "fix_candidate", "task_id": t["id"], "key": key,
                                 "why": f"готово {bad_cand} — возврат исполнителю: записать версию одним идентификатором (коммит, образ или «коммит/образ»)"})
             else:
@@ -5699,7 +5776,7 @@ def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dic
             continue
         fields = {"strategy_release": verdict, "strategy_release_why": why or ("соответствует стратегии" if verdict == "ok" else "противоречит стратегии"),
                   "strategy_release_candidate": cand, "strategy_release_fp": fp, "strategy_release_at": iso()}
-        rework = verdict == "block" and strategy_rework_due(cfg, state, tid, cand)
+        rework = verdict == "block" and strategy_rework_due(cfg, state, tid, cand, t)
         if rework:
             # The first block on a card is work, not a question: the strategist already said what to fix. Back to the
             # queue (status open, like fix_candidate), the why as the rework instruction; once per card.
@@ -5708,19 +5785,23 @@ def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dic
                                              + fields["strategy_release_why"], 320),
                            **stale_release_fields(t)})
         elif verdict == "block":
+            n_r, total_r, _ = card_returns(cfg, state, t)
+            why_left = (f" Возвратов на доработку не осталось: {total_r} за все версии критерия (предел {returns_cap(cfg)})."
+                        if total_r >= returns_cap(cfg) else
+                        f" Возвратов на доработку не осталось: {n_r} на текущем критерии (limits.max_returns {cfg.limits['max_returns']})."
+                        if n_r >= int(cfg.limits["max_returns"]) else "")
             fields.update({"status": "hold", "blocker_owner": owner, "hold_resolution": "mixed", "escalated_to_owner": "yes",
                            "due": iso(now() + timedelta(days=1)),
-                           "escalation_reason": clip("Стратег остановил выпуск: " + fields["strategy_release_why"], 320),
-                           "blocker": clip(f"Конвейер: стратег остановил выпуск {cand}: {fields['strategy_release_why']}. Решить: исправить "
+                           "escalation_reason": clip("Стратег остановил выпуск: " + fields["strategy_release_why"] + why_left, 320),
+                           "blocker": clip(f"Конвейер: стратег остановил выпуск {cand}: {fields['strategy_release_why']}.{why_left} Решить: исправить "
                                            "итог или новость и вернуть в работу (open), выпустить всё же (strategy_release = ok, пустой "
                                            "strategy_release_fp, статус ready) или снять карточку.", 500)})
         if write(t, fields):
             tries.pop(key, None)
             if rework:
+                count_return(cfg, state, t, {"retries": 0, "at": iso(), "returned": "strategy",
+                                             "rework_crit": strategy_crit(cfg, t)})
                 state.data["returns"][f"strategy-rework:{tid}:{cand}"] = iso()
-                prev = state.data["dispatched"].get(tid) if isinstance(state.data["dispatched"].get(tid), dict) else {}
-                state.data["dispatched"][tid] = {"retries": 0, "at": iso(), "returned": "strategy",
-                                                 "returns": int(prev.get("returns", 0)) + 1}
                 done["rework"].append(tid)
                 strategy_log(state, tid, "rework", why)
                 continue
@@ -5897,10 +5978,8 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                                           "blocker": clip(f"Возврат по {act['audit_id']}: {audit.get('result') or audit.get('body')}", 500),
                                           "next": clip(f"Устранить: {audit.get('next') or 'см. аудит'}", 320),
                                           **stale_release_fields(t)}, t["version"])
-                state.data["returns"][act["key"]] = iso()
-                prev = state.data["dispatched"].get(tid, {})
-                state.data["dispatched"][tid] = {"retries": 0, "at": iso(), "needs_retry": True, "returned": act["audit_id"],
-                                                 "returns": int(prev.get("returns", 0)) + 1}
+                count_return(cfg, state, t, {"retries": 0, "at": iso(), "needs_retry": True, "returned": act["audit_id"]})
+                state.data["returns"][act["key"]] = iso()  # after the count: a legacy counter is judged on older stamps
                 board.write("journal", f"lean-return-{tid}-{now().strftime('%m%d%H%M')}"[:96], {
                     "title": f"Возврат · {clip(t.get('title',''),60)}", "task_id": tid, "timing": iso()[:16],
                     "result": clip(f"Проба {act['audit_id']} дала FAIL. Карточка возвращена в работу.", 600),
@@ -5926,7 +6005,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                     board.write("task", tid, {"status": "open", "lean_note": clip(f"Конвейер не смог запустить исполнителя: {error}", 320)},
                                 fresh_task["version"])
                     raise
-                state.data["dispatched"][tid] = {"retries": 0, "at": iso(), "returns": int(state.data["dispatched"].get(tid, {}).get("returns", 0))}
+                state.data["dispatched"][tid] = {"returns": 0, **return_ledger(state, tid), "retries": 0, "at": iso()}
                 state.save()
                 if cfg.raw.get("board", {}).get("set_focus"):
                     try:
