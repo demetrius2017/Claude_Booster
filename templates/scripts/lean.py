@@ -22,7 +22,8 @@ Input: ``<project>/.claude/lean.toml`` (written by ``init``) and a board that
 serves ``GET /api/workspace`` (full), ``?view=queue``, ``?task=ID`` and accepts
 ``POST /api/workspace {kind,id,fields,actor,version}`` with 409 on a stale
 version. Output: card field writes (status, candidate-related notes, lean_note,
-deferred), journal notes ``lean-status`` / ``lean-asks``, probe audits
+deferred), journal notes ``lean-status`` / ``lean-asks`` / ``lean-agents`` (agent health: activity colour, last
+message and its age per running run, watched interactive session and the technologist), probe audits
 ``probe-ui-<id>-v<cand>`` / ``probe-api-...``, receipts ``lean-run-*`` (enforce
 mode only), files under ``<project>/outputs/lean/``. Exit codes: 0 ok,
 1 runtime failure, 2 usage/config error, 3 conveyor not initialised here.
@@ -38,7 +39,8 @@ CLI
     lean.py start  [--foreground]       technologist (and built-in board) as a macOS LaunchAgent
     lean.py stop   [--kill]             stop the LaunchAgent(s); --kill also ends own executors/probes
     lean.py kill   [RUN_ID]             end own runs (identity-checked)
-    lean.py status [--json]             board address, slots, runs, violations, asks
+    lean.py status [--json]             board address, slots, runs, violations, asks, agent health
+    lean.py agents [--json]             agent health table: indicator, last activity, last message
     lean.py run    [--once]             technologist loop in the foreground (used by the LaunchAgent)
     lean.py task   TITLE --criterion TEXT [--id ID] [--priority P1] [--due ISO]
     lean.py brief  TASK_ID [--role executor|ui|api|news]   print the brief that would be sent
@@ -64,7 +66,8 @@ to the news publisher: LEAN_TASK_ID, LEAN_NEWS_DRAFT, LEAN_CANDIDATE.
 Files: ``<project>/.claude/lean.toml``; state under
 ``$XDG_STATE_HOME/claude-booster/lean/<sha256(project)>`` (state.json,
 events.jsonl, lock, runs/<id>/{brief.md,stdout.log,last.md});
-``<project>/outputs/lean/{status.md,asks.md,<task>/...}``;
+``<project>/outputs/lean/{status.md,asks.md,agents.md,<task>/...}``; watched sessions are read (tail only) from
+``<codex home>/sessions/*/*/*/rollout-*-<uuid>.jsonl``;
 ``~/Library/LaunchAgents/local.claude-booster.lean.<slug>*.plist``;
 ``~/Library/Logs/claude-booster/*.log``.
 """
@@ -268,12 +271,16 @@ def load_config(path: Path) -> Config:
         port = int(url.rsplit(":", 1)[-1])
     limits = {"in_progress": 1, "ready": 2, "hold_days": 7, "stall_minutes": 45, "max_minutes": 180,
               "executor_retries": 1, "max_returns": 2, "probe_slots": 2, "note_minutes": 10, "standard_chars": 4000,
-              "idle_minutes": 60, "escalate_hours": 24}
+              "idle_minutes": 60, "escalate_hours": 24, "agent_quiet_minutes": 5, "agents_note_minutes": 2,
+              "agents_recent_hours": 6}
     limits.update(raw.get("limits", {}))
-    for key in ("idle_minutes", "escalate_hours"):
+    for key in ("idle_minutes", "escalate_hours", "agent_quiet_minutes", "agents_recent_hours"):
         value = limits[key]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not value > 0:
             raise LeanError(f"limits.{key} должен быть положительным числом, сейчас {value!r}", 2)
+    value = limits["agents_note_minutes"]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise LeanError(f"limits.agents_note_minutes должен быть неотрицательным числом, сейчас {value!r}", 2)
     aliases = board.get("executor_aliases", [])
     if not isinstance(aliases, list) or not all(isinstance(x, str) and x.strip() for x in aliases):
         raise LeanError(f"board.executor_aliases должен быть списком непустых строк, сейчас {aliases!r}", 2)
@@ -304,6 +311,7 @@ def load_config(path: Path) -> Config:
     cfg_raw["board"]["criterion_fields"] = list(fields) if isinstance(fields, list) else [str(fields)]
     cfg_raw["board"]["executor_aliases"] = [x.strip() for x in aliases]
     cfg_raw["people"] = load_people(raw.get("people"))
+    cfg_raw["agents"] = load_agents(raw.get("agents"))
     exec_match = executor_patterns_for(cfg_raw["board"]["executor_aliases"])[0]
     for name, forms in cfg_raw["people"].items():
         for form in forms:
@@ -352,6 +360,48 @@ def load_people(value: Any) -> dict:
                 forms.append(alias)
         people[display] = forms
     return people
+
+
+SESSION_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+
+
+def load_agents(value: Any) -> dict:
+    """[agents]: optional ``[[agents.watch]]`` entries {name, codex_session} of interactive Codex sessions to watch.
+
+    Returns {"watch": [{"name", "codex_session"}]}. Refuses (code 2) a non-table, a watch that is not a list of tables,
+    unknown keys, an empty name, a session id that is not a UUID (it goes into a file glob) and duplicates.
+    """
+    if value is None:
+        return {"watch": []}
+    if not isinstance(value, dict):
+        raise LeanError(f"[agents] должен быть таблицей, сейчас {value!r}", 2)
+    unknown = set(value) - {"watch"}
+    if unknown:
+        raise LeanError(f"[agents]: неизвестные ключи {sorted(unknown)}", 2)
+    watch = value.get("watch", [])
+    if not isinstance(watch, list):
+        raise LeanError(f"agents.watch должен быть списком [[agents.watch]], сейчас {watch!r}", 2)
+    out, names, sessions = [], set(), set()
+    for i, entry in enumerate(watch, 1):
+        if not isinstance(entry, dict):
+            raise LeanError(f"agents.watch #{i} должен быть таблицей, сейчас {entry!r}", 2)
+        extra = set(entry) - {"name", "codex_session"}
+        if extra:
+            raise LeanError(f"agents.watch #{i}: неизвестные ключи {sorted(extra)} (допустимы name, codex_session)", 2)
+        name, session = entry.get("name"), entry.get("codex_session")
+        if not isinstance(name, str) or not name.strip():
+            raise LeanError(f"agents.watch #{i}: name должен быть непустой строкой, сейчас {name!r}", 2)
+        if not isinstance(session, str) or not SESSION_ID_RE.fullmatch(session.strip()):
+            raise LeanError(f"agents.watch #{i} ({name}): codex_session должен быть UUID сеанса Codex, сейчас {session!r}", 2)
+        name, session = collapse(name), session.strip().lower()
+        if name.casefold() in names:
+            raise LeanError(f"agents.watch: имя «{name}» указано дважды", 2)
+        if session in sessions:
+            raise LeanError(f"agents.watch: сеанс {session} указан дважды", 2)
+        names.add(name.casefold())
+        sessions.add(session)
+        out.append({"name": name, "codex_session": session})
+    return {"watch": out}
 
 
 def people_patterns(cfg: Config) -> list[tuple[int, str, re.Pattern]]:
@@ -579,6 +629,21 @@ def addressee_name(to: Any) -> str:
     return ", ".join(heads) or to
 
 
+def run_signals(r: dict, task: dict | None, now_: datetime) -> tuple[datetime, float, float]:
+    """(last activity, minutes since it, minutes since start) of a run: the newest of start, the card's
+    ``updated_at`` and the stdout.log mtime. One source for the stall-kill rule and the health indicator."""
+    started = parse_ts(r.get("started_at")) or now_
+    signals = [started]
+    if task and parse_ts(task.get("updated_at")):
+        signals.append(parse_ts(task["updated_at"]))
+    try:
+        signals.append(datetime.fromtimestamp((Path(r["dir"]) / "stdout.log").stat().st_mtime, timezone.utc))
+    except (OSError, KeyError, ValueError, TypeError):
+        pass
+    last = max(signals)
+    return last, (now_ - last).total_seconds() / 60, (now_ - started).total_seconds() / 60
+
+
 @dataclass
 class Assessment:
     tasks: list
@@ -597,11 +662,17 @@ class Assessment:
     groups: list = field(default_factory=list)  # asks grouped by addressee, most overdue first
 
 
-def assess(data: dict, cfg: Config, state: State) -> Assessment:
+def visible_tasks(data: dict, cfg: Config) -> list:
+    """Board cards the technologist manages: open/released statuses minus limits.ignore_tasks/ignore_workstreams.
+    The one filter for assess() and the agent health board, so the stall-kill rule and the indicator read the same cards."""
     ignore_ids = set(cfg.limits.get("ignore_tasks") or [])
     ignore_streams = set(cfg.limits.get("ignore_workstreams") or [])
-    tasks = [t for t in data.get("tasks", []) if (t.get("status") in OPEN_STATUSES or t.get("status") in {"released", "done"})
-             and t.get("id") not in ignore_ids and (t.get("workstream") or "") not in ignore_streams]
+    return [t for t in data.get("tasks", []) if (t.get("status") in OPEN_STATUSES or t.get("status") in {"released", "done"})
+            and t.get("id") not in ignore_ids and (t.get("workstream") or "") not in ignore_streams]
+
+
+def assess(data: dict, cfg: Config, state: State) -> Assessment:
+    tasks = visible_tasks(data, cfg)
     entries = data.get("entries", [])
     audits = [e for e in entries if e.get("kind") == "audit"]
     by_id = {t["id"]: t for t in tasks}
@@ -705,7 +776,10 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         if (now_ - since) > timedelta(days=hold_days) and overdue:
             violations.append(f"{t['id']}: удержание дольше {int(hold_days)} дней и срок {t.get('due','')[:10]} прошёл")
     for t in not_verified:
-        asks.append({"task_id": t["id"], "title": t.get("title", ""), "to": human_addressee(t.get("owner"), exec_pat, "владелец"),
+        # The people who must confirm are named like a hold's addressee (blocker_owner); the card owner is the fallback.
+        nv_humans, _ = split_addressee(addressee_text(t.get("blocker_owner")), exec_pat) if t.get("blocker_owner") else ([], [])
+        nv_to = "; ".join(nv_humans) if nv_humans else human_addressee(t.get("owner"), exec_pat, "владелец")
+        asks.append({"task_id": t["id"], "title": t.get("title", ""), "to": nv_to,
                      "need": clip(t.get("next") or t.get("blocker") or "подтвердить критерий", 240),
                      "due": (t.get("due") or "")[:16], "overdue": False, "resolution": "not_verified",
                      "due_at": parse_ts(t.get("due")),
@@ -871,18 +945,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     for rid, r in state.data["runs"].items():
         if r.get("status") != "running":
             continue
-        t = by_id.get(r.get("task_id") or "")
-        started = parse_ts(r.get("started_at")) or now_
-        signals = [started]
-        if t and parse_ts(t.get("updated_at")):
-            signals.append(parse_ts(t["updated_at"]))
-        try:
-            signals.append(datetime.fromtimestamp((Path(r["dir"]) / "stdout.log").stat().st_mtime, timezone.utc))
-        except (OSError, KeyError, ValueError):
-            pass
-        last = max(signals)
-        minutes = (now_ - last).total_seconds() / 60
-        hard = (now_ - started).total_seconds() / 60
+        _last, minutes, hard = run_signals(r, by_id.get(r.get("task_id") or ""), now_)
         if r.get("role") == "executor" and (minutes > float(cfg.limits["stall_minutes"]) or hard > float(cfg.limits["max_minutes"])):
             actions.append({"type": "kill", "run_id": rid, "task_id": r.get("task_id"),
                             "why": f"исполнитель без записи на доску {int(minutes)} мин (всего {int(hard)} мин)"})
@@ -1227,6 +1290,557 @@ def tail(path: Path, chars: int = 1500) -> str:
     return data[-chars:].decode("utf-8", "replace")
 
 
+# ───────────────────────────── agent health ──────────────────────────
+
+LOG_TAIL_BYTES = 256 * 1024
+MESSAGE_CHARS = 160
+NO_DATA = "нет данных"
+# Urgency order: a session waiting for its owner first (only a human can unblock it), then technical trouble.
+LEVEL_ORDER = {"waiting": 0, "dead": 1, "red": 2, "yellow": 3, "nodata": 4, "green": 5}
+HEX_RUN_RE = re.compile(r"(?<![0-9A-Za-z-])([0-9a-f]{8})[0-9a-f]{4,}(?![0-9A-Za-z-])")
+
+
+def tail_lines(path: Path, limit: int = LOG_TAIL_BYTES) -> list[str]:
+    """The last lines of a file within ``limit`` bytes; a line cut by the window start is dropped. Missing -> []."""
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = max(0, size - limit)
+            fh.seek(start)
+            data = fh.read()
+    except OSError:
+        return []
+    lines = data.decode("utf-8", "replace").splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]
+    return lines
+
+
+def one_line(text: Any, limit: int = MESSAGE_CHARS) -> str:
+    return clip(collapse(text), limit)
+
+
+def tidy_message(text: Any, limit: int = MESSAGE_CHARS) -> str:
+    """An agent's prose for display: markdown ** and backticks dropped, long hex ids (commit hashes) cut to 8 chars,
+    so the clip keeps words. UUIDs and hyphenated ids are left whole; commands are not tidied."""
+    text = collapse(text).replace("**", "").replace("`", "")
+    return one_line(HEX_RUN_RE.sub(r"\1", text), limit)
+
+
+def parse_exec_log(path: Path) -> dict:
+    """Last activity facts from a worker stdout.log (``codex exec --json`` event lines).
+
+    Returns {"message", "event_at", "events", "bad"}: message is the text of the last completed agent_message,
+    else "команда: <last command_execution>", else the last plain-text line when the log has no JSON events at
+    all (claude/custom workers), else "". Unreadable, partial or non-JSON lines are counted, never raised.
+    """
+    agent_msg = command = plain = ""
+    event_at = None
+    events = bad = 0
+    for line in tail_lines(path):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            bad += 1
+            plain = line
+            continue
+        if not isinstance(e, dict):
+            bad += 1
+            continue
+        events += 1
+        ts = parse_ts(e.get("timestamp"))
+        if ts and (event_at is None or ts > event_at):
+            event_at = ts
+        item = e.get("item")
+        if not isinstance(item, dict):
+            continue
+        if e.get("type") == "item.completed" and item.get("type") == "agent_message" and collapse(item.get("text")):
+            agent_msg = item["text"]
+        elif e.get("type") in {"item.started", "item.completed"} and item.get("type") == "command_execution" \
+                and collapse(item.get("command")):
+            command = item["command"]
+    if agent_msg:
+        message = tidy_message(agent_msg)
+    elif command:
+        message = one_line("команда: " + collapse(command))
+    elif plain and not events:
+        message = one_line("вывод: " + plain)
+    else:
+        message = ""
+    return {"message": message, "event_at": event_at, "events": events, "bad": bad}
+
+
+def _message_text(payload: dict) -> str:
+    parts = payload.get("content")
+    if isinstance(parts, list):
+        return collapse([c.get("text", "") for c in parts if isinstance(c, dict)])
+    return collapse(parts)
+
+
+def parse_rollout(path: Path) -> dict:
+    """Facts from an interactive Codex rollout (lines {timestamp, type, payload}), read from the file tail.
+
+    Returns {"last_at", "message", "state", "since"}: last_at is the timestamp of the last parsed line (file mtime
+    when none parses); message is the newest assistant message (response_item message role=assistant, the older
+    event_msg agent_message, or task_complete.last_agent_message); state is "waiting" when the last lifecycle event
+    is task_complete or turn_aborted, "working" when task_started came later, "" when no lifecycle event is in the
+    tail; since is the time of that lifecycle event.
+    """
+    window = LOG_TAIL_BYTES
+    while True:  # a long turn pushes its task_started far back: widen the tail until a lifecycle event shows
+        facts = _parse_rollout_lines(tail_lines(path, window))
+        try:
+            whole = window >= path.stat().st_size
+        except OSError:
+            whole = True
+        if facts["state"] or whole or window >= ROLLOUT_MAX_BYTES:
+            break
+        window *= 4
+    if facts["last_at"] is None:
+        try:
+            facts["last_at"] = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+        except OSError:
+            pass
+    facts["since"] = facts["since"] or facts["last_at"]
+    return facts
+
+
+ROLLOUT_MAX_BYTES = 16 * 1024 * 1024
+ROLLOUT_MARKERS = ('"assistant"', '"agent_message"', '"task_started"', '"task_complete"', '"turn_aborted"')
+
+
+def _parse_rollout_lines(lines: list[str]) -> dict:
+    last_at = life_at = None
+    message, state = "", ""
+    for i, line in enumerate(lines):
+        is_last = i >= len(lines) - 3
+        if not is_last and not any(m in line for m in ROLLOUT_MARKERS):
+            continue  # only the tail lines carry the activity time; others matter only when they are lifecycle/message
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(e, dict):
+            continue
+        ts = parse_ts(e.get("timestamp"))
+        if ts:
+            last_at = ts if last_at is None or ts > last_at else last_at
+        p = e.get("payload")
+        if not isinstance(p, dict):
+            continue
+        kind = p.get("type")
+        text = ""
+        if e.get("type") == "response_item" and kind == "message" and p.get("role") == "assistant":
+            text = _message_text(p)
+        elif e.get("type") == "event_msg" and kind == "agent_message":
+            text = collapse(p.get("message"))
+        elif e.get("type") == "event_msg" and kind == "task_complete":
+            text = collapse(p.get("last_agent_message"))
+        if text:
+            message = text
+        if e.get("type") == "event_msg" and kind in {"task_started", "task_complete", "turn_aborted"}:
+            state = "working" if kind == "task_started" else "waiting"
+            life_at = ts or life_at
+    return {"last_at": last_at, "message": tidy_message(message), "state": state, "since": life_at}
+
+
+def codex_homes(cfg: Config) -> list[Path]:
+    """Where interactive rollouts may live: configured executor/probe accounts, then every ~/.codex* folder."""
+    seen, out = set(), []
+    for a in [*(cfg.executors.get("accounts") or []), *(cfg.probes.get("accounts") or [])]:
+        out.append(Path(os.path.expanduser(str(a))))
+    try:
+        out += sorted(p for p in Path.home().glob(".codex*") if p.is_dir())
+    except OSError:
+        pass
+    result = []
+    for p in out:
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            result.append(p)
+    return result
+
+
+def find_rollout(cfg: Config, session: str) -> Path | None:
+    """The newest rollout-*-<session>.jsonl under any Codex home (session id validated as a UUID at load)."""
+    best, best_m = None, -1.0
+    for home in codex_homes(cfg):
+        try:
+            for f in (home / "sessions").glob(f"*/*/*/rollout-*-{session}.jsonl"):
+                m = f.stat().st_mtime
+                if m > best_m:
+                    best, best_m = f, m
+        except OSError:
+            continue
+    return best
+
+
+def local_hm(dt: datetime | None, now_: datetime) -> str:
+    """HH:MM in the system's local time for that instant (DST-correct); with the date when it is not today."""
+    if dt is None:
+        return "—"
+    loc = dt.astimezone()
+    return loc.strftime("%H:%M") if loc.date() == now_.astimezone().date() else loc.strftime("%d.%m %H:%M")
+
+
+def fmt_minutes(minutes: float) -> str:
+    m = max(0, int(minutes))
+    return f"{m} мин" if m < 60 else f"{m // 60} ч {m % 60} мин"
+
+
+def fmt_age(dt: datetime | None, now_: datetime) -> str:
+    """"N мин назад (HH:MM)" / "N ч M мин назад (HH:MM)"; "нет данных" without a time."""
+    if dt is None:
+        return NO_DATA
+    minutes = (now_ - dt).total_seconds() / 60
+    return f"{fmt_minutes(minutes)} назад ({local_hm(dt, now_)})"
+
+
+def health_level(minutes: float | None, cfg: Config) -> tuple[str, str]:
+    """(level, indicator) by silence: green up to agent_quiet_minutes (never above stall_minutes), yellow up to
+    stall_minutes, red beyond — the same strict > stall_minutes the executor stall-kill uses. The indicator holds no
+    durations: the age column says how long ago, so a line never repeats it."""
+    if minutes is None:
+        return "nodata", "⚪ " + NO_DATA
+    stall = float(cfg.limits["stall_minutes"])
+    quiet = min(float(cfg.limits["agent_quiet_minutes"]), stall)
+    if minutes <= quiet:
+        return "green", "🟢 активен"
+    if minutes <= stall:
+        return "yellow", "🟡 тихо"
+    return "red", "🔴 молчит"
+
+
+def pid_present(pid: int, expect: str = "") -> bool:
+    """Like alive() but never reaps: a finished child stays a zombie (and keeps its pid) until reap() records the
+    run, so a display check can not free a pid that a later stall-kill might hit after reuse. Zombie -> False."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        out = subprocess.run(["ps", "-o", "stat=,command=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return True  # cannot tell: the process exists
+    if not out:
+        return False
+    stat, _, cmd = out.partition(" ")
+    if stat.startswith("Z"):
+        return False
+    return not (expect and cmd and expect not in cmd)
+
+
+def _bucket(minutes: float | None) -> int:
+    """Coarse age bucket for note digests: changes at 5, 15, 30, 60 min, then hourly."""
+    if minutes is None:
+        return -1
+    for i, edge in enumerate((5, 15, 30, 60)):
+        if minutes < edge:
+            return i
+    return 4 + int(minutes // 60)
+
+
+def _run_row(cfg: Config, run_id: str, r: dict, task: dict | None, now_: datetime) -> dict:
+    run_dir = Path(r["dir"])
+    log = parse_exec_log(run_dir / "stdout.log")
+    last, minutes, hard = run_signals(r, task, now_)
+    if log["event_at"] and log["event_at"] > last:
+        last = log["event_at"]
+        minutes = (now_ - last).total_seconds() / 60
+    try:
+        pid_ok = pid_present(int(r["pid"]), r.get("expect", ""))
+    except (KeyError, TypeError, ValueError):
+        pid_ok = False
+    level, indicator = health_level(minutes, cfg)
+    over = False
+    if not pid_ok:
+        level, indicator = "dead", "⚫ снят технологом" if r.get("kill_requested") else "⚫ процесс не найден"
+    elif hard > float(cfg.limits["max_minutes"]):  # assess() removes any role past max_minutes
+        level, indicator, over = "red", f"🔴 дольше лимита {fmt_minutes(hard)}", True
+    if r.get("kill_requested") and pid_ok:
+        indicator += " · снимается"
+    return {"kind": "run", "id": run_id, "name": r.get("role", "?"), "role": r.get("role", "?"),
+            "task_id": r.get("task_id") or "", "account": os.path.basename(str(r.get("account") or "")) or "—",
+            "started_at": r.get("started_at"), "last_activity": iso(last), "age_minutes": round(minutes, 1),
+            "age": fmt_age(last, now_), "level": level, "indicator": indicator, "pid": r.get("pid"), "alive": pid_ok,
+            "over_limit": over, "last_message": log["message"] or NO_DATA, "bucket": _bucket(minutes)}
+
+
+def finished_status(r: dict) -> tuple[str, str]:
+    """(mark, words) for a finished run, from what reap()/kill recorded — never a ✓ for a killed or empty run."""
+    effect = str(r.get("effect") or "")
+    if r.get("status") == "killed":
+        return "✗", "снят технологом" if r.get("kill_requested") else f"остановлен ({r.get('why') or 'вручную'})"
+    if r.get("quota"):
+        return "⚠", "упёрся в лимит аккаунта"
+    if "не закрыта" in effect or "ничего не записано" in effect:
+        return "⚠", "завершился, не закрыв карточку"
+    if "аудит не записан" in effect:
+        return "⚠", "завершился без аудита"
+    if r.get("status") != "exited":
+        return "⚪", f"статус {r.get('status') or NO_DATA}"
+    return "✓", "завершён"
+
+
+def _finished_row(run_id: str, r: dict, now_: datetime) -> dict:
+    ended, started = parse_ts(r.get("ended_at")), parse_ts(r.get("started_at"))
+    outcome = ""
+    try:
+        for line in (Path(r["dir"]) / "last.md").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.strip():
+                outcome = line.strip().lstrip("#").strip()
+                break
+    except (OSError, KeyError, TypeError):
+        pass
+    mark, words = finished_status(r)
+    reason = r.get("kill_requested") if r.get("status") == "killed" else ""
+    outcome = tidy_message("; ".join(x for x in (reason, outcome or r.get("verdict") or r.get("effect") or r.get("why")) if x) or NO_DATA)
+    duration = (ended - started).total_seconds() / 60 if ended and started else None
+    return {"kind": "finished", "id": run_id, "name": r.get("role", "?"), "role": r.get("role", "?"),
+            "task_id": r.get("task_id") or "", "account": os.path.basename(str(r.get("account") or "")) or "—",
+            "status": r.get("status"), "mark": mark, "status_text": words, "finished_at": r.get("ended_at"),
+            "finished": local_hm(ended, now_), "duration_minutes": round(duration, 1) if duration is not None else None,
+            "duration": fmt_minutes(duration) if duration is not None else NO_DATA, "outcome": outcome}
+
+
+def _watch_row(cfg: Config, w: dict, now_: datetime) -> dict:
+    row = {"kind": "watch", "id": w["codex_session"], "name": w["name"], "role": "сеанс", "task_id": "",
+           "account": "—", "last_activity": None, "age_minutes": None, "age": NO_DATA, "level": "dead",
+           "indicator": "⚫ сеанс не найден", "last_message": NO_DATA, "waiting_for": NO_DATA, "bucket": -1}
+    path = find_rollout(cfg, w["codex_session"])
+    if not path:
+        return row
+    row["account"] = path.parents[4].name  # <home>/sessions/YYYY/MM/DD/rollout-*.jsonl
+    facts = parse_rollout(path)
+    last = facts["last_at"]
+    minutes = (now_ - last).total_seconds() / 60 if last else None
+    level, indicator = health_level(minutes, cfg)
+    if facts["state"] == "waiting":
+        level, indicator, waiting = "waiting", f"⏸ ждёт вас с {local_hm(facts['since'], now_)}", "ждёт человека"
+        row["since"] = iso(facts["since"]) if facts["since"] else None
+    elif facts["state"] == "working":
+        waiting = "работает"
+    else:
+        waiting = NO_DATA
+    row.update({"last_activity": iso(last) if last else None, "age_minutes": round(minutes, 1) if minutes is not None else None,
+                "age": fmt_age(last, now_), "level": level, "indicator": indicator,
+                "last_message": facts["message"] or NO_DATA, "waiting_for": waiting, "bucket": _bucket(minutes)})
+    return row
+
+
+def _technologist_row(cfg: Config, state: State, now_: datetime, heartbeat: datetime | None) -> dict:
+    last = heartbeat or parse_ts((state.data.get("last_tick") or {}).get("at"))
+    minutes = (now_ - last).total_seconds() / 60 if last else None
+    level, indicator = health_level(None if minutes is None else max(0.0, minutes - float(cfg.poll_seconds) / 60), cfg)
+    return {"kind": "technologist", "id": "technologist", "name": "технолог", "role": "технолог", "task_id": "",
+            "account": "—", "last_activity": iso(last) if last else None,
+            "age_minutes": round(minutes, 1) if minutes is not None else None, "age": fmt_age(last, now_),
+            "level": level, "indicator": indicator, "bucket": _bucket(minutes),
+            "last_message": "последний такт" if last else "тактов ещё не было (технолог не запускался)"}
+
+
+def _error_row(kind: str, key: str, r: Any, error: Exception) -> dict:
+    return {"kind": kind, "id": key, "name": (r.get("role") if isinstance(r, dict) else None) or "?", "role": "?",
+            "task_id": (r.get("task_id") if isinstance(r, dict) else None) or "", "account": "—", "last_activity": None,
+            "age_minutes": None, "age": NO_DATA, "level": "nodata", "indicator": "⚪ " + NO_DATA,
+            "last_message": one_line(f"{NO_DATA}: {type(error).__name__}"), "bucket": -1, "outcome": NO_DATA,
+            "finished": "—", "duration": NO_DATA, "mark": "⚪", "status_text": NO_DATA}
+
+
+def agent_health(cfg: Config, state: State, now_: datetime | None = None, tasks: list | None = None,
+                 heartbeat: datetime | None = None) -> list[dict]:
+    """One row per agent: the technologist, running runs, watched interactive sessions, runs finished within
+    limits.agents_recent_hours. ``tasks`` (board cards) lets run activity include card writes, as the stall-kill
+    rule does; ``heartbeat`` is the technologist's current tick. Odd records become visible "нет данных" rows."""
+    now_ = now_ or now()
+    by_id = {t.get("id"): t for t in tasks or [] if isinstance(t, dict)}
+    rows = [_technologist_row(cfg, state, now_, heartbeat)]
+    recent = now_ - timedelta(hours=float(cfg.limits["agents_recent_hours"]))
+    live, finished = [], []
+    for run_id, r in (state.data.get("runs") or {}).items():
+        try:
+            if r.get("status") == "running":
+                live.append(_run_row(cfg, run_id, r, by_id.get(r.get("task_id")), now_))
+            else:
+                ended = parse_ts(r.get("ended_at"))
+                if ended and ended >= recent:
+                    finished.append(_finished_row(run_id, r, now_))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            (live if isinstance(r, dict) and r.get("status") == "running" else finished).append(_error_row("run", run_id, r, error))
+    watched = []
+    for w in (cfg.raw.get("agents") or {}).get("watch", []):
+        try:
+            watched.append(_watch_row(cfg, w, now_))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            watched.append({**_error_row("watch", w["codex_session"], {}, error), "name": w["name"], "waiting_for": NO_DATA})
+    live += watched  # runs and sessions in one urgency order: a session waiting for its owner is never last
+    live.sort(key=lambda x: (LEVEL_ORDER.get(x["level"], 9), -(x.get("age_minutes") or 0), x.get("role", ""), x.get("task_id", "")))
+    finished.sort(key=lambda x: x.get("finished_at") or "", reverse=True)
+    return rows + live + finished
+
+
+def health_line(row: dict) -> str:
+    """One display line: "🟢 активен · executor · task · 3 мин назад (14:31): сообщение"."""
+    if row["kind"] == "finished":
+        head = f"{row.get('mark', '✓')} {row['role']} · {row['task_id'] or '—'} · {row.get('status_text', 'завершён')} {row['finished']} за {row['duration']}"
+        return f"{head}: {row['outcome']}"
+    who = row["name"] if row["kind"] != "run" else row["role"]
+    parts = [row["indicator"], who] + ([row["task_id"]] if row.get("task_id") else []) + [row["age"]]
+    line = " · ".join(parts)
+    if row["kind"] == "watch" and row.get("waiting_for") not in (None, NO_DATA) and row["level"] != "waiting":
+        line += f" · {row['waiting_for']}"
+    return f"{line}: {row['last_message']}"
+
+
+def _who(row: dict) -> str:
+    return row["name"] if row["kind"] != "run" else f"{row['role']} {row['task_id']}".strip()
+
+
+def note_label(row: dict, now_: datetime) -> str:
+    """The indicator with absolute times only ("🔴 молчит с 13:50"): a throttled journal note never shows a
+    relative age that goes stale between rewrites. Live "N мин назад" stays in agents.md, status and agents."""
+    hm = local_hm(parse_ts(row.get("last_activity")), now_)
+    level, ind = row["level"], row["indicator"]
+    tail = " · снимается" if ind.endswith(" · снимается") else ""
+    if level == "waiting":
+        return ind
+    if row.get("over_limit"):
+        return f"🔴 дольше лимита, запущен в {local_hm(parse_ts(row.get('started_at')), now_)}{tail}"
+    if level in {"yellow", "red"}:
+        return f"{ind.removesuffix(tail)} с {hm}{tail}"
+    if level == "nodata" or hm == "—":
+        return ind
+    return f"{ind.removesuffix(tail)}, активность {hm}{tail}" if level == "dead" else f"{ind.removesuffix(tail)} в {hm}{tail}"
+
+
+def health_counts(rows: list[dict]) -> dict:
+    counts = {k: 0 for k in LEVEL_ORDER}
+    for r in rows:
+        if r["kind"] in {"run", "watch"}:
+            counts[r["level"]] = counts.get(r["level"], 0) + 1
+    return counts
+
+
+def health_worst(rows: list[dict], now_: datetime | None = None) -> str:
+    """Who needs the owner, then the most urgent technical problem; absolute times only (a note field)."""
+    now_ = now_ or now()
+    waiting = [r for r in rows if r["kind"] == "watch" and r["level"] == "waiting"]
+    tech = [r for r in rows if r["kind"] in {"run", "watch", "technologist"} and r["level"] in {"dead", "red", "yellow", "nodata"}]
+    parts = []
+    if waiting:
+        names = [f"{r['name']} с {local_hm(parse_ts(r.get('since') or r.get('last_activity')), now_)}" for r in waiting[:4]]
+        parts.append("Ждёт вашего ответа: " + ", ".join(names) + (f" и ещё {len(waiting) - 4}" if len(waiting) > 4 else ""))
+    if tech:
+        worst = min(tech, key=lambda r: (LEVEL_ORDER[r["level"]], -(r.get("age_minutes") or 0)))
+        parts.append(f"{_who(worst)}: {note_label(worst, now_)}")
+    return "; ".join(parts) + "." if parts else "Все агенты на связи."
+
+
+def health_markdown(rows: list[dict], cfg: Config, now_: datetime) -> str:
+    def cell(x: Any) -> str:
+        return str(x if x not in (None, "") else "—").replace("|", "\\|")
+    quiet = fmt_minutes(min(float(cfg.limits["agent_quiet_minutes"]), float(cfg.limits["stall_minutes"])))
+    out = [f"# Агенты · {local_hm(now_, now_)}\n",
+           f"Пороги: 🟢 активен — тишина до {quiet}; 🟡 тихо — до {fmt_minutes(float(cfg.limits['stall_minutes']))}; "
+           f"🔴 молчит — дольше (исполнителя технолог снимает, пробы и сеансы только отмечаются); "
+           f"🔴 дольше лимита — запуск дольше {fmt_minutes(float(cfg.limits['max_minutes']))}, снимается любой; "
+           "· снимается — остановка уже идёт; ⏸ ждёт вашего ответа; ⚫ процесс или сеанс не найден; ⚪ нет данных.\n",
+           "| Индикатор | Агент | Задача | Аккаунт | Последняя активность | Последнее сообщение |", "|---|---|---|---|---|---|"]
+    for r in rows:
+        if r["kind"] == "finished":
+            continue
+        who = r["role"] if r["kind"] == "run" else r["name"]
+        extra = r["kind"] == "watch" and r.get("waiting_for") not in (None, NO_DATA) and r["level"] != "waiting"
+        msg = r["last_message"] + (f" ({r['waiting_for']})" if extra else "")
+        out.append("| " + " | ".join(cell(x) for x in (r["indicator"], who, r.get("task_id"), r["account"], r["age"], msg)) + " |")
+    done = [r for r in rows if r["kind"] == "finished"]
+    out += [f"\n## Завершены за {cfg.limits['agents_recent_hours']} ч · {len(done)}\n"]
+    if done:
+        out += ["| Статус | Агент | Задача | Завершён | Длительность | Итог |", "|---|---|---|---|---|---|"]
+        out += ["| " + " | ".join(cell(x) for x in (f"{r.get('mark', '✓')} {r.get('status_text', 'завершён')}", r["role"], r["task_id"],
+                                                     r["finished"], r["duration"], r["outcome"])) + " |" for r in done]
+    else:
+        out.append("- нет")
+    return "\n".join(out) + "\n"
+
+
+def agents_note(rows: list[dict], now_: datetime | None = None) -> tuple[dict, str]:
+    """Journal note lean-agents (fields) and its digest. Lines carry absolute times only, so a throttled note is
+    never stale; the message clip shrinks with the number of agents so as many whole lines as possible fit in 500."""
+    now_ = now_ or now()
+    c = health_counts(rows)
+    title = f"Агенты · 🟢 {c['green']} 🟡 {c['yellow']} 🔴 {c['red']}" + (f" ⏸ {c['waiting']}" if c["waiting"] else "") \
+        + (f" ⚫ {c['dead']}" if c["dead"] else "") + (f" ⚪ {c['nodata']}" if c["nodata"] else "")
+    live = [r for r in rows if r["kind"] in {"run", "watch"}]  # already in urgency order, waiting first
+    heads = [" · ".join([note_label(r, now_), r["role"] if r["kind"] == "run" else r["name"]] + ([r["task_id"]] if r.get("task_id") else []))
+             for r in live]
+
+    def build(limit: int) -> list[str]:
+        lines, used = [], 0
+        for i, head in enumerate(heads):  # whole lines; the overflow is counted, never cut mid-line
+            line = f"{head}: {clip(live[i]['last_message'], limit)}"
+            reserve = len(f"\n… ещё {len(heads) - i - 1}") if i < len(heads) - 1 else 0
+            if used + len(line) + reserve > 500:
+                return lines + [f"… ещё {len(heads) - i}"]
+            lines.append(line)
+            used += len(line) + 1
+        return lines
+    body_lines = []
+    for limit in (MESSAGE_CHARS, 110, 80, 60, 40):
+        body_lines = build(limit)
+        if not body_lines or not body_lines[-1].startswith("… ещё "):
+            break
+    body = clip("\n".join(body_lines) or "Живых запусков и наблюдаемых сеансов нет.", 500)
+    done = [r for r in rows if r["kind"] == "finished"]
+    result = clip("; ".join(clip(health_line(r)[2:], 150) for r in done[:5]) or "Завершённых запусков за окно нет.", 600)
+    fields = {"title": title, "timing": iso()[:16], "body": body, "result": result, "next": clip(health_worst(rows, now_), 320),
+              "evidence": ["outputs/lean/agents.md"]}
+
+    def activity_step(r: dict) -> Any:  # live rows: last activity to 5 min, so a busy agent's note does not go stale
+        at = parse_ts(r.get("last_activity")) if r["kind"] in {"run", "watch"} else None
+        return int(at.timestamp() // 300) if at else None
+    digest = sha(json.dumps([[r["kind"], r["id"], r.get("level"), r.get("indicator"), activity_step(r), r.get("last_message"),
+                              r.get("waiting_for"), r.get("since"), r.get("outcome"), r.get("status_text")]
+                             for r in rows if r["kind"] != "technologist"], ensure_ascii=False))
+    return fields, digest
+
+
+def write_agents(cfg: Config, state: State, board: Any, rows: list[dict], now_: datetime) -> None:
+    """outputs/lean/agents.md every tick; the lean-agents note throttled by limits.agents_note_minutes."""
+    cfg.outputs_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.outputs_dir / "agents.md").write_text(health_markdown(rows, cfg, now_), encoding="utf-8")
+    if not cfg.enforced("notes"):
+        return
+    fields, digest = agents_note(rows, now_)
+    upsert_note(state, board, "lean-agents", fields, float(cfg.limits["agents_note_minutes"]), digest)
+
+
+def upsert_note(state: State, board: Any, nid: str, fields: dict, minutes: float, digest: str | None = None) -> bool:
+    """Write a journal note at most once per ``minutes``; an unchanged digest only every 6 hours. True if written."""
+    if digest is None:
+        digest = sha(json.dumps({k: v for k, v in fields.items() if k != "timing"}, ensure_ascii=False, sort_keys=True))
+    prev = state.data["notes"].get(nid, {})
+    last = parse_ts(prev.get("at"))
+    if last and (now() - last) < timedelta(minutes=minutes):
+        return False  # at most one write per note per throttle window, changed or not
+    if prev.get("digest") == digest and last and (now() - last) < timedelta(hours=6):
+        return False  # unchanged: refresh the timestamp only every 6 hours
+    try:
+        board.upsert("journal", nid, fields)
+        state.data["notes"][nid] = {"digest": digest, "at": iso()}
+        return True
+    except LeanError as error:
+        state.event("error", what=f"note-{nid}", error=str(error))
+        return False
+
+
 def reap(cfg: Config, state: State, board: Board, data: dict) -> None:
     """Record finished runs, verify their board effect, cool down exhausted accounts."""
     for run_id, r in list(state.data["runs"].items()):
@@ -1492,18 +2106,7 @@ def write_notes(cfg: Config, state: State, board: Board, a: Assessment, done: li
                       "evidence": ["outputs/lean/asks.md"]},
     }
     for nid, fields in notes.items():
-        digest = sha(json.dumps({k: v for k, v in fields.items() if k != "timing"}, ensure_ascii=False, sort_keys=True))
-        prev = state.data["notes"].get(nid, {})
-        last = parse_ts(prev.get("at"))
-        if last and (now() - last) < timedelta(minutes=float(cfg.limits["note_minutes"])):
-            continue  # at most one write per note per note_minutes, changed or not
-        if prev.get("digest") == digest and last and (now() - last) < timedelta(hours=6):
-            continue  # unchanged: refresh the timestamp only every 6 hours
-        try:
-            board.upsert("journal", nid, fields)
-            state.data["notes"][nid] = {"digest": digest, "at": iso()}
-        except LeanError as error:
-            state.event("error", what=f"note-{nid}", error=str(error))
+        upsert_note(state, board, nid, fields, float(cfg.limits["note_minutes"]))
 
 
 # ───────────────────────────── loop ──────────────────────────────────
@@ -1515,7 +2118,12 @@ def tick(cfg: Config, state: State, board: Board) -> Assessment:
     done = apply(cfg, state, board, data, a)
     publish_news(cfg, state, board, data)
     write_notes(cfg, state, board, a, done)
-    state.data["last_tick"] = {"at": iso(), "revision": data.get("revision"), "metrics": a.metrics,
+    beat = now()
+    try:  # the health board is a display: an odd run record or file must not stop the line
+        write_agents(cfg, state, board, agent_health(cfg, state, beat, a.tasks, heartbeat=beat), beat)
+    except Exception as error:  # noqa: BLE001
+        state.event("error", what="agents", error=f"{type(error).__name__}: {error}")
+    state.data["last_tick"] = {"at": iso(beat), "revision": data.get("revision"), "metrics": a.metrics,
                                "violations": a.violations, "actions": done}
     state.save()
     return a
@@ -1672,6 +2280,7 @@ def status(cfg: Config, as_json: bool) -> int:
                             "config": str(cfg.path), "state_dir": str(cfg.state_dir)}
     domain = f"gui/{os.getuid()}"
     info["agents"] = {p.stem: launchctl("print", f"{domain}/{p.stem}").returncode == 0 for p in plist_paths(cfg).values()} if shutil.which("launchctl") else {}
+    data: dict = {}
     try:
         data = board.read()
         a = assess(data, cfg, state)
@@ -1684,11 +2293,13 @@ def status(cfg: Config, as_json: bool) -> int:
     info["runs"] = {k: {kk: v[kk] for kk in ("role", "task_id", "status", "started_at") if kk in v}
                     for k, v in state.data["runs"].items() if v.get("status") == "running"}
     info["last_tick"] = state.data.get("last_tick", {}).get("at")
+    rows = agent_health(cfg, state, now(), visible_tasks(data, cfg))
+    info["agent_health"] = rows
     if as_json:
         print(json.dumps(info, ensure_ascii=False, indent=1))
         return 0
     print(f"Проект: {info['project']}\nДоска: {info['board']} ({info['adapter']}) · режим: {'исполнение' if cfg.enforce else 'наблюдение'}")
-    print("Агенты: " + ", ".join(f"{k}={'работает' if v else 'нет'}" for k, v in info["agents"].items()))
+    print("Службы (LaunchAgent): " + (", ".join(f"{k}={'работает' if v else 'нет'}" for k, v in info["agents"].items()) or "нет данных"))
     if "metrics" in info:
         m = info["metrics"]
         print(f"В работе {m['in_progress']}/{cfg.limits['in_progress']} · проверка {m['ready']}/{cfg.limits['ready']} · очередь {m['queue']} · удержание {m['holds']} (ждут людей {m['holds_external']}, на себя {m['self_holds']}) · отложено {m['deferred']}")
@@ -1700,8 +2311,26 @@ def status(cfg: Config, as_json: bool) -> int:
             print("  ? " + q)
     else:
         print("Доска: " + info.get("board_error", ""))
-    if info["runs"]:
-        print("Запуски: " + json.dumps(info["runs"], ensure_ascii=False))
+    print("Агенты:")
+    for row in rows:
+        print("  " + health_line(row))
+    return 0
+
+
+def agents_cmd(cfg: Config, as_json: bool) -> int:
+    """Print the agent health table (the same rows as outputs/lean/agents.md and the lean-agents note)."""
+    state = State(cfg.state_dir)
+    tasks = None
+    try:
+        tasks = visible_tasks(Board(cfg.url, cfg.actor).read(), cfg)
+    except LeanError:
+        pass  # the board is optional here: card writes only sharpen run activity
+    now_ = now()
+    rows = agent_health(cfg, state, now_, tasks)
+    if as_json:
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+    else:
+        print(health_markdown(rows, cfg, now_), end="")
     return 0
 
 
@@ -1750,6 +2379,9 @@ max_minutes = 180
 executor_retries = 1
 idle_minutes = 60                # линия стоит дольше этого (ничего в работе, проверке и очереди) — АНДОН в lean-status
 escalate_hours = 24              # вопросы людям, просроченные дольше этого, — одно сводное нарушение
+agent_quiet_minutes = 5          # агент без активности дольше этого — 🟡 «тихо»; дольше stall_minutes — 🔴 «молчит»
+agents_note_minutes = 2          # заметка lean-agents обновляется не чаще этого
+agents_recent_hours = 6          # завершённые запуски за это окно видны в lean-agents
 
 [executors]
 kind = "codex"                   # codex | claude | custom
@@ -1778,6 +2410,10 @@ path = ""                        # одна страница стандарта 
 
 [authorizations]
 rules = []                       # постоянные решения владельца, попадают в каждый бриф
+
+# [[agents.watch]]               # интерактивные сеансы Codex, чьё здоровье показывать в lean-agents и outputs/lean/agents.md
+# name = "Ведущий сеанс"         # как подписать строку
+# codex_session = "00000000-0000-0000-0000-000000000000"  # UUID сеанса: хвост имени rollout-*-<UUID>.jsonl в ~/.codex*/sessions
 
 # [people]                       # люди-адресаты вопросов: имя = [псевдонимы]; вопрос, где человек назван любым из имён
 #                                # (целым словом, без учёта регистра), попадает в его раздел asks.md, а с несколькими людьми — к каждому
@@ -1877,6 +2513,8 @@ def main(argv=None) -> int:
     p.add_argument("run_id", nargs="?", help="run id from status; omit to stop all own runs")
     p = sub.add_parser("status")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("agents")
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("run")
     p.add_argument("--once", action="store_true")
     p = sub.add_parser("task")
@@ -1905,6 +2543,8 @@ def main(argv=None) -> int:
             return 0
         if args.cmd == "status":
             return status(cfg, args.json)
+        if args.cmd == "agents":
+            return agents_cmd(cfg, args.json)
         if args.cmd == "run":
             return run_loop(cfg, args.once)
         if args.cmd == "task":

@@ -320,7 +320,7 @@ def test_observe_mode_changes_nothing_but_notes(h: Harness):
     assert all(a.startswith("наблюдение · ") for a in out["actions"]), out
     assert h.task("obs")["status"] == "open"
     assert h.task("obs-hold")["status"] == "hold"
-    assert {e["id"] for e in h.entries()} == {"lean-status", "lean-asks"}
+    assert {e["id"] for e in h.entries()} == {"lean-status", "lean-asks", "lean-agents"}
     assert not h.fake_log.exists()
 
 
@@ -1012,3 +1012,413 @@ def test_people_form_that_names_the_executor_is_refused(tmp_path, board, people)
     with pytest.raises(Exception) as info:
         _offline(tmp_path, extra_toml="[people]\n" + people, extra_board=board)
     assert type(info.value).__name__ == "LeanError" and info.value.code == 2 and "имени исполнителя" in str(info.value)
+
+
+# ───────────── agent health: indicator, last message, its age ─────────────
+
+EXEC_LOG = "\n".join([
+    '{"type":"thread.started","thread_id":"t-1"}',
+    '{"type":"turn.started"}',
+    '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Сначала сверю критерий карточки."}}',
+    '{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc \\"ls\\"","status":"in_progress"}}',
+    'not json at all',
+    '{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc \\"ls\\"","exit_code":0}}',
+    '{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Карточка переведена\\n   в ready, версия v7."}}',
+    '{"type":"item.started","item":{"id":"item_3","type":"command_execution","command":"pytest -q tests/smoke"}}',
+    '{"type":"item.completed","item":{"id":"item_4","type":"agent_mess',
+]) + "\n"
+
+
+def _run(mod, cfg, state, tmp_path, name="executor-c1-1", role="executor", minutes_quiet=1.0, started_ago=10.0,
+         pid=None, log=EXEC_LOG, task_id="c1"):
+    run_dir = tmp_path / "runs" / name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    out = run_dir / "stdout.log"
+    if log is not None:
+        out.write_text(log, encoding="utf-8")
+        t = time.time() - minutes_quiet * 60
+        os.utime(out, (t, t))
+    state.data["runs"][name] = {"role": role, "task_id": task_id, "pid": pid or os.getpid(), "account": str(tmp_path / "acct-a"),
+                                "started_at": (mod.now() - mod.timedelta(minutes=started_ago)).isoformat(timespec="seconds"),
+                                "status": "running", "dir": str(run_dir), "expect": ""}
+    return name
+
+
+def _row(rows, rid):
+    return next(r for r in rows if r["id"] == rid)
+
+
+def test_exec_log_last_agent_message_wins_and_garbage_is_tolerated(tmp_path):
+    mod = _load_module()
+    p = tmp_path / "stdout.log"
+    p.write_text(EXEC_LOG, encoding="utf-8")
+    facts = mod.parse_exec_log(p)
+    assert facts["message"] == "Карточка переведена в ready, версия v7."
+    assert facts["bad"] == 2 and facts["events"] == 7
+    p.write_text('{"type":"turn.started"}\n{"type":"item.started","item":{"type":"command_execution","command":"make  test"}}\n', encoding="utf-8")
+    assert mod.parse_exec_log(p)["message"] == "команда: make test"
+    p.write_text('{"type":"item.completed","item":{"type":"agent_message","text":"' + "ы" * 400 + '"}}\n', encoding="utf-8")
+    msg = mod.parse_exec_log(p)["message"]
+    assert len(msg) == 160 and msg.endswith("…") and "\n" not in msg
+    assert mod.parse_exec_log(tmp_path / "missing.log") == {"message": "", "event_at": None, "events": 0, "bad": 0}
+    p.write_bytes(b"\xff\xfe broken \x00\n")
+    assert mod.parse_exec_log(p)["message"].startswith("вывод: ")  # a plain-text worker: its own last line, not invented
+
+
+@pytest.mark.parametrize("quiet,level,prefix", [(1, "green", "🟢 активен"), (20, "yellow", "🟡 тихо"),
+                                                (50, "red", "🔴 молчит")])
+def test_health_colour_thresholds(tmp_path, quiet, level, prefix):
+    mod, cfg, state = _offline(tmp_path, "stall_minutes = 45")
+    rid = _run(mod, cfg, state, tmp_path, minutes_quiet=quiet, started_ago=quiet + 5)
+    row = _row(mod.agent_health(cfg, state, mod.now()), rid)
+    assert row["level"] == level and row["indicator"].startswith(prefix), row
+    assert row["last_message"] == "Карточка переведена в ready, версия v7."
+    assert row["account"] == "acct-a" and row["task_id"] == "c1" and row["alive"]
+    assert row["age"].startswith(f"{quiet} мин назад (") and mod.local_hm(mod.parse_ts(row["last_activity"]), mod.now()) in row["age"]
+    line = mod.health_line(row)
+    assert line.startswith(f"{prefix} · executor · c1 · {quiet} мин назад (") and line.endswith(": Карточка переведена в ready, версия v7.")
+    assert line.count(f"{quiet} мин") == 1  # the age is said once, in the age column
+
+
+def test_health_red_is_exactly_the_stall_kill(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "stall_minutes = 45")
+    task = {"id": "c1", "version": 1, "status": "in_progress", "title": "Т", "criterion": "к",
+            "updated_at": (mod.now() - mod.timedelta(minutes=60)).isoformat(timespec="seconds")}
+    for quiet in (44, 46):
+        state.data["runs"].clear()
+        rid = _run(mod, cfg, state, tmp_path, minutes_quiet=quiet, started_ago=90)
+        a = mod.assess({"tasks": [task], "entries": []}, cfg, state)
+        killed = any(x["type"] == "kill" and x["run_id"] == rid for x in a.actions)
+        red = _row(mod.agent_health(cfg, state, mod.now(), [task]), rid)["level"] == "red"
+        assert killed == red == (quiet > 45), (quiet, killed, red)
+    # A fresh card write keeps both the kill rule and the indicator calm.
+    task["updated_at"] = mod.iso()
+    assert _row(mod.agent_health(cfg, state, mod.now(), [task]), rid)["level"] == "green"
+    # Quiet above stall is clamped: never a yellow band that the kill rule skips.
+    mod2, cfg2, state2 = _offline(tmp_path / "b", "stall_minutes = 3\nagent_quiet_minutes = 5")
+    rid2 = _run(mod2, cfg2, state2, tmp_path / "b", minutes_quiet=4, started_ago=10)
+    assert _row(mod2.agent_health(cfg2, state2, mod2.now()), rid2)["level"] == "red"
+
+
+def test_health_dead_pid_and_unreadable_run(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    rid = _run(mod, cfg, state, tmp_path, pid=proc.pid, minutes_quiet=1)
+    state.data["runs"]["odd"] = {"status": "running", "role": "executor", "task_id": "c2", "pid": "x"}  # no dir
+    state.data["runs"]["nolog"] = {"status": "running", "role": "probe-ui", "task_id": "c3", "pid": os.getpid(),
+                                   "started_at": mod.iso(), "dir": str(tmp_path / "absent")}
+    rows = mod.agent_health(cfg, state, mod.now())
+    assert _row(rows, rid)["indicator"] == "⚫ процесс не найден" and _row(rows, rid)["level"] == "dead"
+    assert _row(rows, "odd")["indicator"] == "⚪ нет данных" and _row(rows, "odd")["last_message"].startswith("нет данных")
+    assert _row(rows, "nolog")["last_message"] == "нет данных"  # started just now, nothing logged: no invented message
+    assert mod.health_worst(rows).startswith("executor c1: ⚫ процесс не найден")
+
+
+def test_finished_runs_in_window(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "agents_recent_hours = 2")
+    for name, ended_h, last in (("executor-a-1", 1, "# Карточка a переведена в ready\nдальше"), ("executor-b-1", 3, "старое")):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "last.md").write_text(last, encoding="utf-8")
+        state.data["runs"][name] = {"role": "executor", "task_id": name.split("-")[1], "status": "exited", "dir": str(d),
+                                    "started_at": (mod.now() - mod.timedelta(hours=ended_h, minutes=25)).isoformat(timespec="seconds"),
+                                    "ended_at": (mod.now() - mod.timedelta(hours=ended_h)).isoformat(timespec="seconds")}
+    state.data["runs"]["probe-ui-c-1"] = {"role": "probe-ui", "task_id": "c", "status": "killed", "dir": str(tmp_path / "none"),
+                                          "effect": "аудит не записан", "started_at": mod.iso(), "ended_at": mod.iso()}
+    rows = [r for r in mod.agent_health(cfg, state, mod.now()) if r["kind"] == "finished"]
+    assert {r["id"] for r in rows} == {"executor-a-1", "probe-ui-c-1"}
+    a = _row(rows, "executor-a-1")
+    assert a["outcome"] == "Карточка a переведена в ready" and a["duration"] == "25 мин"
+    assert _row(rows, "probe-ui-c-1")["outcome"] == "аудит не записан"
+
+
+SESSION = "0a1b2c3d-0000-7000-8000-00000000abcd"
+
+
+def _rollout(home: Path, events: list, session=SESSION) -> Path:
+    d = home / ".codex-9" / "sessions" / "2026" / "11" / "27"
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / f"rollout-2026-11-27T10-00-00-{session}.jsonl"
+    p.write_text("\n".join(events) + "\n", encoding="utf-8")
+    return p
+
+
+def _ev(mod, minutes_ago, typ, payload):
+    ts = (mod.now() - mod.timedelta(minutes=minutes_ago)).astimezone(mod.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    return json.dumps({"timestamp": ts, "type": typ, "payload": payload}, ensure_ascii=False)
+
+
+def _watch_cfg(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    mod, cfg, state = _offline(tmp_path, "stall_minutes = 45", extra_toml=f"""
+[[agents.watch]]
+name = "Ведущий"
+codex_session = "{SESSION.upper()}"
+[[agents.watch]]
+name = "Пропавший"
+codex_session = "ffffffff-0000-7000-8000-000000000000"
+""")
+    return mod, cfg, state, home
+
+
+def test_watched_session_working_vs_waiting_for_human(tmp_path, monkeypatch):
+    mod, cfg, state, home = _watch_cfg(tmp_path, monkeypatch)
+    base = [_ev(mod, 200, "session_meta", {"id": SESSION}), _ev(mod, 190, "event_msg", {"type": "task_started"}),
+            _ev(mod, 185, "response_item", {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Промежуточно"}]}),
+            _ev(mod, 180, "event_msg", {"type": "task_complete", "last_agent_message": "Готово, жду решения."}), "{broken"]
+    # Working: a turn started after the last completion; colour by activity.
+    _rollout(home, base + [_ev(mod, 2, "event_msg", {"type": "task_started"}),
+                           _ev(mod, 1, "response_item", {"type": "reasoning", "summary": []})])
+    rows = mod.agent_health(cfg, state, mod.now())
+    w = next(r for r in rows if r["name"] == "Ведущий")
+    assert w["waiting_for"] == "работает" and w["level"] == "green" and w["account"] == ".codex-9"
+    assert w["last_message"] == "Готово, жду решения." and w["age"].startswith("1 мин назад")
+    gone = next(r for r in rows if r["name"] == "Пропавший")
+    assert gone["indicator"] == "⚫ сеанс не найден" and gone["last_message"] == "нет данных"
+    # Waiting: three hours since the completed turn is not "asleep", it waits for its owner.
+    _rollout(home, base)
+    w = next(r for r in mod.agent_health(cfg, state, mod.now()) if r["name"] == "Ведущий")
+    since = mod.local_hm(mod.now() - mod.timedelta(minutes=180), mod.now())
+    assert w["level"] == "waiting" and w["indicator"] == f"⏸ ждёт вас с {since}" and w["waiting_for"] == "ждёт человека"
+    assert w["age"].startswith("3 ч 0 мин назад")
+    # An interrupted turn also hands the chat back to the human.
+    _rollout(home, base + [_ev(mod, 30, "event_msg", {"type": "task_started"}), _ev(mod, 29, "event_msg", {"type": "turn_aborted"})])
+    w = next(r for r in mod.agent_health(cfg, state, mod.now()) if r["name"] == "Ведущий")
+    assert w["level"] == "waiting" and w["indicator"].startswith("⏸ ждёт вас с ")
+    assert mod.health_worst([r for r in mod.agent_health(cfg, state, mod.now()) if r["name"] != "Пропавший"]).startswith("Ждёт вашего ответа: Ведущий")
+
+
+@pytest.mark.parametrize("toml,needle", [
+    ('[agents]\nwatch = "x"', "agents.watch"),
+    ('[[agents.watch]]\nname = ""\ncodex_session = "' + SESSION + '"', "name"),
+    ('[[agents.watch]]\nname = "A"\ncodex_session = "../../etc"', "codex_session"),
+    ('[[agents.watch]]\nname = "A"\ncodex_session = "' + SESSION + '"\nextra = 1', "неизвестные ключи"),
+    ('[[agents.watch]]\nname = "A"\ncodex_session = "' + SESSION + '"\n[[agents.watch]]\nname = "a"\ncodex_session = "' + SESSION.replace("a", "b") + '"', "дважды"),
+    ('[[agents.watch]]\nname = "A"\ncodex_session = "' + SESSION + '"\n[[agents.watch]]\nname = "B"\ncodex_session = "' + SESSION + '"', "дважды"),
+    ('[agents]\nother = 1', "неизвестные ключи"),
+])
+def test_agents_watch_config_validation(tmp_path, toml, needle):
+    with pytest.raises(Exception) as info:
+        _offline(tmp_path, extra_toml=toml)
+    assert type(info.value).__name__ == "LeanError" and needle in str(info.value) and info.value.code == 2
+
+
+@pytest.mark.parametrize("limits,needle", [("agent_quiet_minutes = 0", "agent_quiet_minutes"),
+                                           ("agents_recent_hours = -1", "agents_recent_hours"),
+                                           ("agents_note_minutes = -1", "agents_note_minutes"),
+                                           ("agents_note_minutes = true", "agents_note_minutes")])
+def test_agents_limits_validation(tmp_path, limits, needle):
+    with pytest.raises(Exception) as info:
+        _offline(tmp_path, limits)
+    assert type(info.value).__name__ == "LeanError" and needle in str(info.value) and info.value.code == 2
+
+
+def test_agents_note_own_throttle_digest_and_budget(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "note_minutes = 0\nagents_note_minutes = 5\nstall_minutes = 45")
+    cfg.root.joinpath("outputs").mkdir(exist_ok=True)
+    rid = _run(mod, cfg, state, tmp_path, minutes_quiet=1, started_ago=60)
+    state.data["last_tick"] = {"at": mod.iso()}  # the technologist's heartbeat
+    board = _Notes()
+    mod.write_agents(cfg, state, board, mod.agent_health(cfg, state, mod.now()), mod.now())
+    note = board.notes["lean-agents"]
+    assert note["title"] == "Агенты · 🟢 1 🟡 0 🔴 0"
+    hm = mod.local_hm(mod.now() - mod.timedelta(minutes=1), mod.now())
+    assert note["body"] == f"🟢 активен в {hm} · executor · c1: Карточка переведена в ready, версия v7." and note["next"] == "Все агенты на связи."
+    assert "назад" not in note["body"]  # a throttled note carries absolute times only, never a stale "N мин назад"
+    assert (cfg.outputs_dir / "agents.md").read_text(encoding="utf-8").count("| 🟢 активен | executor | c1 | acct-a |") == 1
+    # Within agents_note_minutes nothing is rewritten even when the colour changed; agents.md always is.
+    board.notes.clear()
+    os.utime(Path(state.data["runs"][rid]["dir"]) / "stdout.log", (time.time() - 50 * 60,) * 2)
+    rows = mod.agent_health(cfg, state, mod.now())
+    mod.write_agents(cfg, state, board, rows, mod.now())
+    assert "lean-agents" not in board.notes and "| 🔴 молчит | executor | c1 | acct-a | 50 мин назад (" in (cfg.outputs_dir / "agents.md").read_text(encoding="utf-8")
+    # lean-status keeps its own note_minutes (0 here): written while lean-agents waits.
+    mod.write_notes(cfg, state, board, mod.assess({"tasks": [], "entries": []}, cfg, state), [])
+    assert "lean-status" in board.notes and "lean-agents" not in board.notes
+    # After the window: the changed colour is written, an unchanged digest is not.
+    state.data["notes"]["lean-agents"]["at"] = (mod.now() - mod.timedelta(minutes=6)).isoformat(timespec="seconds")
+    mod.write_agents(cfg, state, board, rows, mod.now())
+    assert board.notes["lean-agents"]["title"] == "Агенты · 🟢 0 🟡 0 🔴 1"
+    silent_hm = mod.local_hm(mod.now() - mod.timedelta(minutes=50), mod.now())
+    assert board.notes["lean-agents"]["next"] == f"executor c1: 🔴 молчит с {silent_hm}."
+    board.notes.clear()
+    state.data["notes"]["lean-agents"]["at"] = (mod.now() - mod.timedelta(minutes=6)).isoformat(timespec="seconds")
+    mod.write_agents(cfg, state, board, mod.agent_health(cfg, state, mod.now()), mod.now())
+    assert "lean-agents" not in board.notes  # same bucket, colour and message: not rewritten for nothing
+    # Many agents: whole rows within 500 chars, the rest counted.
+    for i in range(12):
+        _run(mod, cfg, state, tmp_path, name=f"probe-api-c{i}-1", role="probe-api", task_id=f"c{i}")
+    fields, _ = mod.agents_note(mod.agent_health(cfg, state, mod.now()))
+    assert len(fields["body"]) <= 500 and "… ещё " in fields["body"] and len(fields["next"]) <= 320
+
+
+def test_status_and_agents_commands_show_health(h: Harness):
+    h.post("task", "c1", {"title": "Карточка", "status": "open", "criterion": "крит"}, 0)
+    h.set_scenario(executor="silent", sleep=20)
+    try:
+        h.tick()
+        note = next(e for e in h.entries() if e["id"] == "lean-agents")
+        assert note["title"].startswith("Агенты · 🟢 1 ") and " · executor · c1: " in note["body"]
+        assert "| executor | c1 |" in (h.root / "outputs" / "lean" / "agents.md").read_text(encoding="utf-8")
+        out = h.line("status").stdout
+        block = out[out.index("Агенты:\n"):]
+        assert "🟢 активен · технолог · 0 мин назад" in block and "🟢 активен · executor · c1 · " in block
+        assert "Службы (LaunchAgent): " in out
+        rows = json.loads(h.line("agents", "--json").stdout)
+        assert [r["kind"] for r in rows][:2] == ["technologist", "run"] and rows[1]["alive"] is True
+        assert rows[1]["last_message"] == "нет данных"  # the silent fake worker printed nothing
+        table = h.line("agents").stdout
+        assert table.startswith("# Агенты · ") and "| 🟢 активен | executor | c1 |" in table
+        assert json.loads(h.line("status", "--json").stdout)["agent_health"][1]["task_id"] == "c1"
+    finally:
+        h.line("kill")
+
+
+def test_watched_long_turn_widens_the_tail(tmp_path, monkeypatch):
+    mod, cfg, state, home = _watch_cfg(tmp_path, monkeypatch)
+    filler = _ev(mod, 3, "response_item", {"type": "function_call_output", "output": "x" * 2000})
+    _rollout(home, [_ev(mod, 60, "event_msg", {"type": "task_complete", "last_agent_message": "Прошлый итог"}),
+                    _ev(mod, 40, "event_msg", {"type": "task_started"})] + [filler] * 300 + [_ev(mod, 2, "event_msg", {"type": "token_count"})])
+    w = next(r for r in mod.agent_health(cfg, state, mod.now()) if r["name"] == "Ведущий")
+    assert w["waiting_for"] == "работает" and w["level"] == "green" and w["last_message"] == "Прошлый итог"
+
+
+def test_agents_note_with_finished_rows_and_busy_agent_refresh(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "agents_note_minutes = 2\nstall_minutes = 45")
+    cfg.root.joinpath("outputs").mkdir(exist_ok=True)
+    state.data["last_tick"] = {"at": mod.iso()}
+    d = tmp_path / "done"
+    d.mkdir()
+    (d / "last.md").write_text("Карточка c9 переведена в hold\n", encoding="utf-8")
+    state.data["runs"]["executor-c9-1"] = {"role": "executor", "task_id": "c9", "status": "exited", "dir": str(d),
+                                           "started_at": (mod.now() - mod.timedelta(minutes=30)).isoformat(timespec="seconds"),
+                                           "ended_at": (mod.now() - mod.timedelta(minutes=5)).isoformat(timespec="seconds")}
+    rid = _run(mod, cfg, state, tmp_path, minutes_quiet=1, started_ago=60)
+    board = _Notes()
+    mod.write_agents(cfg, state, board, mod.agent_health(cfg, state, mod.now()), mod.now())
+    assert "executor · c9 · завершён " in board.notes["lean-agents"]["result"] and "за 25 мин" in board.notes["lean-agents"]["result"]
+    # Busy agent, same last message, still green: once its activity moves on, the note is refreshed after the window.
+    board.notes.clear()
+    state.data["notes"]["lean-agents"]["at"] = (mod.now() - mod.timedelta(minutes=3)).isoformat(timespec="seconds")
+    log = Path(state.data["runs"][rid]["dir"]) / "stdout.log"
+    os.utime(log, (time.time() + 600,) * 2)  # activity ten minutes later than before
+    mod.write_agents(cfg, state, board, mod.agent_health(cfg, state, mod.now()), mod.now())
+    assert "lean-agents" in board.notes
+
+
+def test_tick_after_a_run_finished_keeps_the_agents_note_alive(h: Harness):
+    h.edit_toml("note_minutes = 0", "note_minutes = 0\nagents_note_minutes = 0")
+    h.post("task", "c1", {"title": "Карточка", "status": "open", "criterion": "крит"}, 0)
+    h.tick()
+    h.wait_workers()
+    h.tick()
+    events = (next((h.state_home / "claude-booster" / "lean").glob("*/events.jsonl"))).read_text(encoding="utf-8")
+    assert '"what": "agents"' not in events
+    note = next(e for e in h.entries() if e["id"] == "lean-agents")
+    assert "executor · c1 · завершён " in note["result"], note
+    assert "executor | c1 |" in (h.root / "outputs" / "lean" / "agents.md").read_text(encoding="utf-8")
+
+
+def test_finished_row_never_shows_a_killed_or_empty_run_as_success(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    cfg.root.joinpath("outputs").mkdir(exist_ok=True)
+    ended = (mod.now() - mod.timedelta(minutes=5)).isoformat(timespec="seconds")
+    started = (mod.now() - mod.timedelta(minutes=60)).isoformat(timespec="seconds")
+    cases = {"executor-k-1": {"status": "killed", "kill_requested": "исполнитель без записи на доску 50 мин", "effect": "статус in_progress"},
+             "executor-q-1": {"status": "exited", "quota": True, "effect": "статус in_progress · карточка не закрыта (ни ready, ни hold)"},
+             "executor-e-1": {"status": "exited", "effect": "статус in_progress · на доску ничего не записано"},
+             "probe-ui-p-1": {"status": "exited", "effect": "аудит не записан"},
+             "executor-o-1": {"status": "killed", "why": "остановлено владельцем"},
+             "executor-ok-1": {"status": "exited", "effect": "статус ready"}}
+    for rid, extra in cases.items():
+        d = tmp_path / rid
+        d.mkdir()
+        state.data["runs"][rid] = {"role": rid.rsplit("-", 2)[0], "task_id": rid.split("-")[-2], "dir": str(d),
+                                   "started_at": started, "ended_at": ended, **extra}
+    rows = {r["id"]: r for r in mod.agent_health(cfg, state, mod.now()) if r["kind"] == "finished"}
+    line = {rid: mod.health_line(r) for rid, r in rows.items()}
+    assert line["executor-k-1"].startswith("✗ executor · k · снят технологом ") and "без записи на доску 50 мин" in line["executor-k-1"]
+    assert line["executor-q-1"].startswith("⚠ executor · q · упёрся в лимит аккаунта ")
+    assert line["executor-e-1"].startswith("⚠ executor · e · завершился, не закрыв карточку ")
+    assert line["probe-ui-p-1"].startswith("⚠ probe-ui · p · завершился без аудита ")
+    assert line["executor-o-1"].startswith("✗ executor · o · остановлен (остановлено владельцем) ")
+    assert line["executor-ok-1"].startswith("✓ executor · ok · завершён ")
+    assert sum(x.startswith("✓") for x in line.values()) == 1
+    md = mod.health_markdown(list(rows.values()), cfg, mod.now())
+    assert "| Статус | Агент |" in md and "| ✗ снят технологом | executor | k |" in md
+    fields, _ = mod.agents_note(mod.agent_health(cfg, state, mod.now()))
+    assert "снят технологом" in fields["result"] and "упёрся в лимит аккаунта" in fields["result"]  # words, not only the mark
+
+
+def test_health_check_does_not_reap_a_finished_child(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    for _ in range(200):  # wait until it has exited, without reaping it
+        if mod.subprocess.run(["ps", "-o", "stat=", "-p", str(proc.pid)], capture_output=True, text=True).stdout.strip().startswith("Z"):
+            break
+        time.sleep(0.02)
+    rid = _run(mod, cfg, state, tmp_path, pid=proc.pid, minutes_quiet=1)
+    assert _row(mod.agent_health(cfg, state, mod.now()), rid)["level"] == "dead"
+    os.kill(proc.pid, 0)  # still a zombie: the pid is held until reap() records the run, so it cannot be reused
+    assert state.data["runs"][rid]["status"] == "running"
+    proc.wait()
+
+
+def test_probe_past_max_minutes_is_marked_like_the_kill(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "stall_minutes = 45\nmax_minutes = 60")
+    rid = _run(mod, cfg, state, tmp_path, name="probe-ui-c1-1", role="probe-ui", minutes_quiet=1, started_ago=70)
+    a = mod.assess({"tasks": [], "entries": []}, cfg, state)
+    assert any(x["type"] == "kill" and x["run_id"] == rid for x in a.actions)
+    row = _row(mod.agent_health(cfg, state, mod.now()), rid)
+    assert row["level"] == "red" and row["indicator"].startswith("🔴 дольше лимита 1 ч 10 мин")
+    assert mod.note_label(row, mod.now()).startswith("🔴 дольше лимита, запущен в ")
+
+
+def test_tick_health_reads_the_cards_the_kill_rule_reads(tmp_path):
+    mod, cfg, state = _offline(tmp_path, 'stall_minutes = 45\nignore_tasks = ["c1"]')
+    task = {"id": "c1", "version": 1, "status": "in_progress", "title": "Т", "criterion": "к", "updated_at": mod.iso()}
+    rid = _run(mod, cfg, state, tmp_path, minutes_quiet=50, started_ago=55)
+    data = {"tasks": [task], "entries": []}
+    a = mod.assess(data, cfg, state)
+    assert mod.visible_tasks(data, cfg) == a.tasks == []
+    killed = any(x["type"] == "kill" and x["run_id"] == rid for x in a.actions)
+    assert killed and _row(mod.agent_health(cfg, state, mod.now(), a.tasks), rid)["level"] == "red"
+
+
+def test_note_puts_waiting_sessions_first_and_fits_several_agents(tmp_path, monkeypatch):
+    mod, cfg, state, home = _watch_cfg(tmp_path, monkeypatch)
+    _rollout(home, [_ev(mod, 30, "event_msg", {"type": "task_complete", "last_agent_message": "Готово, нужен ваш выбор: " + "а" * 200})])
+    for i in range(4):
+        _run(mod, cfg, state, tmp_path, name=f"probe-api-c{i}-1", role="probe-api", task_id=f"c{i}", minutes_quiet=10 + i,
+             log='{"type":"item.completed","item":{"type":"agent_message","text":"' + "п" * 300 + '"}}\n')
+    rows = mod.agent_health(cfg, state, mod.now())
+    live = [r for r in rows if r["kind"] in {"run", "watch"}]
+    assert live[0]["name"] == "Ведущий" and live[0]["level"] == "waiting"
+    fields, _ = mod.agents_note(rows)
+    lines = fields["body"].split("\n")
+    since = mod.local_hm(mod.now() - mod.timedelta(minutes=30), mod.now())
+    assert lines[0].startswith(f"⏸ ждёт вас с {since} · Ведущий: Готово, нужен ваш выбор")
+    assert len(fields["body"]) <= 500 and sum(not x.startswith("… ещё") for x in lines) >= 5, lines
+    assert fields["next"] == f"Ждёт вашего ответа: Ведущий с {since}; Пропавший: ⚫ сеанс не найден."  # then the worst technical row
+    assert "(ждёт человека)" not in mod.health_markdown(rows, cfg, mod.now())
+
+
+def test_tidy_message_drops_markup_and_long_hashes_but_keeps_uuids():
+    mod = _load_module()
+    text = "**Готово**: коммит `0123456789abcdef0123456789abcdef01234567` в сеансе 01a21edb-0000-7000-8000-00000000abcd"
+    assert mod.tidy_message(text) == "Готово: коммит 01234567 в сеансе 01a21edb-0000-7000-8000-00000000abcd"
+
+
+def test_not_verified_asks_the_people_named_in_blocker_owner(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    data = {"tasks": [
+        {"id": "nv1", "version": 1, "status": "not_verified", "owner": "Codex", "blocker_owner": "Проектировщик ИОС1. Codex — перенос после ответа"},
+        {"id": "nv2", "version": 1, "status": "not_verified", "owner": "Петров", "blocker_owner": ""},
+        {"id": "nv3", "version": 1, "status": "not_verified", "owner": "Codex", "blocker_owner": "Codex — сверка"},
+    ], "entries": []}
+    a = mod.assess(data, cfg, state)
+    to = {q["task_id"]: q["to"] for q in a.asks}
+    assert to == {"nv1": "Проектировщик ИОС1", "nv2": "Петров", "nv3": "владелец"}, to
