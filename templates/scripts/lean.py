@@ -1623,8 +1623,13 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                 rec["not_before"] = rel["deferred_until"]
             elif rel.get("exhausted"):
                 owner_wait[t["id"]] = "release"
-                violations.append(f"{t['id']}: " + (str(rel["why"]) if rel.get("why") else
-                                                    f"выпуск {cand} не удался {rel.get('failures', 0)} раз") + " — нужен владелец")
+                why_ex = (str(rel["why"]) if rel.get("why") else f"выпуск {cand} не удался {rel.get('failures', 0)} раз")
+                violations.append(f"{t['id']}: {why_ex} — нужен владелец")
+                # A card left in ready is invisible to the owner-decision agent: make it a question once per version.
+                ex_key = f"release-exhausted:{key}"
+                if ex_key not in state.data["returns"]:
+                    actions.append({"type": "release_exhausted", "task_id": t["id"], "key": ex_key, "candidate": cand,
+                                    "why": f"попытки выпуска исчерпаны: {clip(why_ex, 200)}"})
             elif release_budget <= 0 or (release_mode == "executor" and not accounts_ok):
                 rec["slot"] = True  # waits for a free release slot (or an account): the andon below tells
             else:
@@ -2086,8 +2091,11 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     andon_release = bool(overdue_release)
     head = []
     if andon_release:
-        head.append(("АНДОН: выпуск ждёт слота/окна: " if auto_release else "АНДОН: проверено и ждёт решения о выпуске: ")
-                    + "; ".join(f"{x['task_id']} с {x['since_hm']} ({x['minutes']} мин)" for x in overdue_release))
+        why_wait = {"release": "попытки выпуска исчерпаны, решает владелец", "window": "ждёт окна выпуска"}
+        head.append(("АНДОН: проверено, но не выпущено: " if auto_release else "АНДОН: проверено и ждёт решения о выпуске: ")
+                    + "; ".join(f"{x['task_id']} с {x['since_hm']} ({x['minutes']} мин"
+                                + (f", {why_wait.get(owner_wait.get(x['task_id']), 'ждёт слота выпуска')})" if auto_release else ")")
+                                for x in overdue_release))
     if andon:
         head.append(f"АНДОН: линия стоит {str(idle_minutes // 60) + ' ч' if idle_minutes >= 60 else 'менее часа'} — {'очередь не может двигаться' if dispatchable else 'нет работы в очереди'}; причины: удержаний у людей {hold_asks}, "
                     f"на себя {len(self_holds)}, без критерия {criterion_asks}, отложено {len(deferred)}, ждут вашего решения о выпуске {release_waits}"
@@ -4050,7 +4058,7 @@ def planner_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
 
 # ───────────────────────────── actions ───────────────────────────────
 
-STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate", "fix_precheck",
+STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate", "release_exhausted", "fix_precheck",
                   "fix_news", "news_catchup"}
 RELEASE_FIELDS = ("released_at", "release_evidence", "release_receipt", "release_not_before", "release_candidate", "released_candidate",
                   "rollback_check", "release_skip")
@@ -4097,7 +4105,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
             continue
         enforce = cfg.enforced({"dispatch": "dispatch", "redispatch": "dispatch", "probe": "probe", "return": "return",
                                 "gate": "gate", "park": "park", "unpark": "park", "news": "news", "kill": "dispatch",
-                                "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "fix_candidate": "return", "fix_precheck": "return", "plan": "plan",
+                                "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "fix_candidate": "return", "release_exhausted": "release", "fix_precheck": "return", "plan": "plan",
                                 "release": "release", "adopt_release": "release", "decide": "decide",
                                 "fix_news": "news", "news_catchup": "news", "news_link": "news"}.get(kind, kind))
         if not enforce:
@@ -4171,6 +4179,12 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
             elif kind == "probe_blocked" and t:
                 board.write("task", tid, {"status": "hold", "blocker": clip(act.get("blocker") or ("Конвейер: " + act["why"] + ". Нужно решение: уточнить команду пробы, версию или снять карточку."), 500),
                                           "blocker_owner": "владелец", "due": iso(now() + timedelta(days=1)), "hold_resolution": "mixed"}, t["version"])
+                state.data["returns"][act["key"]] = iso()
+            elif kind == "release_exhausted" and t:
+                board.write("task", tid, {"status": "hold", "blocker_owner": "владелец", "hold_resolution": "mixed",
+                                          "due": iso(now() + timedelta(days=1)),
+                                          "blocker": clip(f"Конвейер: {act['why']}. Решить: выпустить иначе, закрыть как «нечего выпускать» (done + release_skip) или вернуть в работу.", 500),
+                                          "lean_note": "Конвейер: выпуск не удался по лимиту попыток — вопрос владельцу."}, t["version"])
                 state.data["returns"][act["key"]] = iso()
             elif kind == "fix_candidate" and t:
                 board.write("task", tid, {"status": "open", "lean_note": "Конвейер: в поле candidate нужна точная версия одним идентификатором (коммит, образ или «коммит/образ»), без подписей. Исправь поле и верни карточку в ready; повторная сборка не нужна, если версия уже есть.",

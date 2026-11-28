@@ -2274,7 +2274,7 @@ def test_auto_release_andon_waits_for_slot_or_window(tmp_path, monkeypatch):
     assert [x["type"] for x in a.actions] == ["release_ok"] and a.awaiting[0].get("slot")  # the only slot is busy
     _shift(monkeypatch, mod, 40)
     a = mod.assess(data, cfg, state)
-    assert any(v.startswith("АНДОН: выпуск ждёт слота/окна: r1 с ") for v in a.violations), a.violations
+    assert any(v.startswith("АНДОН: проверено, но не выпущено: r1 с ") and "ждёт слота выпуска" in v for v in a.violations), a.violations
     assert not any("ждёт решения о выпуске" in v for v in a.violations)
     # A window in the future: not flow, the idle andon names it; an unparseable window is never released.
     state.data["runs"].clear()
@@ -4136,3 +4136,17 @@ def test_nothing_to_ship_after_probe_fail_or_unchecked_candidate_is_reported(tmp
     a = mod.assess({"tasks": [closed], "entries": _probe_audits("s1", "v9")}, cfg, state)
     assert not [v for v in a.violations if v.startswith("s1")], a.violations
     assert a.metrics["closed_no_release_24h"] == 1
+
+
+def test_exhausted_release_becomes_an_owner_question_once(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[release]\nmode = "executor"\n')
+    cfg.probes["required"] = ["ui", "api"]
+    card = {"id": "x1", "version": 2, "status": "ready", "candidate": "abc1234", "news_skip": "внутреннее"}
+    mod.assess({"tasks": [card], "entries": _probe_audits("x1", "abc1234")}, cfg, state)  # the card is seen in ready
+    state.data.setdefault("releases", {})["x1:abc1234"] = {"attempts": 2, "failures": 2, "exhausted": True, "why": "нечего выпускать"}
+    a = mod.assess({"tasks": [card], "entries": _probe_audits("x1", "abc1234")}, cfg, state)
+    ex = [x for x in a.actions if x["type"] == "release_exhausted"]
+    assert len(ex) == 1 and "нечего выпускать" in ex[0]["why"]
+    state.data["returns"][ex[0]["key"]] = "done"
+    a2 = mod.assess({"tasks": [card], "entries": _probe_audits("x1", "abc1234")}, cfg, state)
+    assert not [x for x in a2.actions if x["type"] == "release_exhausted"]
