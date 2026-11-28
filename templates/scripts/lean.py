@@ -573,11 +573,20 @@ def require_config(path_arg: str | None) -> Config:
 CANDIDATE_JOIN_RE = re.compile(r"\s*([/+])\s*")
 
 
-def norm_candidate(value: str) -> str:
-    """One version identifier: "commit / image" (a common release pair) becomes "commit/image".
+VERSION_ID_RE = re.compile(r"(?<![0-9A-Za-z:])(?:sha256:)?[0-9a-f]{7,64}(?![0-9A-Za-z])")
 
-    Only whitespace around "/" or "+" is removed; any other whitespace stays, so prose is still refused."""
-    return CANDIDATE_JOIN_RE.sub(r"\1", value.strip())
+
+def norm_candidate(value: str) -> str:
+    """One version identifier.
+
+    "commit / image" becomes "commit/image". A labelled multi-part version ("data 4224… | image sha256:61e0… | repo
+    c87b…") becomes its identifiers joined by "/": hex ids of 7–64 chars, optionally "sha256:"-prefixed. Text with no
+    such identifier stays as it is, so prose is still refused."""
+    v = CANDIDATE_JOIN_RE.sub(r"\1", value.strip())
+    if not re.search(r"\s", v):
+        return v
+    ids = VERSION_ID_RE.findall(v.lower())
+    return "/".join(dict.fromkeys(ids)) if ids else v
 
 
 class Board:
@@ -1042,7 +1051,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         if bad_cand:
             # A ready card without a usable version cannot be probed and blocks the check column: back to work once
             # per card version (the executor fixes the field), then it is a violation for a human.
-            key = f"bad-candidate:{t['id']}:{t.get('version')}"
+            key = f"bad-candidate:{t['id']}"  # once per card: a second unusable version is a question, not a loop
             if key not in state.data["returns"]:
                 actions.append({"type": "fix_candidate", "task_id": t["id"], "key": key,
                                 "why": f"готово {bad_cand} — возврат исполнителю: записать версию одним идентификатором (коммит, образ или «коммит/образ»)"})

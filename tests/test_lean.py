@@ -2796,3 +2796,12 @@ def test_changed_owner_rules_reopen_escalated_asks_once(tmp_path):
     cfg.raw["authorizations"]["rules"] = ["правило 1", "правило 2"]
     a = mod.assess(data, cfg, state)
     assert [x for x in a.actions if x["type"] == "decide" and "e1" in x["task_ids"]]
+
+
+def test_labelled_multi_part_candidate_keeps_only_identifiers():
+    import importlib.util, sys as _s
+    spec = importlib.util.spec_from_file_location("lean_norm2", str(Path(__file__).resolve().parents[1] / "templates" / "scripts" / "lean.py"))
+    m = importlib.util.module_from_spec(spec); _s.modules["lean_norm2"] = m; spec.loader.exec_module(m)
+    v = "DATA 4224004abc (event 9972) | Linux sha256:61e01f72aa | repo c87b13a4d7"
+    assert m.norm_candidate(v) == "4224004abc/sha256:61e01f72aa/c87b13a4d7"
+    assert m.norm_candidate("готово, проверено") == "готово, проверено"
