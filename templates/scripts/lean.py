@@ -1302,6 +1302,17 @@ def launchctl(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["launchctl", *args], capture_output=True, text=True)
 
 
+def bootstrap(domain: str, plist: Path) -> subprocess.CompletedProcess:
+    """launchd refuses a bootstrap right after a bootout of the same label (error 5); retry briefly."""
+    res = launchctl("bootstrap", domain, str(plist))
+    for _ in range(5):
+        if res.returncode in (0, 37):
+            break
+        time.sleep(1)
+        res = launchctl("bootstrap", domain, str(plist))
+    return res
+
+
 def daemon_argv(python: str, cfg: Config) -> list[str]:
     """argv for the technologist LaunchAgent; --config is a top-level option and must precede the subcommand."""
     return [python, "-B", str(Path(__file__).resolve()), "--config", str(cfg.path), "run"]
@@ -1323,13 +1334,13 @@ def start(cfg: Config, foreground: bool) -> int:
         label = paths["board"].stem
         write_plist(label, board_argv, logs / f"{label}.log", paths["board"], cfg.root, agent_env)
         launchctl("bootout", f"{domain}/{label}")
-        res = launchctl("bootstrap", domain, str(paths["board"]))
+        res = bootstrap(domain, paths["board"])
         if res.returncode not in (0, 37):  # 37 = already loaded
             raise LeanError(f"launchctl bootstrap доски: {res.stderr.strip() or res.stdout.strip()}")
     label = paths["lean"].stem
     write_plist(label, daemon_argv(python, cfg), logs / f"{label}.log", paths["lean"], cfg.root, agent_env)
     launchctl("bootout", f"{domain}/{label}")
-    res = launchctl("bootstrap", domain, str(paths["lean"]))
+    res = bootstrap(domain, paths["lean"])
     if res.returncode not in (0, 37):
         raise LeanError(f"launchctl bootstrap технолога: {res.stderr.strip() or res.stdout.strip()}")
     print(json.dumps({"started": [p.stem for p in paths.values()], "board": cfg.url, "logs": str(logs),
