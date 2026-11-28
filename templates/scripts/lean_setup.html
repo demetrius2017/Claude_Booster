@@ -1,0 +1,612 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="lean-setup-token" content="__LEAN_SETUP_TOKEN__">
+<title>Настройка линии</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='4' fill='%230B1026'/><circle cx='8' cy='8' r='4.5' fill='%235CE1FF'/></svg>">
+<!-- fonts are the only external request; offline the page falls back to system fonts -->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600&family=Unbounded:wght@400;600&display=swap">
+<style>
+:root {
+  --floor-a: #0B1026;
+  --floor-b: #121A3A;
+  --panel: rgba(20, 28, 64, 0.55);
+  --panel-line: rgba(139, 147, 184, 0.16);
+  --capsule: #18224A;
+  --run: #3BE39A;
+  --wait: #FFB547;
+  --stop: #FF4D6A;
+  --human: #A98BFF;
+  --flow: #5CE1FF;
+  --dead: #5A6288;
+  --text: #E8ECFF;
+  --muted: #8B93B8;
+  --display: "Unbounded", "Avenir Next", "Segoe UI", system-ui, sans-serif;
+  --body: "Onest", "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+html {
+  min-height: 100%;
+  background-color: var(--floor-a);
+  background-image:
+    linear-gradient(30deg, rgba(92,225,255,0.035) 1px, transparent 1px),
+    linear-gradient(150deg, rgba(92,225,255,0.035) 1px, transparent 1px),
+    linear-gradient(180deg, var(--floor-a) 0%, var(--floor-b) 100%);
+  background-size: 56px 32px, 56px 32px, 100% 100%;
+}
+body { min-height: 100vh; color: var(--text); font: 15px/1.45 var(--body); background: transparent; }
+.wrap { max-width: 980px; margin: 0 auto; padding: 18px 24px 190px; }
+header.top { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap; }
+header.top h1 { margin: 0; font: 600 20px/1.2 var(--display); letter-spacing: 0.01em; }
+.sub { color: var(--muted); font-size: 14px; margin-top: 4px; }
+.sub b { color: var(--text); font-weight: 500; }
+.sub .path { cursor: help; border-bottom: 1px dotted var(--dead); }
+.keys-toggle { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); font-size: 13px; cursor: pointer; }
+.keys-toggle input { accent-color: var(--flow); width: 16px; height: 16px; margin: 0; }
+a { color: var(--flow); }
+:focus-visible { outline: 2px solid var(--flow); outline-offset: 2px; border-radius: 6px; }
+
+/* station index */
+.index { margin: 14px 0 0; }
+.index ol { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.index a { display: inline-flex; gap: 6px; align-items: center; padding: 5px 10px; border-radius: 999px; text-decoration: none;
+  color: var(--text); font-size: 13px; border: 1px solid var(--panel-line); background: rgba(11,16,38,0.6); }
+.index a:hover { border-color: rgba(92,225,255,0.5); }
+.index .n { color: var(--flow); font: 600 12px var(--display); }
+.index .mk { font-style: normal; font-size: 12px; }
+.mk.ok { color: var(--run); }
+.mk.bad { color: var(--stop); }
+.mk.chg { color: var(--flow); }
+
+/* master switch */
+.master { margin: 16px 0 22px; padding: 14px 18px; border-radius: 14px; border: 1px solid var(--panel-line); background: var(--panel);
+  display: flex; gap: 12px 20px; align-items: center; flex-wrap: wrap; }
+.master .lamp { width: 14px; height: 14px; border-radius: 50%; background: var(--lamp, var(--muted)); box-shadow: 0 0 0 4px color-mix(in srgb, var(--lamp, var(--muted)) 22%, transparent), 0 0 14px var(--lamp, var(--muted)); flex: none; }
+.master[data-mode="enforce"] { --lamp: var(--run); }
+.master[data-mode="observe"] { --lamp: var(--wait); }
+.master .mtext { flex: 1 1 240px; min-width: 0; }
+.master .mtitle { font: 600 16px var(--body); }
+.master .mexp { color: var(--muted); font-size: 13px; }
+
+.seg { display: inline-flex; border: 1px solid var(--panel-line); border-radius: 999px; padding: 3px; background: rgba(11,16,38,0.6); flex-wrap: wrap; gap: 2px; max-width: 100%; }
+.seg label { position: relative; cursor: pointer; }
+.seg input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+.seg .opt { display: block; padding: 6px 14px; border-radius: 999px; color: var(--muted); font-size: 14px; white-space: nowrap; }
+.seg .oe { display: none; }
+.seg .def { color: var(--dead); font-size: 12px; }
+.seg input:checked + .opt { background: var(--capsule); color: var(--text); box-shadow: inset 0 0 0 1px rgba(92,225,255,0.35); }
+.seg input:checked + .opt .def { color: var(--muted); }
+.seg input:focus-visible + .opt { outline: 2px solid var(--flow); outline-offset: 1px; }
+.seg input:disabled + .opt { opacity: 0.45; cursor: not-allowed; }
+
+/* chain */
+.chain { position: relative; margin: 0; padding: 0 0 0 44px; list-style: none; }
+.chain::before { content: ""; position: absolute; left: 15px; top: 14px; bottom: 14px; width: 2px;
+  background: linear-gradient(180deg, rgba(92,225,255,0.55), rgba(92,225,255,0.12)); border-radius: 2px; }
+.station { position: relative; margin: 0 0 18px; scroll-margin-top: 8px; }
+.node { position: absolute; left: -44px; top: 10px; width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center;
+  background: var(--floor-a); border: 2px solid var(--flow); color: var(--flow); font: 600 13px var(--display); box-shadow: 0 0 12px rgba(92,225,255,0.35); z-index: 3; }
+.station h2 { position: sticky; top: 0; z-index: 2; margin: 0; padding: 12px 0 4px; font: 600 16px/1.3 var(--display);
+  background: linear-gradient(180deg, var(--floor-a) 75%, rgba(11,16,38,0)); }
+.station h2 .sn { color: var(--flow); margin-right: 6px; display: none; }
+.station .sexp { color: var(--muted); font-size: 13px; margin: 0 0 8px; }
+.card { border: 1px solid var(--panel-line); background: var(--panel); border-radius: 14px; overflow: hidden; list-style: none; margin: 0; padding: 0; }
+.fn { padding: 12px 16px; border-top: 1px solid var(--panel-line); }
+.fn:first-child { border-top: 0; }
+.fn.off .ftitle { color: var(--muted); }
+.frow { display: flex; gap: 12px; align-items: flex-start; }
+.ftext { flex: 1; min-width: 0; }
+.ftitle { font: 500 15px var(--body); }
+.ftitle .always { margin-left: 8px; font-size: 12px; color: var(--muted); font-weight: 400; white-space: nowrap; }
+.fexp { color: var(--muted); font-size: 13px; }
+.fkeys { display: none; color: var(--dead); font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; font-family: ui-monospace, Menlo, monospace; }
+body.showkeys .fkeys { display: block; }
+.hint { margin-top: 6px; font-size: 13px; color: var(--wait); }
+.hint.bad { color: var(--stop); }
+.note { margin-top: 6px; font-size: 13px; color: var(--human); }
+.ferr { margin-top: 6px; font-size: 13px; color: var(--stop); font-weight: 500; }
+.radios { margin-top: 8px; }
+.radios .oexp { color: var(--muted); font-size: 13px; margin-top: 6px; }
+button.link { background: none; border: 0; padding: 0 2px; color: var(--flow); text-decoration: underline; font: inherit; cursor: pointer; border-radius: 4px; }
+button.link:hover:not(:disabled) { border: 0; color: var(--text); }
+
+/* switch */
+.switch { position: relative; flex: none; width: 44px; height: 26px; margin-top: 1px; }
+.switch input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; z-index: 1; }
+.switch .track { position: absolute; inset: 0; border-radius: 999px; background: #232C57; border: 1px solid var(--panel-line); transition: background .15s; }
+.switch .track::after { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: var(--muted); transition: transform .15s, background .15s; }
+.switch input:checked + .track { background: rgba(59,227,154,0.25); border-color: rgba(59,227,154,0.6); }
+.switch input:checked + .track::after { transform: translateX(18px); background: var(--run); }
+.switch input:focus-visible + .track { outline: 2px solid var(--flow); outline-offset: 2px; }
+.switch input:disabled + .track { opacity: 0.5; }
+.switch input:disabled { cursor: not-allowed; }
+.dot { flex: none; width: 44px; display: grid; place-items: center; padding-top: 3px; color: var(--dead); }
+.dot svg { width: 16px; height: 16px; display: block; }
+.dot .sel { width: 10px; height: 10px; border-radius: 50%; background: var(--flow); box-shadow: 0 0 10px var(--flow); margin-top: 4px; }
+
+/* params */
+.params { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px 14px; margin: 10px 0 0 56px; }
+.params[hidden] { display: none; }
+.param { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.param.wide { grid-column: 1 / -1; }
+.param label, .param .plabel { font-size: 13px; color: var(--muted); }
+.param small { font-size: 12px; color: var(--dead); }
+.param input, .param select, .param textarea {
+  width: 100%; font: 14px var(--body); color: var(--text); background: rgba(11,16,38,0.7);
+  border: 1px solid var(--panel-line); border-radius: 8px; padding: 7px 10px; }
+.param textarea { min-height: 64px; resize: vertical; font-family: ui-monospace, Menlo, monospace; font-size: 13px; }
+.param .ro { font-size: 14px; color: var(--text); overflow-wrap: anywhere; }
+.param input:focus, .param select:focus, .param textarea:focus { border-color: rgba(92,225,255,0.6); outline: none; box-shadow: 0 0 0 2px rgba(92,225,255,0.2); }
+.param [aria-invalid="true"] { border-color: var(--stop); box-shadow: 0 0 0 2px rgba(255,77,106,0.2); }
+.perr { font-size: 13px; color: var(--stop); font-weight: 500; }
+
+/* bottom bar */
+.bar { position: fixed; left: 0; right: 0; bottom: 0; background: rgba(11,16,38,0.95); border-top: 1px solid var(--panel-line); backdrop-filter: blur(6px); z-index: 5; }
+.bar .in { max-width: 980px; margin: 0 auto; padding: 10px 24px; display: flex; gap: 8px 14px; align-items: center; flex-wrap: wrap; }
+.sumbox { flex: 1 1 300px; min-width: 0; }
+.status { font-size: 14px; }
+.status.ok { color: var(--run); }
+.status.bad { color: var(--stop); }
+.status.wait { color: var(--muted); }
+.sumline { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: 13px; color: var(--text); text-decoration: none; margin-top: 2px; }
+.sumline:hover { color: var(--flow); }
+.sumline[hidden] { display: none; }
+.sumline .more { color: var(--flow); white-space: nowrap; }
+.btns { display: flex; gap: 8px; flex-wrap: wrap; }
+button { font: 500 14px var(--body); border-radius: 10px; padding: 9px 16px; cursor: pointer; border: 1px solid var(--panel-line); color: var(--text); background: var(--capsule); }
+button.primary { background: rgba(59,227,154,0.18); border-color: rgba(59,227,154,0.6); }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+button:hover:not(:disabled) { border-color: rgba(92,225,255,0.6); }
+
+/* change preview */
+.diff { margin: 22px 0 0 44px; scroll-margin-top: 12px; }
+.diff h2 { font: 600 15px var(--display); margin: 0 0 8px; }
+.diff h3 { font: 500 14px var(--body); color: var(--muted); margin: 14px 0 6px; }
+.summary, .stale, .errors { margin: 0 0 6px; padding: 0; list-style: none; }
+.summary li { margin: 4px 0; padding-left: 16px; position: relative; }
+.summary li::before { content: ""; position: absolute; left: 2px; top: 9px; width: 6px; height: 6px; border-radius: 50%; background: var(--flow); }
+.stale li { color: var(--wait); font-size: 13px; margin: 4px 0; overflow-wrap: anywhere; }
+.errors li { color: var(--stop); margin: 4px 0; }
+.legend { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.legend .del, .legend .add { font-family: ui-monospace, Menlo, monospace; }
+.diff pre { margin: 0; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--panel-line); background: rgba(11,16,38,0.75);
+  font: 12.5px/1.5 ui-monospace, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff .add { color: var(--run); }
+.diff .del { color: var(--stop); }
+.diff .hunk { color: var(--flow); }
+.diff .warn { color: var(--wait); font-family: var(--body); }
+.diff .empty { color: var(--muted); font-family: var(--body); }
+.loadfail { margin: 30px 0; padding: 14px 18px; border-radius: 12px; background: rgba(255,77,106,0.16); border: 1px solid rgba(255,77,106,0.55); }
+
+@media (max-width: 640px) {
+  .wrap { padding: 14px 16px 220px; }
+  .chain { padding-left: 34px; }
+  .chain::before { left: 11px; }
+  .node { left: -34px; width: 24px; height: 24px; font-size: 11px; top: 12px; }
+  .params { margin-left: 0; grid-template-columns: 1fr; }
+  .fn { padding: 12px; }
+  .diff { margin-left: 0; }
+  .bar .in { padding: 10px 16px; }
+  .btns { flex: 1 1 100%; }
+  .btns button { flex: 1 1 auto; }
+}
+@media (max-width: 480px) {
+  .chain { padding-left: 20px; }
+  .chain::before { left: 5px; }
+  .node { display: none; }
+  .station h2 .sn { display: inline; }
+  .station h2::before { content: ""; position: absolute; left: -19px; top: 18px; width: 10px; height: 10px; border-radius: 50%;
+    background: var(--floor-a); border: 2px solid var(--flow); box-shadow: 0 0 8px rgba(92,225,255,0.4); }
+  .fn { padding: 12px 10px; }
+  .frow { gap: 10px; }
+  .dot { width: 20px; }
+  .seg { display: flex; flex-direction: column; border-radius: 12px; width: 100%; }
+  .seg .opt { white-space: normal; border-radius: 9px; padding: 8px 12px; }
+  .seg .oe { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .radios .oexp { display: none; }
+  .master { padding: 12px; }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div>
+      <h1>Настройка линии</h1>
+      <div class="sub"><b id="project"></b><span id="mode"></span> · <span class="path" id="cfgpath" tabindex="0"></span></div>
+    </div>
+    <label class="keys-toggle"><input type="checkbox" id="showkeys"> Показывать ключи lean.toml</label>
+  </header>
+  <nav class="index" aria-label="Станции линии"><ol id="index"></ol></nav>
+  <div id="master"></div>
+  <ol class="chain" id="chain" aria-label="Станции линии по порядку"></ol>
+  <section class="diff" id="changes" aria-labelledby="changes-h">
+    <h2 id="changes-h">Что изменится</h2>
+    <ul class="errors" id="errors"></ul>
+    <ul class="summary" id="summary"></ul>
+    <ul class="stale" id="stale"></ul>
+    <h3>Строки lean.toml</h3>
+    <div class="legend"><span class="del">−</span> было · <span class="add">+</span> станет</div>
+    <pre id="diff"><span class="empty">Изменений пока нет — включите или настройте функцию.</span></pre>
+  </section>
+</div>
+<div class="bar" role="region" aria-label="Сохранение">
+  <div class="in">
+    <div class="sumbox">
+      <div class="status wait" id="status" aria-live="polite">Загрузка…</div>
+      <a class="sumline" id="sumline" href="#changes" hidden></a>
+    </div>
+    <div class="btns">
+      <button type="button" id="check">Проверить</button>
+      <button type="button" class="primary" id="apply">Сохранить и перезапустить технолога</button>
+    </div>
+  </div>
+</div>
+<script>
+"use strict";
+const TOKEN = document.querySelector('meta[name="lean-setup-token"]').content;
+let snap = null, funcs = [], req = {}, notes = {}, fnErrors = {}, keyErrors = {}, rawText = {}, cascaded = {}, changedFns = new Set(), timer = null, seq = 0, lastRes = null;
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const LOCK = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>';
+
+function num(v) { return typeof v === "number" && isFinite(v); }
+function same(a, b) { return JSON.stringify(a) === JSON.stringify(b) || (num(a) && num(b) && a === b); }
+function condOk(v, c) {
+  if (c === "gt0") return num(v) && v > 0;
+  if (c === "gt1") return num(v) && v > 1;
+  if (c === "nonempty") return typeof v === "string" ? v.trim() !== "" : Array.isArray(v) ? v.length > 0 : v && typeof v === "object" ? Object.keys(v).length > 0 : !!v;
+  if (c === "empty") return !condOk(v, "nonempty");
+  return c.some((x) => x === null ? (v === null || v === undefined) : same(v, x));
+}
+function stateOf(f, vals) {
+  if (f.control === "always") return {on: true, option: null};
+  if (f.control === "toggle_bool") return {on: !!vals[f.key], option: null};
+  if (f.control === "toggle_value") return {on: condOk(vals[f.key], f.on_if), option: null};
+  if (f.control === "toggle_member") return {on: (vals[f.key] || []).includes(f.member), option: null};
+  for (const o of f.options) if (Object.entries(o.match).every(([k, c]) => condOk(vals[k], c))) return {on: o.value !== "off", option: o.value};
+  return {on: true, option: null};
+}
+
+// parameter value <-> editor text
+function toText(p, v) {
+  if (p.type === "list" || p.type === "set") return (v || []).join("\n");
+  if (p.type === "people") return Object.entries(v || {}).map(([n, a]) => n + ": " + a.join(", ")).join("\n");
+  if (p.type === "watch") return (v || []).map((x) => x.name + " = " + x.codex_session).join("\n");
+  return v === null || v === undefined ? "" : String(v);
+}
+function fromText(p, t) {
+  if (p.type === "list" || p.type === "set") return t.split("\n").map((x) => x.trim()).filter(Boolean);
+  if (p.type === "int" || p.type === "number") { const s = t.trim().replace(",", "."); return s === "" ? s : (isFinite(Number(s)) ? Number(s) : t); }
+  if (p.type === "people") {
+    const o = {}; for (const line of t.split("\n")) { const s = line.trim(); if (!s) continue; const i = s.indexOf(":");
+      const name = (i < 0 ? s : s.slice(0, i)).trim(); o[name] = i < 0 ? [] : s.slice(i + 1).split(",").map((x) => x.trim()).filter(Boolean); }
+    return o;
+  }
+  if (p.type === "watch") return t.split("\n").map((x) => x.trim()).filter(Boolean).map((line) => {
+    const i = line.lastIndexOf("="); return {name: (i < 0 ? line : line.slice(0, i)).trim(), codex_session: i < 0 ? "" : line.slice(i + 1).trim()}; });
+  return t;
+}
+
+// draft values: snapshot values with the requested function states applied (mirror of the server's plan)
+function draftValues() {
+  const vals = JSON.parse(JSON.stringify(snap.values));
+  for (const f of funcs) {
+    const r = req[f.id]; if (!r) continue;
+    const params = r.params || {};
+    const applyParams = () => { for (const p of f.params || []) if (p.name in params && !p.readonly) vals[p.key] = params[p.name]; };
+    if (f.control === "always") applyParams();
+    else if (f.control === "toggle_bool") { vals[f.key] = r.on; if (r.on) applyParams(); }
+    else if (f.control === "toggle_value") {
+      if (r.on) { const pv = params[f.params[0].name]; vals[f.key] = pv !== undefined ? pv : (condOk(snap.values[f.key], f.on_if) ? snap.values[f.key] : f.on_default); applyParams(); }
+      else vals[f.key] = JSON.parse(JSON.stringify(f.off));
+    } else if (f.control === "toggle_member") {
+      let items = (vals[f.key] || []).filter((x) => x !== f.member);
+      if (r.on) items.push(f.member);
+      const order = f.order || []; items.sort((a, b) => order.indexOf(a) - order.indexOf(b));
+      vals[f.key] = items; if (r.on) applyParams();
+    } else if (f.control === "radio") {
+      const o = f.options.find((x) => x.value === r.option);
+      if (o) { for (const p of f.params || []) if (p.name in params && !(p.key in o.sets)) vals[p.key] = params[p.name]; Object.assign(vals, o.sets); }
+    }
+  }
+  return vals;
+}
+function current(f) {
+  const r = req[f.id];
+  const st = stateOf(f, snap.values);
+  return {on: r && "on" in r ? r.on : st.on, option: r && r.option ? r.option : st.option};
+}
+function touch(f) {
+  if (!req[f.id]) { const st = stateOf(f, snap.values); req[f.id] = f.control === "radio" ? {option: st.option, params: {}} : {on: st.on, params: {}}; }
+  return req[f.id];
+}
+function fn(id) { return funcs.find((x) => x.id === id); }
+function optLabel(f, v) { const o = (f.options || []).find((x) => x.value === v); return o ? o.label : ""; }
+
+// cascades: switching the release mode turns off what can no longer work, with one line and a way back
+function cascade() {
+  for (const id of Object.keys(cascaded)) { delete req[id]; delete notes[id]; delete cascaded[id]; }
+  const vals = draftValues(), mode = vals["release.mode"], rel = fn("release");
+  const back = rel && rel.options.some((o) => o.value === "executor") ? {radio: "release", value: "executor", label: optLabel(rel, "executor")} : null;
+  const who = mode === "owner" ? "выпускает владелец" : "выпускает команда";
+  const train = fn("train"), pace = fn("pace");
+  if (train && mode !== "executor" && condOk(vals["release.batch"], "gt1")) {
+    touch(train).on = false; cascaded.train = true;
+    notes.train = {text: `Выключено, потому что ${who}: поезд ходит только с агентом выпуска.`, back};
+  }
+  if (pace && mode === "owner" && condOk(vals["limits.target_releases_per_hour"], "gt0")) {
+    touch(pace).on = false; cascaded.pace = true;
+    notes.pace = {text: "Выключено, потому что выпускает владелец: темпом выпусков конвейер не управляет.", back};
+  }
+}
+
+function paramVisible(p, vals) { return Object.entries(p.when || {}).every(([k, c]) => condOk(vals[k], c)); }
+// unmet dependency rules of a function under draft values; "own" = the function's own fields can fix it
+function unmet(f, vals) {
+  const out = [], ownKeys = new Set((f.params || []).map((p) => p.key).concat(f.key ? [f.key] : []));
+  for (const r of f.requires || []) {
+    if (r.unless && Object.keys(r.unless).length && Object.entries(r.unless).every(([k, c]) => condOk(vals[k], c))) continue;
+    const active = Object.entries(r.if || {}).every(([k, c]) => condOk(vals[k], c));
+    if (f.control === "radio" && !active) continue;            // a rule of an option that is not selected
+    const missing = Object.keys(r.need).filter((k) => !condOk(vals[k], r.need[k]));
+    if (!missing.length) continue;
+    const own = missing.every((k) => ownKeys.has(k));
+    if (!active && own) continue;                               // shows up once the function is switched on
+    out.push({hint: r.hint, active, own});
+  }
+  return out;
+}
+
+function rangeText(p) {
+  if (p.type === "str") return p.max ? `до ${p.max} знаков` : "";
+  const parts = [];
+  if ("min" in p) parts.push("от " + p.min);
+  else if (p.positive) parts.push("больше 0");
+  if ("max" in p) parts.push("до " + p.max);
+  return parts.join(" ");
+}
+
+function paramHtml(f, p, vals) {
+  const id = `p-${f.id}-${p.name}`;
+  const r = req[f.id], v = r && r.params && p.name in r.params ? r.params[p.name] : vals[p.key];
+  const range = rangeText(p), label = esc(p.label || p.name) + (range ? ` <span class="rng">(${esc(range)})</span>` : "");
+  if (p.readonly) {
+    return `<div class="param"><span class="plabel">${esc(p.label || p.name)}</span><div class="ro">${esc(toText(p, v) || "—")}</div>` +
+      `<small>${p.hint ? esc(p.hint) + "; " : ""}меняется в lean.toml</small></div>`;
+  }
+  const wide = ["list", "set", "people", "watch"].includes(p.type) || (p.type === "str" && (p.max || 0) > 200);
+  const text = id in rawText ? rawText[id] : toText(p, v);
+  const err = keyErrors[p.key];
+  const aria = err ? ` aria-invalid="true" aria-describedby="e-${id}"` : (p.hint ? ` aria-describedby="h-${id}"` : "");
+  let ctl;
+  if (p.type === "choice") ctl = `<select id="${id}" data-f="${f.id}" data-p="${esc(p.name)}"${aria}>` +
+    p.choices.map((c) => `<option${c === v ? " selected" : ""}>${esc(c)}</option>`).join("") + "</select>";
+  else if (wide) ctl = `<textarea id="${id}" data-f="${f.id}" data-p="${esc(p.name)}" rows="${Math.max(2, Math.min(6, text.split("\n").length))}"${aria}>${esc(text)}</textarea>`;
+  else {
+    const t = p.type === "int" || p.type === "number" ? "number" : "text";
+    const extra = t === "number" ? `${"min" in p ? ` min="${p.min}"` : ""}${"max" in p ? ` max="${p.max}"` : ""} step="${p.type === "int" ? 1 : "any"}" inputmode="decimal"` : "";
+    ctl = `<input id="${id}" type="${t}" data-f="${f.id}" data-p="${esc(p.name)}" value="${esc(text)}"${extra}${aria}>`;
+  }
+  return `<div class="param${wide ? " wide" : ""}"><label for="${id}">${label}</label>${ctl}` +
+    `${err ? `<div class="perr" id="e-${id}" role="alert">${esc(err)}</div>` : ""}` +
+    `${p.hint ? `<small id="h-${id}">${esc(p.hint)}</small>` : ""}</div>`;
+}
+
+function radioHtml(f, st, explicit) {
+  const opt = f.options.find((o) => o.value === st.option);
+  const implicit = opt && opt.default && (f.keys || []).some((k) => k.endsWith(".mode") && !explicit.has(k));
+  return `<div class="seg" role="radiogroup" aria-label="${esc(f.title)}">` + f.options.map((o) =>
+    `<label><input type="radio" id="r-${f.id}-${esc(o.value)}" name="r-${f.id}" value="${esc(o.value)}" data-radio="${f.id}"${o.value === st.option ? " checked" : ""}>` +
+    `<span class="opt">${esc(o.label)}${o.default ? ' <span class="def">(по умолчанию)</span>' : ""}<span class="oe">${esc(o.explain)}</span></span></label>`).join("") +
+    `</div>${opt ? `<div class="oexp">${esc(opt.explain)}${implicit ? " · в lean.toml режим не задан, действует значение по умолчанию" : ""}</div>` : ""}`;
+}
+
+// per-function view state, shared by the row and the station index
+function fnView(f, vals) {
+  const st = current(f), reasons = unmet(f, vals);
+  const shownKeys = new Set((f.params || []).filter((p) => paramVisible(p, vals) && !p.readonly).map((p) => p.key));
+  const errs = (fnErrors[f.id] || []).filter((e) => !(e.key && shownKeys.has(e.key) && st.on));
+  const hasErr = (fnErrors[f.id] || []).length > 0;
+  const bad = hasErr || reasons.some((r) => r.active && st.on);
+  return {st, reasons, errs, hasErr, bad};
+}
+
+function fnHtml(f, vals) {
+  const {st, reasons, errs, hasErr} = fnView(f, vals);
+  const off = !st.on, ctlId = `c-${f.id}`;
+  let control = "", body = "";
+  // a switch whose dependency lies in another function cannot be switched on; its hint says what to change
+  const blocked = off && f.control !== "always" && f.control !== "radio" && reasons.some((r) => !r.own);
+  if (f.control === "always") control = `<div class="dot" title="работает всегда">${LOCK}</div>`;
+  else if (f.control !== "radio") control = `<span class="switch"><input type="checkbox" role="switch" id="${ctlId}" data-toggle="${f.id}"${st.on ? " checked" : ""}${blocked ? " disabled" : ""} aria-describedby="d-${f.id}"><span class="track"></span></span>`;
+  else { control = `<div class="dot" aria-hidden="true"><i class="sel"></i></div>`; body += `<div class="radios">${radioHtml(f, st, new Set(snap.explicit || []))}</div>`; }
+  const note = notes[f.id];
+  let hints = "";
+  if (note) {
+    hints = `<div class="note">${esc(note.text)}${note.back ? ` <button type="button" class="link" data-setradio="${esc(note.back.radio)}" data-value="${esc(note.back.value)}">Вернуть: выбрать «${esc(note.back.label)}»</button>` : ""}</div>`;
+  } else {
+    hints = reasons.filter((r) => !(hasErr && r.active && st.on)).map((r) => r.active && st.on
+      ? `<div class="hint bad">Не сработает: ${esc(r.hint)}</div>` : `<div class="hint">Чтобы включить: ${esc(r.hint)}</div>`).join("");
+  }
+  const err = errs.length ? errs.map((e) => `<div class="ferr" role="alert">${esc(e.message)}</div>`).join("") : "";
+  const shown = (f.params || []).filter((p) => paramVisible(p, vals));
+  const params = shown.length ? `<div class="params"${st.on ? "" : " hidden"}>${shown.map((p) => paramHtml(f, p, vals)).join("")}</div>` : "";
+  return `<li class="fn${off ? " off" : ""}" data-id="${f.id}"><div class="frow">${control}<div class="ftext">` +
+    `<div class="ftitle">${f.control === "radio" ? esc(f.title) : f.control === "always" ? esc(f.title) : `<label for="${ctlId}">${esc(f.title)}</label>`}${f.control === "always" ? '<span class="always">работает всегда</span>' : ""}</div>` +
+    `<div class="fexp" id="d-${f.id}">${esc(f.explain)}</div>${body}${hints}${note ? "" : ""}${err}<div class="fkeys">${esc((f.keys || []).join(" · "))}</div></div></div>${params}</li>`;
+}
+
+function render(keepFocus) {
+  const active = document.activeElement, focusId = active && active.id, sel = active && "selectionStart" in active ? [active.selectionStart, active.selectionEnd] : null;
+  const vals = draftValues();
+  $("project").textContent = snap.project;
+  const m = snap.master ? fn(snap.master.id) : null;
+  $("mode").textContent = m ? " · " + optLabel(m, stateOf(m, snap.values).option) : "";
+  const path = snap.config || "", parts = path.split("/");
+  $("cfgpath").textContent = parts.length > 2 ? "…/" + parts.slice(-2).join("/") : path;
+  $("cfgpath").title = path;
+  $("cfgpath").setAttribute("aria-label", "файл настройки: " + path);
+  if (m) {
+    const st = current(m);
+    const opt = m.options.find((o) => o.value === st.option);
+    $("master").innerHTML = `<div class="master" data-mode="${esc(st.option)}"><span class="lamp" aria-hidden="true"></span><div class="mtext"><div class="mtitle">${esc(m.title)}</div>` +
+      `<div class="mexp">${esc(opt ? opt.label + " — " + opt.explain : m.explain)}</div></div>` + radioHtml(m, st, new Set()).replace(/<div class="oexp">[\s\S]*$/, "") + "</div>";
+  }
+  $("index").innerHTML = snap.stations.map((s) => {
+    const fs = s.functions.map((sf) => fn(sf.id));
+    const bad = fs.some((f) => fnView(f, vals).bad), chg = fs.some((f) => changedFns.has(f.id));
+    const mk = bad ? '<i class="mk bad" aria-label="есть ошибка">⚠</i>' : chg ? '<i class="mk chg" aria-label="есть изменения">●</i>' : '<i class="mk ok" aria-label="в порядке">✓</i>';
+    return `<li><a href="#st-${s.id}"><span class="n">${s.n}</span>${esc(s.title)} ${mk}</a></li>`;
+  }).join("");
+  $("chain").innerHTML = snap.stations.map((s) => `<li class="station" id="st-${s.id}"><span class="node" aria-hidden="true">${s.n}</span><h2><span class="sn">${s.n}</span>${esc(s.title)}</h2>` +
+    `<p class="sexp">${esc(s.explain)}</p><ol class="card">${s.functions.map((sf) => fnHtml(fn(sf.id), vals)).join("")}</ol></li>`).join("");
+  if (keepFocus && focusId) { const el = $(focusId); if (el) { el.focus({preventScroll: true}); if (sel && "setSelectionRange" in el) try { el.setSelectionRange(sel[0], sel[1]); } catch (e) {} } }
+}
+
+function payload(extra) { return JSON.stringify(Object.assign({functions: req, base_sha: snap.base_sha}, extra || {})); }
+async function post(path, extra) {
+  const res = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json", "X-Lean-Setup-Token": TOKEN}, body: payload(extra)});
+  const data = await res.json().catch(() => ({error: "ответ сервера не разобран"}));
+  if (!res.ok && res.status !== 422) throw new Error(data.error || ("HTTP " + res.status));  // 422 = refusal with errors
+  return data;
+}
+function setStatus(text, cls) { const s = $("status"); s.textContent = text; s.className = "status " + cls; }
+function setSummary(items) {
+  const line = $("sumline");
+  if (!items || !items.length) { line.hidden = true; line.textContent = ""; return; }
+  line.hidden = false;
+  line.innerHTML = esc(items.map((x) => x.text).join(" · ")) + ' <span class="more">· строки lean.toml ↓</span>';
+}
+function markStale(line, stale) {
+  if (!(line.startsWith("+") || line.startsWith(" ")) || line.startsWith("+++")) return "";
+  for (const s of stale) {
+    const body = s.comment.replace(/^#\s*/, "").replace(/^\(было: [^)]*\)\s*/, "");
+    if (body && line.includes(body) && (line.startsWith("+") || s.key.startsWith("["))) return ` <span class="warn">⚠ комментарий мог устареть</span>`;
+  }
+  return "";
+}
+function showResult(res, manual) {
+  lastRes = res;
+  fnErrors = {}; keyErrors = {};
+  const errs = res.errors || [];
+  for (const e of errs) {
+    if (e.function) (fnErrors[e.function] = fnErrors[e.function] || []).push(e);
+    if (e.key) keyErrors[e.key] = e.message;
+  }
+  $("errors").innerHTML = errs.map((e) => `<li>${esc(e.message)}</li>`).join("");
+  const summary = res.summary || [], stale = res.stale || [];
+  changedFns = new Set(summary.map((x) => x.function));
+  $("summary").innerHTML = summary.map((x) => `<li>${esc(x.text)}</li>`).join("");
+  $("stale").innerHTML = stale.map((x) => `<li>⚠ Строка ${x.line}: ${esc(x.message)} — <code>${esc(x.comment)}</code></li>`).join("");
+  const diff = res.diff || "";
+  $("diff").innerHTML = diff ? diff.split("\n").map((l) => {
+    const cls = l.startsWith("@@") ? "hunk" : l.startsWith("+") && !l.startsWith("+++") ? "add" : l.startsWith("-") && !l.startsWith("---") ? "del" : "";
+    const warn = markStale(l, stale);
+    return (cls ? `<span class="${cls}">${esc(l)}</span>` : esc(l)) + warn; }).join("\n")
+    : `<span class="empty">${errs.length ? "Файл не будет изменён, пока есть ошибки." : "Изменений пока нет — включите или настройте функцию."}</span>`;
+  render(true);
+  setSummary(res.ok ? summary : []);
+  $("apply").disabled = !(res.ok && diff);
+  if (manual && errs.length) focusFirstError();
+}
+function focusFirstError() {
+  let el = document.querySelector('#chain [aria-invalid="true"]');
+  if (!el) { const row = document.querySelector("#chain .ferr"); const li = row && row.closest(".fn"); el = li && li.querySelector("input:not([disabled]), select, textarea, button"); }
+  if (!el) el = $("errors").firstElementChild ? $("changes") : null;
+  if (el) { if (el === $("changes")) el.setAttribute("tabindex", "-1"); el.focus({preventScroll: true}); el.scrollIntoView({block: "center", behavior: "smooth"}); }
+}
+async function check(manual) {
+  const my = ++seq;
+  if (!Object.keys(req).length) { showResult({ok: true, diff: ""}, manual); setStatus("Изменений нет.", "wait"); return null; }
+  setStatus("Проверяю…", "wait");
+  try {
+    const res = await post("/api/setup/preview");
+    if (my !== seq) return null;
+    showResult(res, manual);
+    const n = (res.summary || []).length || (res.changes || []).length;
+    if (res.ok) setStatus(n ? `Проверка пройдена — изменений: ${n}.` : "Изменений нет.", n ? "ok" : "wait");
+    else setStatus(`Есть ошибки (${(res.errors || []).length}) — исправьте отмеченное.`, "bad");
+    return res;
+  } catch (e) { setStatus("Не удалось проверить: " + e.message, "bad"); return null; }
+}
+function schedule() { clearTimeout(timer); $("apply").disabled = true; timer = setTimeout(() => check(false), 350); }
+
+async function apply() {
+  clearTimeout(timer);
+  const res = await check(true);
+  if (!res || !res.ok || !res.diff) return;
+  const n = (res.summary || []).length || (res.changes || []).length;
+  if (!window.confirm(`Сохранить изменения (${n}) в lean.toml и перезапустить технолога? Линия остановится на несколько секунд.`)) {
+    setStatus("Не сохранено — вы отменили перезапуск.", "wait"); return;
+  }
+  setStatus("Сохраняю…", "wait"); $("apply").disabled = true;
+  try {
+    const out = await post("/api/setup/apply", {restart: true});
+    if (!out.ok) { showResult(out, true); setStatus("Не сохранено: " + ((out.errors || [])[0] || {}).message, "bad"); return; }
+    const rs = out.restart;
+    const restartText = !rs ? "" : rs.detached ? " Технолог перезапускается — панель вернётся через несколько секунд." : rs.ok ? " Технолог перезапущен." : " Перезапуск не удался: " + ((rs.steps || []).map((s) => s.cmd + " → " + s.rc).join(", "));
+    req = {}; notes = {}; fnErrors = {}; keyErrors = {}; rawText = {}; cascaded = {};
+    await load();
+    showResult({ok: true, diff: ""});
+    setStatus(`Сохранено. Копия: ${out.backup || "—"}.${restartText}`, rs && !rs.ok ? "bad" : "ok");
+  } catch (e) { setStatus("Не сохранено: " + e.message, "bad"); }
+}
+
+function pickRadio(fid, value) {
+  const f = fn(fid); if (!f) return;
+  touch(f).option = value;
+  if (f.id === "release") cascade();
+}
+document.addEventListener("change", (ev) => {
+  const t = ev.target;
+  if (t.id === "showkeys") { document.body.classList.toggle("showkeys", t.checked); try { localStorage.setItem("lean-setup-keys", t.checked ? "1" : ""); } catch (e) {} return; }
+  if (t.dataset.toggle) { const f = fn(t.dataset.toggle); touch(f).on = t.checked; delete notes[f.id]; delete cascaded[f.id]; }
+  else if (t.dataset.radio) pickRadio(t.dataset.radio, t.value);
+  else return;
+  render(true); schedule();
+});
+document.addEventListener("click", (ev) => {
+  const b = ev.target.closest("button[data-setradio]"); if (!b) return;
+  pickRadio(b.dataset.setradio, b.dataset.value);
+  render(false); schedule();
+  const r = $(`r-${b.dataset.setradio}-${b.dataset.value}`); if (r) r.focus();
+});
+document.addEventListener("input", (ev) => {
+  const t = ev.target; if (!t.dataset.p) return;
+  const f = fn(t.dataset.f), p = (f.params || []).find((x) => x.name === t.dataset.p);
+  if (!p || p.readonly) return;
+  rawText[t.id] = t.value;
+  touch(f).params[p.name] = fromText(p, t.value);
+  schedule();
+});
+$("check").addEventListener("click", () => { clearTimeout(timer); check(true); });
+$("apply").addEventListener("click", apply);
+try { if (localStorage.getItem("lean-setup-keys")) { $("showkeys").checked = true; document.body.classList.add("showkeys"); } } catch (e) {}
+
+async function load() {
+  const res = await fetch("/api/setup", {headers: {"Accept": "application/json"}});
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  snap = data;
+  funcs = [...(snap.master ? [snap.master] : []), ...snap.stations.flatMap((s) => s.functions)];
+  render(false);
+}
+load().then(() => {
+  $("apply").disabled = true;
+  const bad = snap.issues || [];
+  setStatus(bad.length ? "В текущей настройке нарушены зависимости: " + bad.map((i) => i.message).join("; ") : "Текущая настройка загружена.", bad.length ? "bad" : "wait");
+}).catch((e) => {
+  $("chain").innerHTML = `<li class="loadfail" role="alert">Настройка не загрузилась: ${esc(e.message)}</li>`;
+  setStatus("Ошибка загрузки.", "bad"); $("check").disabled = $("apply").disabled = true;
+});
+</script>
+</body>
+</html>
