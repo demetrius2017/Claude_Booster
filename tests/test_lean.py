@@ -74,6 +74,25 @@ if "решения владельца" in first:
         task = get("/api/workspace?task=" + tid)["task"]
         post({"kind": "task", "id": tid, "actor": actor, "version": task["version"], "fields": {"lean_note": "чужая правка"}})
     sys.exit(0)
+if "· стратег ·" in first:
+    # scenario["strategy"] = {"cards": {id: verdict dict}, "releases": {id: verdict dict}, "findings": [...], "silent": bool}
+    plan = scenario.get("strategy", {})
+    with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"first": first, "tid": "strategy", "brief": brief}) + "\n")
+    if plan.get("silent"):
+        sys.exit(0)
+    if "ретроспектива" in first:
+        answer = {"findings": plan.get("findings", []), "summary": "итог ретроспективы"}
+    else:
+        ins = brief.split("## Ворота на выходе", 1)[0]
+        outs = brief.split("## Ворота на выходе", 1)[1] if "## Ворота на выходе" in brief else ""
+        answer = {"cards": [], "releases": []}
+        for cid in re.findall(r'^### (\S+) · ', ins, re.M):
+            answer["cards"].append({"id": cid, **plan.get("cards", {}).get(cid, {"verdict": "accept", "why": "шаг видения 1"})})
+        for cid, cand in re.findall(r'^### (\S+) · .* · версия (\S+)$', outs, re.M):
+            answer["releases"].append({"id": cid, "candidate": cand, **plan.get("releases", {}).get(cid, {"verdict": "ok", "why": "по стратегии"})})
+    print("Готово.\n```json\n" + json.dumps(answer, ensure_ascii=False) + "\n```")
+    sys.exit(0)
 tid = re.search(r'карточка (\S+)', first).group(1)
 with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as fh:
     fh.write(json.dumps({"first": first, "tid": tid, "home": os.environ.get("CODEX_HOME", "")}) + "\n")
@@ -4454,3 +4473,460 @@ def test_result_probe_brief_fails_a_hidden_change(tmp_path):
     assert "news_title" in brief and "git diff" in brief
     ex = mod.brief_executor(cfg, dict(t, status="in_progress"), "lean-executor")
     assert "FAIL «это изменение» — поставь work_kind = change" in ex
+
+
+# ───────────── strategist: mission, vision and strategy as the line's filter ─────────────
+
+STRATEGY_DOC = ("# Стратегия проекта\n\n## Миссия\nПродукт считает смету сам.\n\n## Видение\nСметчик только проверяет итог.\n\n"
+                "## Стратегия\nКаждое решение, которое можно автоматизировать, делает продукт.\n")
+STRATEGY_ON = 'enabled = true\npath = "docs/strategy.md"'
+
+
+def _strategy(tmp_path, strategy=STRATEGY_ON, limits="", extra="", doc=STRATEGY_DOC):
+    mod, cfg, state = _offline(tmp_path, limits, extra_toml=f"[strategy]\n{strategy}\n{extra}")
+    if doc is not None:
+        (cfg.root / "docs").mkdir(exist_ok=True)
+        (cfg.root / "docs" / "strategy.md").write_text(doc, encoding="utf-8")
+    return mod, cfg, state
+
+
+def _open_card(tid, **extra):
+    return {"id": tid, "version": 1, "status": "open", "title": f"Карточка {tid}", "criterion": f"крит {tid}", "priority": "P1", **extra}
+
+
+def _types(a, kind):
+    return [x for x in a.actions if x["type"] == kind]
+
+
+@pytest.mark.parametrize("toml,needle", [
+    ('[strategy]\nenabled = true', "strategy.enabled = true требует strategy.path"),
+    ('[strategy]\nenabled = "yes"\npath = "s.md"', "strategy.enabled"),
+    ('[strategy]\npath = "/etc/strategy.md"', "strategy.path"),
+    ('[strategy]\npath = "../strategy.md"', "strategy.path"),
+    ('[strategy]\npath = "s.md"\nbatch = 0', "strategy.batch"),
+    ('[strategy]\npath = "s.md"\nbatch = 11', "strategy.batch"),
+    ('[strategy]\npath = "s.md"\nstrategy_cooldown_minutes = 0', "strategy.strategy_cooldown_minutes"),
+    ('[strategy]\npath = "s.md"\nstrategy_per_day = 0', "strategy.strategy_per_day"),
+    ('[strategy]\npath = "s.md"\nexempt_sources = "владелец"', "strategy.exempt_sources"),
+    ('[strategy]\npath = "s.md"\nexempt = []', "[strategy]: неизвестные ключи"),
+])
+def test_strategy_config_validation(tmp_path, toml, needle):
+    with pytest.raises(Exception) as info:
+        _offline(tmp_path, extra_toml=toml)
+    assert type(info.value).__name__ == "LeanError" and needle in str(info.value) and info.value.code == 2, info.value
+
+
+def test_strategy_config_defaults_and_values(tmp_path):
+    mod, cfg, _ = _offline(tmp_path)
+    assert cfg.strategy == {"enabled": False, "path": "", "batch": 5, "strategy_cooldown_minutes": 10, "strategy_per_day": 48,
+                            "exempt_sources": []}
+    with pytest.raises(mod.LeanError, match="таблицей"):
+        mod.load_strategy(1)
+    mod, cfg, _ = _strategy(tmp_path / "b", STRATEGY_ON + '\nbatch = 2\nexempt_sources = [" владелец "]')
+    assert cfg.strategy["enabled"] and cfg.strategy["batch"] == 2 and cfg.strategy["exempt_sources"] == ["владелец"]
+
+
+def test_strategy_disabled_changes_nothing(tmp_path):
+    def run(sub, toml):
+        mod, cfg, state = _offline(tmp_path / sub, "idle_minutes = 60", extra_toml=toml, extra_board='enforce = true')
+        audits = [{**x, "updated_at": _at(mod, -1)} for x in _probe_audits("r1", "v1")]
+        data = {"tasks": [_open_card("c1"), {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1",
+                                             "criterion": "крит"},
+                          {"id": "h1", "version": 1, "status": "hold", "title": "Ждёт", "blocker": "x", "blocker_owner": "Инженер",
+                           "due": _at(mod, 48)}], "entries": audits}
+        a = mod.assess(data, cfg, state)
+        _, notes = _notes(mod, cfg, state, a)
+        return [(x["type"], x.get("task_id")) for x in a.actions], a.violations, mod.standing_lines(cfg, a), notes["lean-status"]["body"]
+    base = run("none", "")
+    assert base == run("off", '[strategy]\nenabled = false\npath = "docs/strategy.md"')
+    assert ("dispatch", "c1") in base[0] and not any("стратег" in v.lower() for v in base[1])
+    assert "Стратег" not in base[3]
+
+
+def test_strategy_gate_holds_dispatch_until_verdict_for_current_criterion(tmp_path):
+    mod, cfg, state = _strategy(tmp_path)
+    card = _open_card("c1")
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    assert not _types(a, "dispatch"), a.actions
+    st = _types(a, "strategize")
+    assert len(st) == 1 and st[0]["task_ids"] == ["c1"] and st[0]["releases"] == [], st
+    assert any(v.startswith("Очередь ждёт (1): сверка со стратегией — c1") for v in a.violations), a.violations
+    assert a.metrics["strategy_waits_in"] == 1 and a.metrics["strategist"] == "запуск"
+    assert any(line.startswith("Стратег: запуск · ждут сверки: на входе 1") for line in mod.standing_lines(cfg, a))
+    accepted = {**card, "strategy_verdict": "accept", "strategy_crit": mod.strategy_crit(cfg, card)}
+    a = mod.assess({"tasks": [accepted], "entries": []}, cfg, state)
+    assert [x["task_id"] for x in _types(a, "dispatch")] == ["c1"] and not _types(a, "strategize")
+    changed = {**accepted, "criterion": "другой критерий", "version": 2}  # a changed criterion takes the verdict away
+    a = mod.assess({"tasks": [changed], "entries": []}, cfg, state)
+    assert not _types(a, "dispatch") and _types(a, "strategize")[0]["task_ids"] == ["c1"]
+
+
+def test_strategy_exempt_source_passes_and_stays_exempt_after_lean_writes(tmp_path):
+    mod, cfg, state = _strategy(tmp_path, STRATEGY_ON + '\nexempt_sources = ["владелец"]')
+    card = _open_card("own", actor="владелец")
+    a = mod.assess({"tasks": [card, _open_card("other", priority="P2")], "entries": []}, cfg, state)
+    assert [x["task_id"] for x in _types(a, "dispatch")] == ["own"]
+    assert _types(a, "strategize")[0]["task_ids"] == ["other"]
+    a = mod.assess({"tasks": [{**card, "actor": "lean", "version": 2}], "entries": []}, cfg, state)
+    assert [x["task_id"] for x in _types(a, "dispatch")] == ["own"], a.actions
+
+
+def test_strategy_reopened_reject_is_the_persons_decision(tmp_path):
+    mod, cfg, state = _strategy(tmp_path)
+    card = _open_card("c1")
+    rejected = {**card, "strategy_verdict": "reject", "strategy_crit": mod.strategy_crit(cfg, card), "strategy_why": "не по стратегии"}
+    a = mod.assess({"tasks": [{**rejected, "deferred": "yes"}], "entries": []}, cfg, state)
+    assert not _types(a, "dispatch") and not _types(a, "strategize")
+    a = mod.assess({"tasks": [rejected], "entries": []}, cfg, state)  # a person took it out of «Отложено»
+    assert [x["task_id"] for x in _types(a, "dispatch")] == ["c1"]
+    assert any("человек вернул её в очередь" in v for v in a.violations)
+
+
+def test_strategy_unreadable_document_fails_closed_and_doctor_warns(tmp_path, capsys):
+    mod, cfg, state = _strategy(tmp_path, doc=None)
+    a = mod.assess({"tasks": [_open_card("c1")], "entries": []}, cfg, state)
+    assert not _types(a, "dispatch") and not _types(a, "strategize")
+    assert any(v.startswith("Стратегия: docs/strategy.md не читается") for v in a.violations), a.violations
+    assert a.metrics["strategist"] == "документ стратегии не читается"
+    mod.doctor(cfg)
+    assert any(w.startswith("strategy.path: docs/strategy.md не читается") for w in json.loads(capsys.readouterr().out)["warnings"])
+    (cfg.root / "docs").mkdir()
+    (cfg.root / "docs" / "strategy.md").write_text("### МИССИЯ проекта\nx\n## Стратегии развития\ny\n", encoding="utf-8")
+    mod.doctor(cfg)
+    report = json.loads(capsys.readouterr().out)
+    assert report["strategy"]["missing_sections"] == ["Видение"]
+    assert any("нет разделов «Видение»" in w for w in report["warnings"]), report["warnings"]
+    assert mod.strategy_sections("## Mission\n## Vision\n## Strategy\n") == []
+
+
+def test_strategy_waiting_cards_keep_the_planner_off_and_are_named_by_the_andon(tmp_path, monkeypatch):
+    mod, cfg, state = _strategy(tmp_path, limits="idle_minutes = 60\nplan_after_minutes = 1",
+                                extra='[planner]\nenabled = true\nsources = ["docs/strategy.md"]\nmin_queue = 1')
+    state.data["runs"]["strategist-1"] = {"role": "strategist", "task_id": "", "status": "exited", "dir": str(tmp_path),
+                                          "started_at": mod.iso(mod.now() - mod.timedelta(minutes=1))}
+    state.data["strategy_tries"] = {}
+    a = mod.assess({"tasks": [_open_card("c1")], "entries": []}, cfg, state)
+    assert a.metrics["planner"] == "в очереди есть работа", a.metrics["planner"]
+    assert a.metrics["strategist"].startswith("пауза после запуска")
+    assert a.metrics["idle_minutes"] is None  # the strategist will move it: flow, not an idle line
+    cfg.strategy["strategy_per_day"] = 1  # the strategist cannot run today: the line stands, the andon says why
+    _shift(monkeypatch, mod, 30)
+    a = mod.assess({"tasks": [_open_card("c1")], "entries": []}, cfg, state)
+    _shift(monkeypatch, mod, 120)
+    a = mod.assess({"tasks": [_open_card("c1")], "entries": []}, cfg, state)
+    head = next(v for v in a.violations if v.startswith("АНДОН: линия стоит"))
+    assert "очередь ждёт сверки со стратегией" in head and "ждут стратега 1 (стратег: исчерпан лимит 1" in head, head
+
+
+def test_strategy_no_verdict_twice_goes_to_the_owner(tmp_path):
+    mod, cfg, state = _strategy(tmp_path, STRATEGY_ON, extra='[decider]\nowner_names = ["Иван Петров"]')
+    card = _open_card("c1")
+    state.data["strategy_tries"] = {f"in:c1:{mod.strategy_crit(cfg, card)}": 2}
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    hold = _types(a, "strategy_hold")
+    assert len(hold) == 1 and hold[0]["fields"]["status"] == "hold" and hold[0]["fields"]["blocker_owner"] == "Иван Петров"
+    assert not _types(a, "strategize") and not _types(a, "dispatch")
+
+
+def test_strategy_stuck_input_hold_is_the_owners_and_an_answer_without_verdict_retries(tmp_path):
+    mod, cfg, state = _strategy(tmp_path, STRATEGY_ON, extra='[decider]\nenabled = true\nowner_names = ["Иван"]')
+    card = _open_card("c1")
+    key = f"in:c1:{mod.strategy_crit(cfg, card)}"
+    state.data["strategy_tries"] = {key: 2}
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    hold = _types(a, "strategy_hold")[0]
+    assert hold["fields"]["escalated_to_owner"] == "yes" and hold["fields"]["escalation_reason"], hold
+    state.data["returns"][hold["key"]] = mod.iso()
+    a = mod.assess({"tasks": [{**card, **hold["fields"], "version": 2}], "entries": []}, cfg, state)
+    assert not _types(a, "decide"), a.actions  # escalated: the owner decides, not the decider agent
+    a = mod.assess({"tasks": [{**card, "version": 3}], "entries": []}, cfg, state)  # back to open without a verdict
+    assert not _types(a, "dispatch") and _types(a, "strategize")[0]["task_ids"] == ["c1"], a.actions
+    assert key not in state.data["strategy_tries"] and hold["key"] not in state.data["returns"]
+
+
+def test_strategy_exempt_is_the_cards_source_not_its_last_writer(tmp_path):
+    mod, cfg, state = _strategy(tmp_path, STRATEGY_ON + '\nexempt_sources = ["владелец"]', extra='[release]\nmode = "executor"')
+    card = _open_card("p1", proposed_by="lean-planner", actor="lean-planner")
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    assert _types(a, "strategize")[0]["task_ids"] == ["p1"]
+    edited = {**card, "actor": "владелец", "version": 2, "strategy_verdict": "accept", "strategy_crit": mod.strategy_crit(cfg, card)}
+    mod.assess({"tasks": [edited], "entries": []}, cfg, state)  # the owner fixed a typo: not a new source
+    assert mod.strategy_input_state(cfg, edited, state.data["tasks"]["p1"]) == "pass"
+    ready = {**edited, "status": "ready", "candidate": "v9", "actor": "lean-executor", "version": 5,
+             "news_title": "Добавили ручное подтверждение инженером"}
+    a = mod.assess({"tasks": [ready], "entries": _probe_audits("p1", "v9")}, cfg, state)
+    assert not _types(a, "release") and _types(a, "strategize")[0]["releases"] == [{"task_id": "p1", "candidate": "v9"}], a.actions
+    assert not state.data["tasks"]["p1"].get("strategy_exempt")
+
+
+def test_strategy_train_waits_for_a_mates_output_verdict(tmp_path):
+    mod, cfg, state = _strategy(tmp_path, extra='[release]\nmode = "executor"')
+    x = {"id": "x", "version": 1, "status": "ready", "title": "X", "candidate": "v2", "criterion": "к", "news_title": "X сам", "priority": "P1"}
+    y = {"id": "y", "version": 1, "status": "ready", "title": "Y", "candidate": "v2", "criterion": "к", "news_title": "Y сам", "priority": "P2"}
+    x.update({"strategy_release": "ok", "strategy_release_candidate": "v2", "strategy_release_fp": mod.strategy_release_fp(cfg, x)})
+    state.data["releases"]["x:v2"] = {"recombined": True}
+    state.data["releases"]["y:v2"] = {"recombined": True}
+    audits = _probe_audits("x", "v2") + _probe_audits("y", "v2")
+    a = mod.assess({"tasks": [x, y], "entries": audits}, cfg, state)
+    assert not _types(a, "release") and _types(a, "strategize")[0]["releases"] == [{"task_id": "y", "candidate": "v2"}], a.actions
+    yb = {**y, "strategy_release": "block", "strategy_release_candidate": "v2", "strategy_release_fp": mod.strategy_release_fp(cfg, y)}
+    a = mod.assess({"tasks": [x, yb], "entries": audits}, cfg, state)
+    assert not _types(a, "release") and any(v.startswith("x: общая версия v2") and "стратег: остановил" in v for v in a.violations), a.violations
+    yo = {**yb, "strategy_release": "ok"}
+    a = mod.assess({"tasks": [x, yo], "entries": audits}, cfg, state)
+    assert sorted(c["task_id"] for r in _types(a, "release") for c in r.get("cards") or [r]) == ["x", "y"], a.actions
+
+
+def _release_strategy(tmp_path, **fields):
+    mod, cfg, state = _strategy(tmp_path, extra='[release]\nmode = "executor"')
+    card = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1", "criterion": "крит",
+            "news_title": "Смета считает кабель сама", **fields}
+    return mod, cfg, state, card
+
+
+def test_strategy_output_gate_checks_once_per_candidate_and_news(tmp_path):
+    mod, cfg, state, card = _release_strategy(tmp_path)
+    audits = _probe_audits("r1", "v1")
+    a = mod.assess({"tasks": [card], "entries": audits}, cfg, state)
+    assert not _types(a, "release"), a.actions
+    st = _types(a, "strategize")
+    assert st and st[0]["releases"] == [{"task_id": "r1", "candidate": "v1"}] and st[0]["task_ids"] == []
+    assert any("r1 (v1) ждёт сверки со стратегией" in x for x in mod.standing_lines(cfg, a)), mod.standing_lines(cfg, a)
+    ok = {**card, "strategy_release": "ok", "strategy_release_candidate": "v1", "strategy_release_fp": mod.strategy_release_fp(cfg, card)}
+    a = mod.assess({"tasks": [ok], "entries": audits}, cfg, state)
+    assert [x["task_id"] for x in _types(a, "release")] == ["r1"] and not _types(a, "strategize")  # not checked again
+    renewed = {**ok, "news_title": "Добавили ручное подтверждение инженером", "version": 2}  # new news: a new check
+    a = mod.assess({"tasks": [renewed], "entries": audits}, cfg, state)
+    assert not _types(a, "release") and _types(a, "strategize")[0]["releases"] == [{"task_id": "r1", "candidate": "v1"}]
+    blocked = {**ok, "strategy_release": "block", "strategy_release_why": "ручное подтверждение против стратегии"}
+    a = mod.assess({"tasks": [blocked], "entries": audits}, cfg, state)
+    assert not _types(a, "release") and not _types(a, "strategize")
+    assert any(v.startswith("r1: стратег остановил выпуск v1: ручное подтверждение") for v in a.violations), a.violations
+
+
+def test_strategy_report_only_override_does_not_gate(tmp_path):
+    mod, cfg, state = _strategy(tmp_path, extra="[enforce]\nstrategy = false")
+    cfg.enforce = True
+    a = mod.assess({"tasks": [_open_card("c1")], "entries": []}, cfg, state)
+    assert [x["task_id"] for x in _types(a, "dispatch")] == ["c1"] and not _types(a, "strategize")
+    assert any("не сверена со стратегией — [enforce] strategy выключен" in v for v in a.violations)
+
+
+def test_strategy_answer_parser_reads_fences_jsonl_and_last_file(tmp_path):
+    mod = _load_module()
+    ans = {"cards": [{"id": "c1", "verdict": "accept"}]}
+    assert mod.parse_json_answer("Итог:\n```json\n" + json.dumps(ans) + "\n```") == ans
+    event = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(ans)}})
+    assert mod.parse_json_answer('{"type":"turn.started"}\n' + event + "\n") == ans
+    assert mod.parse_json_answer("нет ответа {не json}") is None
+    (tmp_path / "last.md").write_text(json.dumps(ans), encoding="utf-8")
+    (tmp_path / "stdout.log").write_text('{"cards": []}', encoding="utf-8")
+    assert mod.worker_answer(tmp_path) == ans
+
+
+def test_strategy_malformed_answer_is_no_verdict_not_a_crash(tmp_path):
+    mod, cfg, state = _strategy(tmp_path)
+    card = _open_card("c1")
+    crit = mod.strategy_crit(cfg, card)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "last.md").write_text('{"cards": 5, "releases": true}', encoding="utf-8")
+    r = {"batch": {"c1": crit}, "releases": {}, "dir": str(run_dir)}
+    mod.strategist_effect(cfg, state, None, "run1", r, {"tasks": [card]})
+    assert state.data["strategy_tries"] == {f"in:c1:{crit}": 1}
+    assert mod.answer_items({"findings": {"id": "x"}}, "findings") == [] and mod.answer_items(None, "cards") == []
+
+
+def test_strategy_stuck_output_hold_answered_without_ok_retries_and_in_release_news_points_to_the_version(tmp_path):
+    mod, cfg, state = _strategy(tmp_path, extra='[release]\nmode = "executor"')
+    card = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1", "criterion": "крит",
+            "news_title": "Смета считает кабель сама", "news_path": "news/r1.md"}
+    key = f"out:r1:v1:{mod.strategy_release_fp(cfg, card)}"
+    state.data["strategy_tries"] = {key: 2}
+    audits = _probe_audits("r1", "v1")
+    hold = _types(mod.assess({"tasks": [card], "entries": audits}, cfg, state), "strategy_hold")[0]
+    state.data["returns"][hold["key"]] = mod.iso()
+    a = mod.assess({"tasks": [{**card, "version": 3}], "entries": audits}, cfg, state)  # back to ready, no ok
+    assert not _types(a, "release") and _types(a, "strategize")[0]["releases"] == [{"task_id": "r1", "candidate": "v1"}], a.actions
+    (cfg.root / "news").mkdir()
+    (cfg.root / "news" / "r1.md").write_text("старый текст из рабочей копии", encoding="utf-8")
+    assert mod.release_news_text(cfg, card, "v1") == "старый текст из рабочей копии"  # draft: the working tree is the text
+    cfg.news["mode"] = "in_release"  # the file lives in the candidate version: point there, never quote the working copy
+    text = mod.release_news_text(cfg, card, "v1")
+    assert "старый текст" not in text and "news/r1.md" in text and "git show v1:news/r1.md" in text, text
+
+
+def _strategy_harness(tmp_path, extra_toml="", release=None, strategy=STRATEGY_ON):
+    h = _release_harness(tmp_path, release) if release else Harness(tmp_path)
+    h.edit_toml("[probes]", f"[strategy]\n{strategy}\n{extra_toml}\n[probes]")
+    (h.root / "docs").mkdir(exist_ok=True)
+    (h.root / "docs" / "strategy.md").write_text(STRATEGY_DOC, encoding="utf-8")
+    return h
+
+
+def test_strategist_run_applies_accept_rewrite_and_reject_through_the_board(tmp_path):
+    h = _strategy_harness(tmp_path)
+    try:
+        h.post("task", "a", {"title": "А", "status": "open", "priority": "P2", "criterion": "инженер подтверждает кабель вручную"}, 0)
+        h.post("task", "b", {"title": "Б", "status": "open", "priority": "P2", "criterion": "кнопка печати старого бланка"}, 0)
+        h.post("task", "c", {"title": "В", "status": "open", "priority": "P3", "criterion": "отчёт для ручной сверки"}, 0)
+        h.post("task", "d", {"title": "Г", "status": "open", "priority": "P1", "criterion": "смета считает кабель сама"}, 0)
+        h.set_scenario(executor="silent", sleep=0, strategy={"cards": {
+            "a": {"verdict": "rewrite", "why": "решение делает продукт", "criterion": "продукт сам подбирает кабель, сметчик видит итог"},
+            "b": {"verdict": "reject", "why": "не ведёт к видению", "close": "deferred", "question": "зачем старый бланк?"},
+            "c": {"verdict": "reject", "why": "ручная сверка против стратегии", "close": "done"}}})
+        out = h.tick()
+        assert not any("dispatch" in x for x in out["actions"]), out
+        assert any(x.startswith("сделано · strategize") for x in out["actions"]), out
+        brief = (Path(_run_of(h, "strategist")[0]["dir"]) / "brief.md").read_text(encoding="utf-8")
+        assert brief.startswith("# Задание конвейера · стратег · пакет 4") and "Продукт считает смету сам." in brief
+        assert "## Ворота на входе" in brief and '"verdict": "accept|rewrite|reject"' in brief
+        h.wait_workers()
+        out = h.tick()
+        run = _run_of(h, "strategist")[0]
+        assert run["effect"] == "вход: принято 1, переписано 1, отклонено 2", run
+        a, b, c, d = (h.task(x) for x in "abcd")
+        assert a["criterion"] == "продукт сам подбирает кабель, сметчик видит итог" and a["strategy_verdict"] == "accept"
+        assert a["strategy_rewritten_from"] == "инженер подтверждает кабель вручную"
+        assert b["deferred"] == "yes" and b["strategy_verdict"] == "reject" and b["next"] == "зачем старый бланк?"
+        assert c["status"] == "done" and c["release_skip"].startswith("отклонено стратегом") and c["strategy_why"]
+        assert d["strategy_verdict"] == "accept" and d["strategy_why"] == "шаг видения 1"
+        assert any(x.startswith("сделано · dispatch d") for x in out["actions"]), out  # accepted -> pulled the same tick
+        m = out["metrics"]
+        assert m["strategy_rejected_24h"] == 2 and m["strategy_rewritten_24h"] == 1 and m["strategy_blocked_releases_24h"] == 0
+        assert not any(v.startswith("c:") or "Подсказка по виду работы: c" in v for v in out["violations"]), out["violations"]
+        status_md = (h.root / "outputs" / "lean" / "status.md").read_text(encoding="utf-8")
+        assert "за 24 ч отклонено 2, переписано 1, остановлено выпусков 0" in status_md
+        rows = json.loads(h.line("agents", "--json").stdout)
+        assert any(r["kind"] == "finished" and r["role"] == "strategist" and r["status_text"].startswith("сверка") for r in rows), rows
+        h.wait_workers()
+        out = h.tick()  # a was accepted with its rewritten criterion: no new check
+        assert not any("strategize" in x for x in out["actions"]), out
+    finally:
+        h.close()
+
+
+def test_strategist_without_answer_is_a_violation_and_counts_a_try(tmp_path):
+    h = _strategy_harness(tmp_path)
+    try:
+        h.post("task", "c1", {"title": "К", "status": "open", "criterion": "крит"}, 0)
+        h.set_scenario(strategy={"silent": True})
+        h.tick()
+        h.wait_workers()
+        out = h.tick()
+        assert any(v.startswith("стратег не вернул ответ JSON по пакету c1") for v in out["violations"]), out["violations"]
+        assert list(h.state()["strategy_tries"].values()) == [1]
+        assert h.task("c1")["status"] == "open" and not h.task("c1").get("strategy_verdict")
+    finally:
+        h.close()
+
+
+def test_strategist_blocks_a_release_into_an_owner_hold(tmp_path):
+    h = _strategy_harness(tmp_path, '[decider]\nowner_names = ["Иван Петров"]', release='mode = "executor"')
+    try:
+        _checked_card(h, news_title="Добавили ручное подтверждение инженером")
+        h.set_scenario(release="released", strategy={"releases": {
+            "r1": {"verdict": "block", "why": "новость про ручное подтверждение инженером против стратегии"}}})
+        out = h.tick()
+        assert not any(x.startswith("сделано · release r1") for x in out["actions"]), out
+        assert any(x.startswith("сделано · strategize") and "выпуск r1 (v1)" in x for x in out["actions"]), out
+        brief = (Path(_run_of(h, "strategist")[0]["dir"]) / "brief.md").read_text(encoding="utf-8")
+        assert "## Ворота на выходе" in brief and "Добавили ручное подтверждение инженером" in brief
+        h.wait_workers()
+        out = h.tick()
+        t = h.task("r1")
+        assert t["status"] == "hold" and t["blocker_owner"] == "Иван Петров" and t["escalated_to_owner"] == "yes"
+        assert t["strategy_release"] == "block" and t["strategy_release_candidate"] == "v1" and "против стратегии" in t["blocker"]
+        assert not _run_of(h, "release") and out["metrics"]["strategy_blocked_releases_24h"] == 1
+        h.post("task", "r1", {"status": "ready"}, t["version"], actor="владелец")  # back to ready on the same version
+        out = h.tick()
+        assert not any("release r1" in x or "strategize" in x for x in out["actions"]), out
+        assert any(v.startswith("r1: стратег остановил выпуск v1") for v in out["violations"]), out["violations"]
+    finally:
+        h.close()
+
+
+def test_strategist_ok_lets_the_release_start_and_is_not_rechecked(tmp_path):
+    h = _strategy_harness(tmp_path, release='mode = "executor"')
+    try:
+        _checked_card(h, news_title="Смета считает кабель сама")
+        h.set_scenario(release="silent")
+        h.tick()
+        h.wait_workers()
+        out = h.tick()  # reap: ok written, the release starts in the same tick
+        t = h.task("r1")
+        assert t["strategy_release"] == "ok" and t["strategy_release_candidate"] == "v1"
+        assert any(x.startswith("сделано · release r1") for x in out["actions"]), out
+        assert len(_run_of(h, "strategist")) == 1
+    finally:
+        h.close()
+
+
+def test_strategy_audit_dry_run_prints_the_brief_and_audit_writes_the_journal(tmp_path):
+    h = _strategy_harness(tmp_path, strategy='path = "docs/strategy.md"')  # the audit works with the gates off
+    try:
+        _checked_card(h, news_title="Добавили ручное подтверждение инженером")
+        h.post("task", "r1", {"status": "released", "released_at": "2026-11-27T10:00:00+00:00"}, h.task("r1")["version"])
+        version = h.task("r1")["version"]
+        proc = h.line("strategy-audit", "--since", "2026-11-01T00:00:00+00:00", "--dry-run")
+        assert proc.stdout.startswith("# Задание конвейера · стратег · ретроспектива с 2026-11-01")
+        assert "### r1 · " in proc.stdout and "Продукт считает смету сам." in proc.stdout and not h.fake_log.exists()
+        old = h.line("strategy-audit", "--since", "2026-11-28T00:00:00+00:00", "--dry-run").stdout
+        assert "### r1" not in old
+        h.set_scenario(strategy={"findings": [{"id": "r1", "problem": "ручное подтверждение против стратегии",
+                                               "proposal": "переделать", "card": "продукт подтверждает сам"}]})
+        out = json.loads(h.line("strategy-audit", "--since", "2026-11-01T00:00:00+00:00").stdout)
+        assert out["cards"] == 1 and out["findings"] == 1 and out["journal"] == "lean-strategy"
+        note = next(e for e in h.entries() if e["id"] == "lean-strategy")
+        assert "r1: ручное подтверждение против стратегии → переделать" in note["result"] and note["evidence"] == [out["file"]]
+        assert (h.root / out["file"]).read_text(encoding="utf-8").count("**r1**") == 1
+        assert h.task("r1")["version"] == version  # no automatic changes
+        bad = h.line("strategy-audit", "--since", "вчера", check=False)
+        assert bad.returncode == 2 and "--since" in bad.stderr
+    finally:
+        h.close()
+
+
+def test_strategy_output_gate_also_holds_the_owners_release_decision(tmp_path):
+    mod, cfg, state = _strategy(tmp_path)  # release.mode = owner (default)
+    card = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1", "criterion": "крит"}
+    audits = _probe_audits("r1", "v1")
+    a = mod.assess({"tasks": [card], "entries": audits}, cfg, state)
+    assert _types(a, "strategize")[0]["releases"] == [{"task_id": "r1", "candidate": "v1"}]
+    line = next(x for x in mod.standing_lines(cfg, a) if x.startswith("Ждут вашего решения о выпуске"))
+    assert "r1 (v1) ждёт сверки со стратегией" in line, line
+    assert a.metrics["strategy_waits_release"] == 1
+    ok = {**card, "strategy_release": "ok", "strategy_release_candidate": "v1", "strategy_release_fp": mod.strategy_release_fp(cfg, card)}
+    a = mod.assess({"tasks": [ok], "entries": audits}, cfg, state)
+    assert not _types(a, "strategize")
+    assert "r1 (v1) с " in next(x for x in mod.standing_lines(cfg, a) if x.startswith("Ждут вашего решения о выпуске"))
+
+
+def test_strategy_person_verdict_without_binding_passes_both_gates(tmp_path):
+    mod, cfg, state, card = _release_strategy(tmp_path)
+    audits = _probe_audits("r1", "v1")
+    blocked = {**card, "strategy_release": "block", "strategy_release_candidate": "v1",
+               "strategy_release_fp": mod.strategy_release_fp(cfg, card)}
+    a = mod.assess({"tasks": [blocked], "entries": audits}, cfg, state)
+    assert not _types(a, "release") and not _types(a, "strategize")
+    released_anyway = {**blocked, "strategy_release": "ok", "strategy_release_fp": "", "version": 2}  # the owner's decision
+    a = mod.assess({"tasks": [released_anyway], "entries": audits}, cfg, state)
+    assert [x["task_id"] for x in _types(a, "release")] == ["r1"], a.actions
+    other_version = {**released_anyway, "strategy_release_candidate": "v0"}  # bound to another version: check again
+    a = mod.assess({"tasks": [other_version], "entries": audits}, cfg, state)
+    assert not _types(a, "release") and _types(a, "strategize")
+    accepted = _open_card("c1", strategy_verdict="accept")  # the owner accepted a card the strategist left without verdict
+    a = mod.assess({"tasks": [accepted], "entries": []}, cfg, state)
+    assert [x["task_id"] for x in _types(a, "dispatch")] == ["c1"]
+
+
+def test_strategy_line_reaches_the_lean_status_note(tmp_path):
+    mod, cfg, state = _strategy(tmp_path)
+    state.data["strategy_log"] = [{"at": mod.iso(), "task_id": "x", "what": "reject"},
+                                  {"at": mod.iso(), "task_id": "y", "what": "block"},
+                                  {"at": mod.iso(mod.now() - mod.timedelta(hours=30)), "task_id": "z", "what": "rewrite"}]
+    a = mod.assess({"tasks": [_open_card("c1")], "entries": []}, cfg, state)
+    assert (a.metrics["strategy_rejected_24h"], a.metrics["strategy_rewritten_24h"], a.metrics["strategy_blocked_releases_24h"]) == (1, 0, 1)
+    _, notes = _notes(mod, cfg, state, a)
+    assert "Стратег: запуск · ждут сверки: на входе 1" in notes["lean-status"]["body"], notes["lean-status"]["body"]
+    assert "отклонено 1, переписано 0, остановлено выпусков 1" in notes["lean-status"]["body"]

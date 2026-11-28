@@ -335,9 +335,10 @@ def test_detection_without_news_modes(ls):
     # accepts any news.mode: it does not know the key; an older lean also refuses the newer [release] keys
     stub = _stub(lambda d: not {"base_cmd", "precheck_cmd", "smoke_cmd"} & set(d.get("release", {})))
     feats = ls.detect_features(stub)
-    assert feats == {"news.mode": [], "release.base_cmd": False, "release.precheck_cmd": False}
+    assert feats == {"news.mode": [], "release.base_cmd": False, "release.precheck_cmd": False, "strategy": False}
     funcs = ls.visible_functions(feats)
     assert "base_cmd" not in [f["id"] for f in funcs]
+    assert not {"strategy", "strategy_release"} & {f["id"] for f in funcs}  # an older lean without [strategy]
     release = next(f for f in funcs if f["id"] == "release")
     assert not {"release.precheck_cmd", "release.smoke_cmd"} & ({p["key"] for p in release["params"]} | set(release["keys"]))
     assert "release.precheck_cmd" in {p["key"] for p in next(f for f in ls.FUNCTIONS if f["id"] == "release")["params"]}
@@ -609,3 +610,34 @@ def test_readiness_station_explains_kinds_of_work_and_shows_the_field(ls, setup)
     funcs = {x["id"]: x for s in snap["stations"] for x in s["functions"]}
     assert funcs["work_kinds"]["on"] and funcs["work_kinds"]["values"]["board.kind_field"] == "work_kind"
     assert snap["issues"] == []
+
+
+def test_strategist_functions_sit_in_readiness_and_release_and_toggle_one_key(ls, lean, setup, cfg_path, features):
+    assert features["strategy"] is True
+    ids = [x["id"] for x in ls.FUNCTIONS]
+    f_in, f_out = ls.FUNC_BY_ID["strategy"], ls.FUNC_BY_ID["strategy_release"]
+    assert f_in["station"] == "ready" and f_out["station"] == "release"
+    assert ids.index("work_kinds") < ids.index("strategy") < ids.index("executors")
+    assert ids.index("train") < ids.index("strategy_release") < ids.index("news")
+    assert f_in["key"] == f_out["key"] == "strategy.enabled"
+    snap = setup.snapshot()
+    funcs = {x["id"]: x for s in snap["stations"] for x in s["functions"]}
+    assert funcs["strategy"]["on"] is False and funcs["strategy_release"]["on"] is False  # opt-in, default from lean
+    assert funcs["strategy"]["values"]["strategy.batch"] == 5
+    res = setup.preview({"strategy": {"on": True}})
+    assert not res["ok"] and any("документ" in e["message"] for e in res["errors"]), res
+    res = setup.apply({"strategy": {"on": True, "params": {"path": "docs/STRATEGY.md", "exempt_sources": ["владелец"], "batch": 3}}})
+    assert res["ok"], res
+    data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    assert data["strategy"] == {"enabled": True, "path": "docs/STRATEGY.md", "exempt_sources": ["владелец"], "batch": 3}
+    assert lean.load_config(cfg_path).strategy["enabled"] is True
+    funcs = {x["id"]: x for s in setup.snapshot()["stations"] for x in s["functions"]}
+    assert funcs["strategy"]["on"] and funcs["strategy_release"]["on"]
+    res = setup.apply({"strategy_release": {"on": False}})  # the release station switches the same filter off
+    assert res["ok"], res
+    assert tomllib.loads(cfg_path.read_text(encoding="utf-8"))["strategy"]["enabled"] is False
+
+
+def test_strategy_hidden_for_a_lean_without_it(ls):
+    funcs = ls.visible_functions({"news.mode": [], "release.base_cmd": True, "release.precheck_cmd": True, "strategy": False})
+    assert not {"strategy", "strategy_release"} & {f["id"] for f in funcs}

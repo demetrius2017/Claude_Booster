@@ -27,7 +27,11 @@ above; ``check`` / ``doc`` / ``ops`` (Russian aliases проверка / док�
 verification of the result (probe ``result``, audit ``probe-result-<id>-v<result id>``) → done, never released, no
 news, not in the pace (metric ``closed_by_kind_24h``); a FAIL returns them like any probe. Each executor
 starts with a small brief generated from the card, so no long-lived context
-accumulates.
+accumulates. With ``[strategy] enabled`` (opt-in) a one-off strategist filters the line by the project's mission,
+vision and strategy (``strategy.path``): an open card is dispatched only with ``strategy_verdict`` for its current
+criterion (accept / rewrite of the criterion / reject to deferred or done), and a change is released only with
+``strategy_release = ok`` for its candidate and news (block = hold to the owner); ``strategy-audit`` reviews released
+cards into the journal note ``lean-strategy`` without changing them.
 
 Contract
 --------
@@ -59,6 +63,7 @@ CLI
     lean.py brief  TASK_ID [--role executor|ui|api|result|news|release]   print the brief that would be sent
     lean.py doctor                      check board, codex, accounts, config
     lean.py news-backfill --since ISO   catch-up news cards for cards released since ISO without news
+    lean.py strategy-audit --since ISO [--dry-run]   strategist over released cards -> journal lean-strategy (no changes)
 
 Limitations
 -----------
@@ -245,6 +250,7 @@ class Config:
     planner: dict = field(default_factory=dict)
     release: dict = field(default_factory=lambda: dict(RELEASE_DEFAULTS))
     decider: dict = field(default_factory=lambda: dict(DECIDER_DEFAULTS))
+    strategy: dict = field(default_factory=lambda: {**STRATEGY_DEFAULTS, "exempt_sources": []})
 
     def enforced(self, action: str) -> bool:
         if action == "notes":
@@ -377,7 +383,7 @@ def load_config(path: Path) -> Config:
         limits=limits, executors=executors, probes=probes, news=news, standard_text=standard_text,
         authorizations=list(raw.get("authorizations", {}).get("rules", [])), raw=cfg_raw,
         planner=load_planner(raw.get("planner")), release=release,
-        decider=load_decider(raw.get("decider")),
+        decider=load_decider(raw.get("decider")), strategy=load_strategy(raw.get("strategy")),
     )
     if cfg.release["mode"] != "owner" and not list(cfg.probes.get("required") or []):
         raise LeanError(f"release.mode = \"{cfg.release['mode']}\" при probes.required = []: выпуск стартует только после PASS всех "
@@ -551,6 +557,57 @@ def load_decider(value: Any) -> dict:
     out["owner_names"] = [collapse(x) for x in names]
     if type(out["batch"]) is not int or not 1 <= out["batch"] <= 10:
         raise LeanError(f"decider.batch должен быть целым числом от 1 до 10, сейчас {out['batch']!r}", 2)
+    return out
+
+
+STRATEGY_DEFAULTS = {"enabled": False, "path": "", "batch": 5, "strategy_cooldown_minutes": 10, "strategy_per_day": 48,
+                     "exempt_sources": []}
+STRATEGY_DOC_CHARS = 6000      # characters of the strategy document in a strategist brief
+STRATEGY_CARD_CHARS = 900      # characters of one card block in a strategist brief
+STRATEGY_TRIES = 2             # strategist runs without a verdict on one card version before the owner decides
+STRATEGY_AUDIT_CARDS = 30      # released cards listed in one strategy-audit brief (the rest are counted)
+
+
+def load_strategy(value: Any) -> dict:
+    """[strategy]: {enabled, path, batch, strategy_cooldown_minutes, strategy_per_day, exempt_sources}. The strategist
+    filters the line by the project's mission, vision and strategy (the document at ``path``, relative to the project
+    root): on the way in (an open card is not dispatched without strategy_verdict for its current criterion) and on the
+    way out (a change is not released without strategy_release = ok for its candidate and news). Refuses (code 2) a
+    non-table, unknown keys, a non-bool enabled, a path that is not a string, absolute or escaping the root, enabled
+    without a path, batch outside 1..10, a cooldown that is not a positive number, strategy_per_day that is not an
+    integer from 1 and exempt_sources that is not a list of non-empty strings. A missing file or section is not an
+    error here: doctor warns, and the running line stops the filter with a violation (fail closed)."""
+    if value is None:
+        return {**STRATEGY_DEFAULTS, "exempt_sources": []}
+    if not isinstance(value, dict):
+        raise LeanError(f"[strategy] должен быть таблицей, сейчас {value!r}", 2)
+    unknown = set(value) - set(STRATEGY_DEFAULTS)
+    if unknown:
+        raise LeanError(f"[strategy]: неизвестные ключи {sorted(unknown)} (допустимы {', '.join(STRATEGY_DEFAULTS)})", 2)
+    out = {**STRATEGY_DEFAULTS, **value}
+    if not isinstance(out["enabled"], bool):
+        raise LeanError(f"strategy.enabled должен быть true или false, сейчас {out['enabled']!r}", 2)
+    if not isinstance(out["path"], str):
+        raise LeanError(f"strategy.path должен быть строкой (путь от корня проекта), сейчас {out['path']!r}", 2)
+    out["path"] = out["path"].strip()
+    if out["path"]:
+        rel = Path(out["path"])
+        if rel.is_absolute() or ".." in rel.parts:
+            raise LeanError(f"strategy.path: «{out['path']}» должен быть путём внутри проекта (относительным, без ..)", 2)
+    if out["enabled"] and not out["path"]:
+        raise LeanError("strategy.enabled = true требует strategy.path — документ проекта с разделами «Миссия», «Видение», "
+                        "«Стратегия»", 2)
+    if type(out["batch"]) is not int or not 1 <= out["batch"] <= 10:
+        raise LeanError(f"strategy.batch должен быть целым числом от 1 до 10, сейчас {out['batch']!r}", 2)
+    cool = out["strategy_cooldown_minutes"]
+    if isinstance(cool, bool) or not isinstance(cool, (int, float)) or not math.isfinite(cool) or not cool > 0:
+        raise LeanError(f"strategy.strategy_cooldown_minutes должен быть положительным числом, сейчас {cool!r}", 2)
+    if type(out["strategy_per_day"]) is not int or out["strategy_per_day"] < 1:
+        raise LeanError(f"strategy.strategy_per_day должен быть целым числом от 1, сейчас {out['strategy_per_day']!r}", 2)
+    names = out["exempt_sources"]
+    if not isinstance(names, list) or not all(isinstance(x, str) and x.strip() for x in names):
+        raise LeanError(f"strategy.exempt_sources должен быть списком непустых строк (proposed_by или actor), сейчас {names!r}", 2)
+    out["exempt_sources"] = [x.strip() for x in names]
     return out
 
 
@@ -1112,6 +1169,132 @@ def release_skipped(t: dict) -> bool:
         and not any(str(t.get(k) or "").strip() for k in ("released_at", *RELEASE_PROOF_FIELDS))
 
 
+# ───────────────────────────── strategy filter ───────────────────────
+# [strategy] (opt-in): the strategist checks work against the project's mission, vision and strategy twice — an open
+# card is not dispatched until it carries strategy_verdict for its current criterion (strategy_crit = digest of the
+# criterion fields; a changed criterion is checked again), and a change is not released until it carries
+# strategy_release = ok for its candidate and news (strategy_release_candidate, strategy_release_fp). lean writes both
+# verdicts from the strategist's JSON answer; the strategist itself never writes the board.
+STRATEGY_STEMS = {"Миссия": ("мисси", "mission"), "Видение": ("видени", "vision"), "Стратегия": ("стратеги", "strateg")}
+
+
+def strategy_on(cfg: Config) -> bool:
+    return bool((cfg.strategy or {}).get("enabled"))
+
+
+def strategy_sections(text: str) -> list[str]:
+    """Sections of the strategy document that are missing: a Markdown heading naming Миссия / Видение / Стратегия
+    (any case, any form of the word, the English names too)."""
+    missing = []
+    for name, stems in STRATEGY_STEMS.items():
+        pat = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+[^\n]*?(?<!\w)(?:" + "|".join(stems) + r")", re.I | re.M)
+        if not pat.search(text or ""):
+            missing.append(name)
+    return missing
+
+
+def strategy_doc(cfg: Config) -> dict:
+    """{"path", "text", "missing": [sections], "error"} of the strategy document. Never raises."""
+    rel = str((cfg.strategy or {}).get("path") or "")
+    out = {"path": rel, "text": "", "missing": [], "error": ""}
+    if not rel:
+        out["error"] = "strategy.path не задан"
+        return out
+    try:
+        f = (cfg.root / rel).resolve()
+        if not f.is_relative_to(cfg.root.resolve()):
+            raise OSError("путь вне проекта")
+        out["text"] = f.read_text(encoding="utf-8", errors="replace")
+    except OSError as error:
+        out["error"] = f"{rel} не читается: {type(error).__name__}: {clip(error, 120)}"
+        return out
+    if not out["text"].strip():
+        out["error"] = f"{rel} пуст"
+    out["missing"] = strategy_sections(out["text"])
+    return out
+
+
+def strategy_crit(cfg: Config, t: dict) -> str:
+    """Digest of the card's criterion fields (the same projection the probes judge): strategy_crit of a verdict."""
+    fields = cfg.raw["board"]["criterion_fields"]
+    return sha(json.dumps([t.get(f) for f in fields], ensure_ascii=False, sort_keys=True, default=str))[:16]
+
+
+def strategy_release_fp(cfg: Config, t: dict) -> str:
+    """What the release verdict judged: the candidate and the news (news_fp covers both)."""
+    return news_fp(cfg, t)[:16]
+
+
+def strategy_owner(cfg: Config) -> str:
+    names = list((cfg.decider or {}).get("owner_names") or [])
+    return names[0] if names else "владелец"
+
+
+def strategy_exempt(cfg: Config, t: dict, rec: dict | None = None) -> bool:
+    """A card from an exempt source (strategy.exempt_sources) is not filtered. The source is the card's proposed_by,
+    else the actor the line first saw on it (rec["strategy_source"], kept from the first observation): a later edit
+    by an exempt person (a typo, an answer to a hold) or lean's own writes change the record actor, never the card's
+    source — so they neither grant nor take away the exemption."""
+    names = {x.casefold() for x in (cfg.strategy or {}).get("exempt_sources") or []}
+    first = ""
+    if isinstance(rec, dict):
+        rec.pop("strategy_exempt", None)  # an older sticky flag from the last writer: not the card's source
+        rec.setdefault("strategy_source", str(t.get("actor") or "").strip())
+        first = str(rec.get("strategy_source") or "")
+    source = str(t.get("proposed_by") or "").strip() or first
+    return bool(names) and source.casefold() in names
+
+
+def strategy_input_state(cfg: Config, t: dict, rec: dict | None = None) -> str:
+    """Input gate of one open card: "exempt", "pass" (accepted for the current criterion), "reopened" (rejected for
+    this criterion, then a person took it out of «Отложено»: their decision) or "need" (no verdict for this criterion)."""
+    if strategy_exempt(cfg, t, rec):
+        return "exempt"
+    verdict = str(t.get("strategy_verdict") or "").strip().lower()
+    if verdict == "accept" and not str(t.get("strategy_crit") or "").strip():
+        return "pass"  # accepted by a person (lean always writes a verdict with its strategy_crit)
+    if str(t.get("strategy_crit") or "") != strategy_crit(cfg, t):
+        return "need"
+    if verdict == "accept":
+        return "pass"
+    if verdict == "reject":
+        return "reopened"
+    return "need"
+
+
+def strategy_release_state(cfg: Config, t: dict, cand: str, rec: dict | None = None) -> str:
+    """Output gate of one checked change: "exempt", "pass" (ok for this candidate and news), "block" (stopped for this
+    candidate and news: the owner decides) or "need"."""
+    if strategy_exempt(cfg, t, rec):
+        return "exempt"
+    bound = norm_candidate(str(t.get("strategy_release_candidate") or "")) == norm_candidate(cand)
+    fp = str(t.get("strategy_release_fp") or "").strip()
+    same = bound and fp == strategy_release_fp(cfg, t)
+    verdict = str(t.get("strategy_release") or "").strip().lower()
+    if verdict == "ok" and bound and (same or not fp):
+        return "pass"  # ok without lean's fingerprint: a person let this version out (lean always writes the fingerprint)
+    if same and verdict == "block":
+        return "block"
+    return "need"
+
+
+def strategy_rejected(t: dict) -> bool:
+    """Closed by the strategist's reject (done + strategy_verdict reject, no release proof): not a release anywhere."""
+    return isinstance(t, dict) and t.get("status") == "done" and str(t.get("strategy_verdict") or "").strip().lower() == "reject" \
+        and not any(str(t.get(k) or "").strip() for k in ("released_at", *RELEASE_PROOF_FIELDS))
+
+
+def strategy_counts(state: State, now_: datetime) -> dict:
+    """{reject, rewrite, block} in the last 24 h from state["strategy_log"]."""
+    log = state.data.get("strategy_log") if isinstance(state.data.get("strategy_log"), list) else []
+    out = {"reject": 0, "rewrite": 0, "block": 0}
+    for e in log:
+        at = parse_ts(e.get("at")) if isinstance(e, dict) else None
+        if at is not None and now_ - at <= timedelta(hours=24) and e.get("what") in out:
+            out[e["what"]] += 1
+    return out
+
+
 # ───────────────────────────── kinds of work ─────────────────────────
 # A card's kind decides its route up front. change (the default when the field is absent): work → probes → release →
 # news. check (verification, rehearsal, measurement), doc (document, research, spec), ops (an operation on
@@ -1353,6 +1536,20 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     audits = [e for e in entries if e.get("kind") == "audit"]
     by_id = {t["id"]: t for t in tasks}
     now_ = now()
+    # Strategy filter ([strategy] enabled): gates on the way in (open -> work) and out (checked change -> release).
+    # [enforce] strategy = false while the line dispatches makes it a report only (like [enforce] news).
+    strat_on = strategy_on(cfg)
+    strat_gate = strat_on and not (cfg.enforced("dispatch") and not cfg.enforced("strategy"))
+    strat_doc = strategy_doc(cfg) if strat_on else {}
+    strat_broken = strat_doc.get("error", "") if strat_on else ""
+    strat_need_in: list = []    # open cards the strategist checks (in priority order)
+    strat_need_out: list = []   # (card, candidate) checked changes the strategist checks before their release
+    strat_wait: list = []       # open cards that would be dispatchable but wait for the strategist
+    strat_out: dict = {}        # id -> (candidate, output-gate state) of ready cards: a train ships no mate past the gate
+    strat_tries = state.data.get("strategy_tries") if isinstance(state.data.get("strategy_tries"), dict) else {}
+    state.data["strategy_tries"] = strat_tries
+    for k in [k for k in strat_tries if (str(k).split(":") + [""])[1] not in by_id]:
+        strat_tries.pop(k, None)
 
     # Track status timestamps for lead time.
     seen = state.data["tasks"]
@@ -1695,7 +1892,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             awaiting_now[key] = rec = {"task_id": t["id"], "candidate": cand, "since": iso(since)}
             if prev is None:
                 actions.append({"type": "release_ok", "task_id": t["id"], "candidate": cand,
-                                "why": "обе пробы PASS: карточку можно выпускать"})
+                                "why": "обе пробы PASS: " + ("после сверки со стратегией карточку можно выпускать" if strat_on
+                                                             else "карточку можно выпускать")})
                 old = releases.get(key)
                 if isinstance(old, dict):  # back in ready (e.g. after the owner's hold): a fresh try
                     old.pop("deferred_until", None)
@@ -1722,6 +1920,56 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                     violations.append(f"{t['id']}: новость не опубликована: {clip(pub.get('last_error') or '?', 120)}")
                 else:
                     news_due.append(t["id"])
+                continue
+            # Output gate ([strategy]): a checked change is let into the release — by the owner or by the line — only
+            # with strategy_release = ok for this candidate and news. A card a release run works on, or already in
+            # production by its release proof, is past the gate.
+            sr = "pass"
+            if strat_on and not any(t["id"] in release_cards(r_) for r_ in running_release) \
+                    and not release_proof(t, now_, seen.get(t["id"], {}).get("release_mark")):
+                sr = strategy_release_state(cfg, t, cand, seen.get(t["id"]))
+                if sr == "need" and strat_broken:
+                    sr = "broken"
+                if sr in {"need", "broken"} and not strat_gate:
+                    violations.append(f"{t['id']}: выпуск {cand} не сверен со стратегией — [enforce] strategy выключен, выпуск идёт")
+                    sr = "pass"
+            strat_out[t["id"]] = (cand, sr)
+            if sr == "block":
+                owner_wait[t["id"]] = "release"
+                rec["strategy"] = "остановлен стратегом, решает владелец"
+                violations.append(f"{t['id']}: стратег остановил выпуск {cand}: {clip(t.get('strategy_release_why') or '?', 160)} — "
+                                  "решает владелец (выпустить всё же: strategy_release = ok и пустой strategy_release_fp; "
+                                  "иначе исправить итог или новость)")
+                continue
+            if sr == "broken":
+                rec["strategy"] = "документ стратегии не читается"
+                violations.append(f"{t['id']}: выпуск {cand} не запускаю — сверка со стратегией невозможна: {strat_broken}")
+                continue
+            if sr == "need":
+                rec["strategy"] = "ждёт сверки со стратегией"
+                key_o = f"out:{t['id']}:{cand}:{strategy_release_fp(cfg, t)}"
+                if int(strat_tries.get(key_o, 0)) >= STRATEGY_TRIES and f"strategy-stuck:{key_o}" in state.data["returns"]:
+                    # The owner's hold was answered back to ready without strategy_release = ok: a fresh round for
+                    # the strategist (the release never starts without a verdict), the owner again if it has none.
+                    strat_tries.pop(key_o, None)
+                    state.data["returns"].pop(f"strategy-stuck:{key_o}", None)
+                    strat_need_out.append((t, cand))
+                elif int(strat_tries.get(key_o, 0)) >= STRATEGY_TRIES:
+                    owner_wait[t["id"]] = "release"
+                    hkey = f"strategy-stuck:{key_o}"
+                    violations.append(f"{t['id']}: стратег {STRATEGY_TRIES} раза не вынес вердикт по выпуску {cand} — нужен владелец")
+                    if hkey not in state.data["returns"]:
+                        actions.append({"type": "strategy_hold", "task_id": t["id"], "key": hkey, "candidate": cand,
+                                        "why": f"стратег не вынес вердикт по выпуску {cand}",
+                                        "fields": {"status": "hold", "blocker_owner": strategy_owner(cfg), "hold_resolution": "mixed",
+                                                   "due": iso(now_ + timedelta(days=1)), "escalated_to_owner": "yes",
+                                                   "escalation_reason": "Стратег не вынес вердикт по выпуску.",
+                                                   "blocker": clip(f"Конвейер: стратег {STRATEGY_TRIES} раза не вынес вердикт, соответствует ли "
+                                                                   f"выпуск {cand} миссии, видению и стратегии проекта. Решить: выпустить "
+                                                                   f"(strategy_release = ok, strategy_release_candidate = {cand}, статус ready) "
+                                                                   "или вернуть в работу.", 500)}})
+                else:
+                    strat_need_out.append((t, cand))
                 continue
             if not auto_release:
                 owner_wait[t["id"]] = "release"
@@ -1787,7 +2035,14 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             if o.get("status") in {"released", "done"} and (str(o.get("release_candidate") or "").strip() or ocand) == cand:
                 continue
             if o.get("status") == "ready" and ocand == cand:
+                msr = strat_out.get(mid, (cand, "pass"))[1]
+                if all_pass and msr in {"pass", "exempt"}:
+                    continue
+                if all_pass and msr == "need":
+                    waiting.append(f"{mid} (сверка со стратегией)")  # the strategist has not judged this mate's change yet: the version waits for it
+                    continue
                 if all_pass:
+                    blocked.append(f"{mid} (стратег: {'остановил' if msr == 'block' else 'документ не читается'})")
                     continue
                 ran = set(state.data["probes"].get(f"{mid}:{cand}", [])) >= set(required)
                 if not ran and not any(have.get(x, {}).get("verdict") == "FAIL" for x in required):
@@ -1876,6 +2131,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         if t["status"] == "released" and t["id"] in fake_released:
             violations.append(f"{t['id']}: released поставлен агентом решений без выпуска — новость и темп не считаю, нужен владелец")
             continue
+        if strategy_rejected(t):
+            continue  # closed by the strategist's reject: nothing was made, nothing to gate or announce
         if result_kind(cfg, t) and not any(str(t.get(k) or "").strip() for k in ("released_at", *RELEASE_PROOF_FIELDS)):
             # check / doc / ops: never a release — no release gate, no news. Closed without a PASS of the independent
             # verification of its result (on its result id) is reported, never reopened.
@@ -2056,6 +2313,40 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             violations.append(f"{t['id']}: планировщик предложил сверх лимита planner.max_cards ({cfg.planner.get('max_cards')}) — "
                               "не выдаю, пока владелец не решит (отредактируйте карточку или снимите её с open)")
             continue
+        strat_waits = False
+        if strat_on:
+            si = strategy_input_state(cfg, t, seen.get(t["id"]))
+            if si == "reopened":
+                violations.append(f"{t['id']}: стратег отклонил карточку ({clip(t.get('strategy_why') or '?', 100)}), человек вернул её "
+                                  "в очередь — выдаю по его решению")
+            elif si == "need" and not strat_gate:
+                violations.append(f"{t['id']}: не сверена со стратегией — [enforce] strategy выключен, выдача идёт")
+            elif si == "need":
+                strat_waits = True
+                key_i = f"in:{t['id']}:{strategy_crit(cfg, t)}"
+                if strat_broken:
+                    pass  # fail closed: the violation below names the document
+                elif int(strat_tries.get(key_i, 0)) >= STRATEGY_TRIES and f"strategy-stuck:{key_i}" in state.data["returns"]:
+                    # The owner's hold was answered back to open without a verdict (and without a new criterion): the
+                    # gate stays closed — a fresh round for the strategist, and the owner again if it still has none.
+                    strat_tries.pop(key_i, None)
+                    state.data["returns"].pop(f"strategy-stuck:{key_i}", None)
+                    strat_need_in.append(t)
+                elif int(strat_tries.get(key_i, 0)) >= STRATEGY_TRIES:
+                    hkey = f"strategy-stuck:{key_i}"
+                    violations.append(f"{t['id']}: стратег {STRATEGY_TRIES} раза не вынес вердикт по карточке — нужен владелец")
+                    if hkey not in state.data["returns"]:
+                        actions.append({"type": "strategy_hold", "task_id": t["id"], "key": hkey,
+                                        "why": "стратег не вынес вердикт по карточке",
+                                        "fields": {"status": "hold", "blocker_owner": strategy_owner(cfg), "hold_resolution": "mixed",
+                                                   "due": iso(now_ + timedelta(days=1)), "escalated_to_owner": "yes",
+                                                   "escalation_reason": "Стратег не вынес вердикт по карточке.",
+                                                   "blocker": clip(f"Конвейер: стратег {STRATEGY_TRIES} раза не вынес вердикт, ведёт ли карточка "
+                                                                   "к миссии, видению и стратегии проекта. Решить: принять (strategy_verdict = "
+                                                                   "accept, статус open), переписать критерий или снять карточку.", 500)}})
+                    continue
+                else:
+                    strat_need_in.append(t)
         if str(t.get("proposed_by") or "").endswith("-planner") or pc is not None:
             if pc is not None and not str(t.get("proposed_by") or "").endswith("-planner"):
                 violations.append(f"{t['id']}: карточка создана во время запуска планировщика без proposed_by — держу паузу как для предложения")
@@ -2070,7 +2361,13 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                 proposed.append({"task_id": t["id"], "title": t.get("title", ""), "starts_at": iso(at + grace),
                                  "starts": local_hm(at + grace, now_)})
                 continue
+        if strat_waits:
+            strat_wait.append(t)  # would be pulled now, but the strategist has not checked it yet
+            continue
         dispatchable.append(t)
+    if strat_broken and (strat_wait or strat_need_out):
+        violations.append(f"Стратегия: {strat_broken} — сверка невозможна, новые карточки не выдаю и выпуск не запускаю "
+                          "(исправьте strategy.path или выключите [strategy])")
     # Dispatch: free slot -> first queue card, pull not push (no dispatch while the check column is full).
     # With an automatic release a card whose probes all passed has left the check stage (it waits for or is in the
     # release slot, which has its own limit and andon): it does not hold a check place.
@@ -2084,6 +2381,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         actions.append({"type": "dispatch", "task_id": t["id"], "why": f"свободен слот ({len(in_progress)}/{lim_ip}), первая в очереди"})
     elif free <= 0 and dispatchable:
         violations.append(f"Очередь ждёт ({len(dispatchable)}): слот занят {', '.join(x['id'] for x in in_progress) or 'исполнителем'}")
+    elif free > 0 and strat_wait and not dispatchable:
+        violations.append(f"Очередь ждёт ({len(strat_wait)}): сверка со стратегией — " + ", ".join(x["id"] for x in strat_wait[:5]))
     # Stalled executors.
     for rid, r in state.data["runs"].items():
         if r.get("status") != "running":
@@ -2096,9 +2395,10 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                             "why": f"команда выпуска дольше {int(hard)} мин (limits.max_minutes)"})
         elif cmd_release:
             pass
-        elif r.get("role") in {"executor", "planner", "release", "decider"} and (minutes > float(cfg.limits["stall_minutes"]) or hard > float(cfg.limits["max_minutes"])):
+        elif r.get("role") in {"executor", "planner", "release", "decider", "strategist"} and (minutes > float(cfg.limits["stall_minutes"]) or hard > float(cfg.limits["max_minutes"])):
             who = {"executor": "исполнитель без записи на доску", "planner": "планировщик без вывода",
-                   "release": "выпуск без вывода и записи", "decider": "агент решений без вывода"}[r["role"]]
+                   "release": "выпуск без вывода и записи", "decider": "агент решений без вывода",
+                   "strategist": "стратег без вывода"}[r["role"]]
             actions.append({"type": "kill", "run_id": rid, "task_id": r.get("task_id"),
                             "why": f"{who} {int(minutes)} мин (всего {int(hard)} мин)"})
         elif r.get("role") != "executor" and hard > float(cfg.limits["max_minutes"]):
@@ -2152,6 +2452,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         if t["status"] not in {"released", "done"} or (t["status"] == "released" and t["id"] in fake_released):
             continue
         raw_at = str(t.get("released_at") or "").strip()
+        if strategy_rejected(t):
+            continue  # rejected by the strategist: not a release, not a closing by kind
         if news_text_card(cfg, t) or (not raw_at and str(t.get("news_for") or "").strip()):
             continue  # a catch-up news text (no code shipped): not a release in throughput or pace
         if result_kind(cfg, t) and not any(str(t.get(k) or "").strip() for k in ("released_at", *RELEASE_PROOF_FIELDS)):
@@ -2225,6 +2527,20 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         actions.append({"type": "decide", "task_ids": batch,
                         "why": f"вопросов владельцу без решения {len(decide_ids)}: пакет {', '.join(batch)}"})
 
+    # Strategist: one run checks a batch — releases first (closest to production), then open cards in priority order.
+    strategist_why = strategist_gate(cfg, state, now_, len(strat_need_in) + len(strat_need_out), accounts_ok, strat_broken) \
+        if strat_on else "выключен"
+    if strat_on and strategist_why is None:
+        size = int(cfg.strategy["batch"])
+        outs = strat_need_out[:size]
+        ins = strat_need_in[: size - len(outs)]
+        actions.append({"type": "strategize", "task_ids": [t["id"] for t in ins],
+                        "releases": [{"task_id": t["id"], "candidate": c} for t, c in outs],
+                        "why": "сверка со стратегией: " + ", ".join(
+                            [f"выпуск {t['id']} ({c})" for t, c in outs] + [f"вход {t['id']}" for t in ins])})
+    strat_moving = strat_on and not strat_broken and (strategist_why is None or strategist_why == "уже работает"
+                                                       or str(strategist_why).startswith("пауза"))
+
     # Andon: nothing flows (no card in work, no ready card the line still works on, nothing dispatchable, no live run)
     # for longer than idle_minutes. Ready cards waiting only for the owner, planner proposals in their grace window and
     # a live planner run are not flow: the idle clock keeps running (the planner's own guards keep it to one run).
@@ -2232,7 +2548,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     flowing_ready = [t for t in ready if t["id"] not in owner_wait]
     # Queue work counts as flow only while it can be pulled: behind a full check column it stands like everything else.
     ready_full = len(checking) >= lim_ready
-    pullable = dispatchable if not ready_full else []
+    pullable = (dispatchable + (strat_wait if strat_moving else [])) if not ready_full else []
     idle_minutes = None
     if in_progress or flowing_ready or pullable or running_any:
         state.data["idle_since"] = None
@@ -2261,21 +2577,22 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         why_wait = {"release": "попытки выпуска исчерпаны, решает владелец", "window": "ждёт окна выпуска"}
         head.append(("АНДОН: проверено, но не выпущено: " if auto_release else "АНДОН: проверено и ждёт решения о выпуске: ")
                     + "; ".join(f"{x['task_id']} с {x['since_hm']} ({x['minutes']} мин"
-                                + (f", {why_wait.get(owner_wait.get(x['task_id']), 'ждёт слота выпуска')})" if auto_release else ")")
+                                + (f", {x.get('strategy') or why_wait.get(owner_wait.get(x['task_id']), 'ждёт слота выпуска')})" if auto_release else ")")
                                 for x in overdue_release))
     if andon:
-        head.append(f"АНДОН: линия стоит {str(idle_minutes // 60) + ' ч' if idle_minutes >= 60 else 'менее часа'} — {'очередь не может двигаться' if dispatchable else 'нет работы в очереди'}; причины: удержаний у людей {hold_asks}, "
+        head.append(f"АНДОН: линия стоит {str(idle_minutes // 60) + ' ч' if idle_minutes >= 60 else 'менее часа'} — {'очередь не может двигаться' if dispatchable else 'очередь ждёт сверки со стратегией' if strat_wait else 'нет работы в очереди'}; причины: удержаний у людей {hold_asks}, "
                     f"на себя {len(self_holds)}, без критерия {criterion_asks}, отложено {len(deferred)}, ждут вашего решения о выпуске {release_waits}"
                     + (f", выпуск ждёт окна {window_waits}" if window_waits else "")
                     + (f", ждут решения по пробам {probe_waits}" if probe_waits else "")
                     + (f", предложено и ждёт паузы {len(proposed)}" if proposed else "")
+                    + (f", ждут стратега {len(strat_wait)} (стратег: {strategist_why or 'запуск'})" if strat_wait else "")
                     + (f", очередь ждёт места в проверке {len(dispatchable)} (колонка {len(checking)}/{lim_ready})" if dispatchable else ""))
     if andon_pace:
         head.append(f"АНДОН темпа: за час выпущено {released_1h} при цели {target:g}")
     # Planner: an empty line asks a one-off planner to propose next cards from the project's sources.
     min_queue = int(cfg.planner.get("min_queue") or 0)
-    low_queue = min_queue > 0 and len(dispatchable) < min_queue
-    planner_why = planner_gate(cfg, state, now_, idle_for, dispatchable, proposed, accounts_ok,
+    low_queue = min_queue > 0 and len(dispatchable) + len(strat_wait) < min_queue
+    planner_why = planner_gate(cfg, state, now_, idle_for, dispatchable + strat_wait, proposed, accounts_ok,
                                f"{len(checking)}/{lim_ready}" if ready_full else "", low=low_queue)
     if planner_why is None:
         if low_queue and idle_for is None:
@@ -2319,6 +2636,12 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         "pace": ("выключен" if target <= 0 else "разогрев: технолог работает меньше часа" if not pace_on
                  else f"{released_1h} за час при цели {target:g}"),
     }
+    sc = strategy_counts(state, now_)
+    metrics.update({"strategist": strategist_why or "запуск", "strategy_waits_in": len(strat_wait),
+                    "strategy_wait_ids": [t["id"] for t in strat_wait][:20],
+                    "strategy_waits_release": sum(1 for x in awaiting_now.values() if x.get("strategy") == "ждёт сверки со стратегией"),
+                    "strategy_rejected_24h": sc["reject"], "strategy_rewritten_24h": sc["rewrite"],
+                    "strategy_blocked_releases_24h": sc["block"]})
     return Assessment(tasks, in_progress, ready, holds, holds_unparked, deferred, queue, asks, violations, actions,
                       probes_by_task, fails, metrics, ask_groups, awaiting, proposed, bad_releases, news_due)
 
@@ -2376,6 +2699,27 @@ def decider_gate(cfg: Config, state: State, now_: datetime, decide_ids: list, ac
     if not decide_ids:
         return "нет новых вопросов владельцу"
     budget = run_budget(state, "decider", "decide_failures", cfg.limits["decide_cooldown_minutes"], cfg.limits["decide_per_day"], now_)
+    if budget:
+        return budget
+    if not accounts_ok:
+        return "аккаунты на паузе"
+    return None
+
+
+def strategist_gate(cfg: Config, state: State, now_: datetime, need: int, accounts_ok: bool, broken: str = "") -> str | None:
+    """None when a strategist run may start now; otherwise why not (metrics["strategist"]): one run at a time, a
+    readable strategy document, something to check, strategy.strategy_cooldown_minutes after the last start,
+    strategy.strategy_per_day in 24 h (failed starts count: state["strategy_failures"])."""
+    if not strategy_on(cfg):
+        return "выключен"
+    if any(r.get("role") == "strategist" and r.get("status") == "running" for r in state.data["runs"].values() if isinstance(r, dict)):
+        return "уже работает"
+    if broken:
+        return "документ стратегии не читается"
+    if not need:
+        return "нечего сверять"
+    budget = run_budget(state, "strategist", "strategy_failures", cfg.strategy["strategy_cooldown_minutes"],
+                        cfg.strategy["strategy_per_day"], now_)
     if budget:
         return budget
     if not accounts_ok:
@@ -2869,6 +3213,163 @@ def brief_decider(cfg: Config, cards: list, asks_by_id: dict, actor: str) -> str
 ## Доска
 {board_rules(cfg)} actor: "{actor}".
 """
+
+
+def strategy_doc_block(cfg: Config, doc: dict) -> str:
+    text = clip(doc.get("text") or "", STRATEGY_DOC_CHARS)
+    more = "" if len(doc.get("text") or "") <= STRATEGY_DOC_CHARS else f"\n… документ длиннее: полный текст — {cfg.root / doc.get('path', '')}"
+    miss = f"\nВ документе нет разделов: {', '.join(doc['missing'])} — суди по тому, что есть, и скажи об этом в why." if doc.get("missing") else ""
+    return f"## Миссия, видение, стратегия проекта ({doc.get('path')})\n{text}{more}{miss}\n"
+
+
+def release_news_text(cfg: Config, t: dict, cand: str = "") -> str:
+    """The news text a release will carry: news_text, else the after_release text file (news_path) when readable.
+    In in_release the file lives in the candidate version, not in the working tree: the brief points there instead of
+    quoting a working-tree copy that may be old or absent."""
+    text = collapse(t.get("news_text"))
+    path = str(t.get("news_path") or "").strip()
+    if not text and path and cfg.news.get("mode") == "in_release":
+        return clip(f"текст новости — файл {path} в версии {cand or 'кандидата'}: прочитай его там "
+                    f"(например, git show {cand or '<версия>'}:{path}, если это коммит)", NEWS_TEXT_CHARS)
+    if not text and path:
+        try:
+            f = (cfg.root / path).resolve()
+            if f.is_relative_to(cfg.root.resolve()) and f.is_file():
+                text = collapse(f.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            pass
+    return clip(text, NEWS_TEXT_CHARS)
+
+
+def brief_strategist(cfg: Config, doc: dict, cards: list, releases: list, base: dict | None = None) -> str:
+    """Brief for a one-off strategist run: the strategy document, open cards to admit (accept / rewrite / reject) and
+    checked changes to let into the release (ok / block). The strategist answers with one JSON object; lean writes the
+    verdicts to the board itself (the strategist never writes the board, code or production)."""
+    kind_name = kind_field(cfg)
+    crit_field = cfg.raw["board"]["criterion_fields"][0]
+    ins = [f"### {t['id']} · {clip(collapse(t.get('title')), 100)}\n{clip(card_block(t, kind_name), STRATEGY_CARD_CHARS)}" for t in cards]
+    outs = []
+    base_v = str((base or {}).get("version") or "")
+    for t, cand in releases:
+        news = release_news_text(cfg, t, cand)
+        outs.append(f"### {t['id']} · {clip(collapse(t.get('title')), 100)} · версия {cand}\n"
+                    f"Новость: «{clip(collapse(t.get('news_title')), NEWS_TITLE_CHARS) or 'нет заголовка'}»"
+                    + (f" — {news}" if news else "") + (f" (news_skip: {clip(collapse(t.get('news_skip')), 120)})" if str(t.get("news_skip") or "").strip() else "")
+                    + "\nИзменения версии посмотри сам, только чтением"
+                    + (f" (например, git log/diff {base_v}..{cand}, если это коммиты)" if base_v else " (например, git show / git log по версии, если это коммит)")
+                    + f"\n{clip(card_block(t, kind_name), STRATEGY_CARD_CHARS)}")
+    sections = []
+    if ins:
+        sections.append("## Ворота на входе: карточки до работы\n" + "\n\n".join(ins))
+    if outs:
+        sections.append("## Ворота на выходе: проверенные изменения до выпуска\n" + "\n\n".join(outs))
+    return f"""# Задание конвейера · стратег · пакет {len(cards) + len(releases)}
+Проект {cfg.name}, корень {cfg.root}. Ты одноразовый стратег проекта: сверяешь работу с миссией, видением и стратегией ниже и завершаешься. Доску, код и рабочую среду не меняй: вердикты на доску запишет конвейер по твоему ответу.
+
+{strategy_doc_block(cfg, doc)}
+{chr(10).join(sections)}
+
+## Как судить
+1. Вход. accept — карточка ведёт к шагу видения (назови его в why). rewrite — цель верная, но критерий ведёт не туда по документу (например, оставляет решение человеку там, где по стратегии его должен делать продукт): дай новый criterion до 320 знаков — что изменится для пользователя и как это проверить; карточка будет принята с ним. reject — работа противоречит миссии или стратегии или не ведёт ни к одному шагу видения: close "deferred" (отложить, может пригодиться) или "done" (не нужна); если автору нужно что-то уточнить — question до 240.
+2. Выход. ok — итог (result, изменения версии) соответствует миссии, видению и стратегии, а новость понятна пользователю: что изменилось для него — по меркам документа (например, «продукт делает сам»), без внутренних терминов и без чуши. block — итог или новость идут против стратегии (например, новость «добавили ручное подтверждение инженером», когда стратегия — чтобы продукт решал сам), или новость непонятна; в why — что именно не так и что исправить.
+3. Не придумывай фактов: нет данных — reject на входе с вопросом или block на выходе с причиной. Каждая карточка пакета получает вердикт.
+
+## Ответ
+Последним сообщением — ровно один JSON-объект без текста вокруг (если можешь писать файлы, тот же JSON запиши в файл из переменной окружения LEAN_LAST):
+{{"cards": [{{"id": "<id>", "verdict": "accept|rewrite|reject", "why": "<до 320>", "criterion": "<только для rewrite>", "close": "deferred|done", "question": "<необязательно>"}}],
+ "releases": [{{"id": "<id>", "candidate": "<версия>", "verdict": "ok|block", "why": "<до 320>"}}]}}
+Поле {crit_field} карточки — её критерий приёмки.
+"""
+
+
+def brief_strategy_audit(cfg: Config, doc: dict, cards: list, omitted: int, since: datetime) -> str:
+    """Brief for a one-off retrospective: released cards since ``since`` against the strategy; findings only."""
+    kind_name = kind_field(cfg)
+    items = [f"### {t['id']} · {clip(collapse(t.get('title')), 100)} · выпуск {str(t.get('released_at') or t.get('updated_at') or '')[:16]}\n"
+             f"Новость: «{clip(collapse(t.get('news_title')), NEWS_TITLE_CHARS) or 'нет'}»\n{clip(card_block(t, kind_name), STRATEGY_CARD_CHARS)}"
+             for t in cards]
+    rest = f"\n… ещё {omitted} выпущенных карточек не вошли (сузьте --since)" if omitted else ""
+    return f"""# Задание конвейера · стратег · ретроспектива с {iso(since)[:16]}
+Проект {cfg.name}, корень {cfg.root}. Ты одноразовый стратег проекта: пройди по выпущенным карточкам и найди те, что противоречат миссии, видению или стратегии. Ничего не меняй: ни доску, ни код, ни рабочую среду — конвейер запишет твой список в журнал lean-strategy, решения примет владелец.
+
+{strategy_doc_block(cfg, doc)}
+## Выпущенные карточки ({len(cards)})
+{chr(10).join(items) or "- нет"}{rest}
+
+## Ответ
+Последним сообщением — ровно один JSON-объект без текста вокруг (если можешь писать файлы, тот же JSON запиши в файл из переменной окружения LEAN_LAST):
+{{"findings": [{{"id": "<id>", "problem": "<что противоречит стратегии, до 320>", "proposal": "удалить|переделать", "card": "<предложенная карточка: что сделать, до 320>"}}], "summary": "<до 300: общий вывод>"}}
+Карточки, которые стратегии не противоречат, в findings не включай.
+"""
+
+
+def parse_json_answer(text: str, keys: tuple = ("cards", "releases", "findings")) -> dict | None:
+    """The last JSON object in a worker's answer that carries one of ``keys``: the whole text, a ```json fence, or any
+    object embedded in prose or in a JSONL event log. None when there is none. Never raises."""
+    text = str(text or "")
+    try:
+        whole = json.loads(text.strip())
+        if isinstance(whole, dict) and any(k in whole for k in keys):
+            return whole
+    except ValueError:
+        pass
+    dec = json.JSONDecoder()
+    found, pos = None, 0
+
+    def strings(value: Any, depth: int = 0):
+        if isinstance(value, str):
+            yield value
+        elif depth < 4 and isinstance(value, dict):
+            for v in value.values():
+                yield from strings(v, depth + 1)
+        elif depth < 4 and isinstance(value, list):
+            for v in value:
+                yield from strings(v, depth + 1)
+    while True:
+        pos = text.find("{", pos)
+        if pos < 0:
+            break
+        try:
+            obj, end = dec.raw_decode(text, pos)
+        except ValueError:
+            pos += 1
+            continue
+        pos = end
+        if not isinstance(obj, dict):
+            continue
+        if any(k in obj for k in keys):
+            found = obj
+            continue
+        for inner in strings(obj):  # a JSONL event carries the answer as a string (codex --json, claude stream)
+            if any(f'"{k}"' in inner for k in keys):
+                got = parse_json_answer(inner, keys)
+                if got is not None:
+                    found = got
+    return found
+
+
+def answer_items(answer: Any, key: str) -> list:
+    """The objects with an id under ``key`` of a worker's JSON answer; anything else there (a number, a string, a
+    dict instead of a list) counts as no items — a malformed answer is "no verdict", never a crash. Never raises."""
+    items = answer.get(key) if isinstance(answer, dict) else None
+    return [x for x in items if isinstance(x, dict) and x.get("id")] if isinstance(items, list) else []
+
+
+def worker_answer(run_dir: Path, keys: tuple = ("cards", "releases", "findings")) -> dict | None:
+    """A one-off worker's JSON answer: last.md (codex -o / LEAN_LAST) first, else the tail of stdout.log."""
+    for name, limit in (("last.md", 512 * 1024), ("stdout.log", LOG_TAIL_BYTES)):
+        try:
+            path = run_dir / name
+            size = path.stat().st_size
+            with path.open("rb") as fh:
+                fh.seek(max(0, size - limit))
+                text = fh.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        got = parse_json_answer(text, keys)
+        if got is not None:
+            return got
+    return None
 
 
 PLAN_CARDS_LIMIT = 40          # existing cards listed in the planner brief (the rest are counted)
@@ -3405,6 +3906,12 @@ def finished_status(r: dict) -> tuple[str, str]:
         if effect.startswith("решено 0, эскалировано 0"):
             return "⚠", "ничего не записано"
         return "✓", "завершён"
+    if r.get("role") == "strategist" and r.get("status") == "exited":
+        if "ответа JSON нет" in effect:
+            return "⚠", "стратег не вернул вердикт"
+        if "без вердикта" in effect or "запись не прошла" in effect:
+            return "⚠", "сверка неполная · " + clip(effect, 120)
+        return "✓", "сверка · " + clip(effect, 140)
     if r.get("role") == "planner" and "ничего не записано" in effect:
         return "⚠", "завершился без карточек и заметки"
     if r.get("role") == "planner" and any(x in effect for x in ("сверх лимита", "без proposed_by", "без автора", "изменил существующие", "предложено ?")):
@@ -3759,7 +4266,7 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
                 fresh, stale = current, f" · доска не перечитана ({clip(error, 80)}), счёт по чтению такта"
             effect = planner_effect(cfg, state, board, run_id, r, fresh) + stale
             current = fresh
-        elif r["role"] in {"release", "decider"}:
+        elif r["role"] in {"release", "decider", "strategist"}:
             try:  # the run wrote at its very end: judge it by a fresh read, and hand that read to the rest of the tick
                 fresh = board.read()
                 if not isinstance(fresh, dict) or not isinstance(fresh.get("tasks"), list):
@@ -3778,6 +4285,7 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
                             rel["train"] = run_id
             if fresh is not None:
                 effect = (release_effect(cfg, state, board, run_id, r, fresh, out) if r["role"] == "release"
+                          else strategist_effect(cfg, state, board, run_id, r, fresh) if r["role"] == "strategist"
                           else decider_effect(cfg, state, board, run_id, r, fresh))
         r["effect"] = effect
         state.event("exit", run_id=run_id, role=r["role"], task_id=tid, effect=effect, quota=bool(r.get("quota")),
@@ -3786,7 +4294,7 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
         if cfg.enforced("receipts") if "receipts" in cfg.enforce_overrides else cfg.enforce:
             try:
                 board.write("journal", f"lean-run-{run_id}"[:96], {
-                    "title": f"Конвейер · {r['role']} · {clip(task.get('title','') if task else (tid or ('решения владельца' if r['role'] == 'decider' else 'пустая очередь')), 50)}",
+                    "title": f"Конвейер · {r['role']} · {clip(task.get('title','') if task else (tid or ('решения владельца' if r['role'] == 'decider' else 'сверка со стратегией' if r['role'] == 'strategist' else 'пустая очередь')), 50)}",
                     "task_id": tid, "timing": f"{r['started_at'][11:16]}–{r['ended_at'][11:16]}",
                     "result": clip(f"Запуск {r['role']} завершён. Эффект: {effect}. Аккаунт {os.path.basename(r['account'])}."
                                    + (f" Токены: вход {r['usage']['input_tokens']}, выход {r['usage']['output_tokens']}, ходов {r['usage']['turns']}." if r.get("usage", {}).get("turns") else ""), 600),
@@ -4236,6 +4744,144 @@ def decider_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
     return " · ".join(parts)
 
 
+def strategy_log(state: State, tid: str, what: str, why: str = "") -> None:
+    """One verdict in state["strategy_log"] (the 24 h metrics); entries older than 7 days are dropped."""
+    log = state.data.get("strategy_log") if isinstance(state.data.get("strategy_log"), list) else []
+    cut = now() - timedelta(days=7)
+    log = [e for e in log if isinstance(e, dict) and (parse_ts(e.get("at")) or cut) > cut][-500:]
+    log.append({"at": iso(), "task_id": tid, "what": what, "why": clip(why, 200)})
+    state.data["strategy_log"] = log
+
+
+def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, data: dict) -> str:
+    """Apply a strategist run's JSON answer to the board through lean's own writes, each at the card's current version.
+    Input (r["batch"] = {id: strategy_crit at spawn}): accept / rewrite (new criterion, then accepted) / reject
+    (deferred = yes, or done + release_skip). Output (r["releases"] = {id: {candidate, fp}}): ok / block (hold to the
+    owner, escalated). A card whose criterion, status, candidate or news changed since the spawn is skipped (checked
+    again later); a card without a verdict counts one try (state["strategy_tries"]); a quota-hit run counts none."""
+    batch = r.get("batch") if isinstance(r.get("batch"), dict) else {}
+    rels = r.get("releases") if isinstance(r.get("releases"), dict) else {}
+    answer = worker_answer(Path(r["dir"]), ("cards", "releases")) if r.get("dir") else None
+    tasks = {str(t["id"]): t for t in data.get("tasks", []) if isinstance(t, dict) and t.get("id")}
+    tries = state.data.setdefault("strategy_tries", {}) if isinstance(state.data.get("strategy_tries"), dict) else {}
+    state.data["strategy_tries"] = tries
+    by_card = {str(x.get("id")): x for x in answer_items(answer, "cards")}
+    by_rel = {str(x.get("id")): x for x in answer_items(answer, "releases")}
+    enforce = cfg.enforced("strategy")
+    crit_field = cfg.raw["board"]["criterion_fields"][0]
+    done = {"accept": [], "rewrite": [], "reject": [], "ok": [], "block": []}
+    missing, changed, failed = [], [], []
+
+    def write(t: dict, fields: dict) -> bool:
+        if not enforce:
+            return False
+        try:
+            rec = board.write("task", t["id"], fields, t.get("version"))
+        except LeanError as error:
+            state.event("error", what="strategy-write", task_id=t["id"], error=str(error))
+            failed.append(t["id"])
+            return False
+        version = (rec.get("record") or {}).get("version") if isinstance(rec, dict) else None
+        t.update(fields)
+        t["version"] = version if version is not None else (t.get("version") or 0) + 1
+        t["actor"] = cfg.actor
+        return True
+
+    def no_verdict(key: str, tid: str) -> None:
+        missing.append(tid)
+        if not r.get("quota"):
+            tries[key] = int(tries.get(key, 0)) + 1
+
+    for tid, crit in batch.items():
+        t = tasks.get(tid)
+        if t is None or t.get("status") != "open" or is_deferred(t) or strategy_crit(cfg, t) != crit:
+            changed.append(tid)
+            continue
+        v = by_card.get(tid) or {}
+        verdict = str(v.get("verdict") or "").strip().lower()
+        why = clip(collapse(v.get("why")), 320)
+        stamp = iso()
+        key = f"in:{tid}:{crit}"
+        if verdict == "accept":
+            fields = {"strategy_verdict": "accept", "strategy_crit": crit, "strategy_why": why or "соответствует стратегии",
+                      "strategy_at": stamp}
+        elif verdict == "rewrite" and collapse(v.get("criterion")):
+            new_crit = clip(collapse(v.get("criterion")), 600)
+            fields = {crit_field: new_crit, "strategy_verdict": "accept", "strategy_crit": strategy_crit(cfg, {**t, crit_field: new_crit}),
+                      "strategy_why": why or "критерий переписан под стратегию", "strategy_at": stamp,
+                      "strategy_rewritten_from": clip(collapse(t.get(crit_field)), 320)}
+        elif verdict == "reject":
+            question = clip(collapse(v.get("question")), 240)
+            note = clip("Стратег отклонил: " + (why or "работа не ведёт к миссии, видению и стратегии проекта")
+                        + (f" Вопрос автору: {question}" if question else ""), 320)
+            fields = {"strategy_verdict": "reject", "strategy_crit": crit, "strategy_why": why or "противоречит стратегии",
+                      "strategy_at": stamp, "lean_note": note}
+            if str(v.get("close") or "").strip().lower() == "done":
+                fields.update({"status": "done", "result": clip(note, 600),
+                               "release_skip": clip("отклонено стратегом: " + (why or "противоречит стратегии"), RELEASE_SKIP_CHARS)})
+            else:
+                fields["deferred"] = "yes"
+            if question:
+                fields["next"] = clip(question, 320)
+        else:
+            no_verdict(key, tid)
+            continue
+        if write(t, fields):
+            tries.pop(key, None)
+            what = "rewrite" if verdict == "rewrite" else verdict
+            done[what].append(tid)
+            strategy_log(state, tid, what, why)
+    owner = strategy_owner(cfg)
+    for tid, spec in rels.items():
+        spec = spec if isinstance(spec, dict) else {}
+        cand, fp = str(spec.get("candidate") or ""), str(spec.get("fp") or "")
+        t = tasks.get(tid)
+        if t is None or t.get("status") != "ready" or norm_candidate(str(t.get("candidate") or "")) != norm_candidate(cand) \
+                or strategy_release_fp(cfg, t) != fp:
+            changed.append(tid)
+            continue
+        v = by_rel.get(tid) or {}
+        verdict = str(v.get("verdict") or "").strip().lower()
+        why = clip(collapse(v.get("why")), 320)
+        key = f"out:{tid}:{cand}:{fp}"
+        if verdict not in {"ok", "block"}:
+            no_verdict(key, tid)
+            continue
+        fields = {"strategy_release": verdict, "strategy_release_why": why or ("соответствует стратегии" if verdict == "ok" else "противоречит стратегии"),
+                  "strategy_release_candidate": cand, "strategy_release_fp": fp, "strategy_release_at": iso()}
+        if verdict == "block":
+            fields.update({"status": "hold", "blocker_owner": owner, "hold_resolution": "mixed", "escalated_to_owner": "yes",
+                           "due": iso(now() + timedelta(days=1)),
+                           "escalation_reason": clip("Стратег остановил выпуск: " + fields["strategy_release_why"], 320),
+                           "blocker": clip(f"Конвейер: стратег остановил выпуск {cand}: {fields['strategy_release_why']}. Решить: исправить "
+                                           "итог или новость и вернуть в работу (open), выпустить всё же (strategy_release = ok, пустой "
+                                           "strategy_release_fp, статус ready) или снять карточку.", 500)})
+        if write(t, fields):
+            tries.pop(key, None)
+            done[verdict].append(tid)
+            if verdict == "block":
+                strategy_log(state, tid, "block", why)
+    r.update({k: v for k, v in done.items()})
+    parts = []
+    if batch:
+        parts.append(f"вход: принято {len(done['accept'])}, переписано {len(done['rewrite'])}, отклонено {len(done['reject'])}")
+    if rels:
+        parts.append(f"выпуск: допущено {len(done['ok'])}, остановлено {len(done['block'])}")
+    if answer is None:
+        parts.append("ответа JSON нет")
+    if missing:
+        parts.append("без вердикта: " + ", ".join(missing[:5]))
+    if changed:
+        parts.append("изменились до вердикта, сверю снова: " + ", ".join(changed[:5]))
+    if failed:
+        parts.append("запись не прошла: " + ", ".join(failed[:5]))
+    if not enforce:
+        parts.append("наблюдение: вердикты не записаны")
+    if answer is None and not r.get("quota"):
+        r["violation"] = f"стратег не вернул ответ JSON по пакету {', '.join(list(batch)[:3] + list(rels)[:3])} (запуск {run_id}) — карточки ждут следующей сверки"
+    return " · ".join(parts) or "пустой пакет"
+
+
 def planner_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, data: dict) -> str:
     """"предложено N карточек: ids" for the cards created during the run (absent from the {id: version} snapshot taken
     at spawn), whether or not they carry proposed_by; a card another writer created (record actor differs) is not
@@ -4310,7 +4956,7 @@ def planner_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
 # ───────────────────────────── actions ───────────────────────────────
 
 STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate", "release_exhausted", "fix_precheck",
-                  "fix_news", "news_catchup", "close_kind"}
+                  "fix_news", "news_catchup", "close_kind", "strategy_hold"}
 RELEASE_FIELDS = ("released_at", "release_evidence", "release_receipt", "release_not_before", "release_candidate", "released_candidate",
                   "rollback_check", "release_skip")
 
@@ -4358,7 +5004,8 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                                 "gate": "gate", "park": "park", "unpark": "park", "news": "news", "kill": "dispatch",
                                 "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "fix_candidate": "return", "release_exhausted": "release", "fix_precheck": "return", "plan": "plan",
                                 "release": "release", "adopt_release": "release", "decide": "decide",
-                                "fix_news": "news", "news_catchup": "news", "news_link": "news", "close_kind": "close"}.get(kind, kind))
+                                "fix_news": "news", "news_catchup": "news", "news_link": "news", "close_kind": "close",
+                                "strategize": "strategy", "strategy_hold": "strategy"}.get(kind, kind))
         if not enforce:
             done.append("наблюдение · " + label)
             continue
@@ -4498,6 +5145,24 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 state.save()
             elif kind == "release_ok":
                 pass
+            elif kind == "strategize":
+                cards = [by_id[x] for x in act.get("task_ids") or [] if x in by_id]
+                rels = [(by_id[c["task_id"]], c["candidate"]) for c in act.get("releases") or [] if c["task_id"] in by_id]
+                try:
+                    try:
+                        brief = brief_strategist(cfg, strategy_doc(cfg), cards, rels, base)
+                    except Exception as error:  # noqa: BLE001 - an odd card must not abort the tick before the notes
+                        raise LeanError(f"бриф стратега не собран: {type(error).__name__}: {error}")
+                    spawn(cfg, state, "strategist", {"id": "strategy"}, brief, task_id="", actor=cfg.actor + "-strategist",
+                          batch={x["id"]: strategy_crit(cfg, x) for x in cards},
+                          releases={x["id"]: {"candidate": c, "fp": strategy_release_fp(cfg, x)} for x, c in rels})
+                except LeanError:
+                    note_failed_start(state, "strategy_failures")  # counts like a run for the cooldown and the daily cap
+                    raise
+                state.save()
+            elif kind == "strategy_hold" and t:
+                board.write("task", tid, act["fields"], t["version"])
+                state.data["returns"][act["key"]] = iso()
             elif kind == "close_kind" and t:
                 kind_label = WORK_KIND_LABEL.get(act.get("kind"), "проверка")
                 board.write("task", tid, {"status": "done", "result_verified_by": act.get("audit_id") or "",
@@ -4778,7 +5443,8 @@ def standing_lines(cfg: Config, a: Assessment, state: State | None = None) -> li
     now_ = now()
     if a.awaiting and cfg.release["mode"] == "owner":
         out.append("Ждут вашего решения о выпуске: " + "; ".join(
-            f"{x['task_id']} ({x['candidate']}) с {x['since_hm']}, {fmt_minutes(x['minutes'])}" for x in a.awaiting))
+            f"{x['task_id']} ({x['candidate']}) " + (x["strategy"] if x.get("strategy") else f"с {x['since_hm']}, {fmt_minutes(x['minutes'])}")
+            for x in a.awaiting))
     elif a.awaiting:
         def where(x: dict) -> str:
             if x.get("live"):
@@ -4787,6 +5453,8 @@ def standing_lines(cfg: Config, a: Assessment, state: State | None = None) -> li
                 return f"отложено до {local_hm(parse_ts(x['not_before']), now_)}"
             if x.get("reprobe"):
                 return "ждёт перепроверки общей версии у " + ", ".join(x["reprobe"])
+            if x.get("strategy"):
+                return x["strategy"]
             return f"ждёт слота с {x['since_hm']}" if x.get("slot") else f"проверено с {x['since_hm']}"
         out.append(f"Выпуск конвейером ({'исполнитель' if cfg.release['mode'] == 'executor' else 'команда'}): "
                    + "; ".join(f"{x['task_id']} ({x['candidate']}) {where(x)}" for x in a.awaiting))
@@ -4805,6 +5473,11 @@ def standing_lines(cfg: Config, a: Assessment, state: State | None = None) -> li
         out.append(f"предложено: {x['task_id']} стартует в {x['starts']}")
     if cfg.planner.get("enabled"):
         out.append(f"Планировщик: {a.metrics.get('planner')}")
+    if strategy_on(cfg):
+        m = a.metrics
+        out.append(f"Стратег: {m.get('strategist')} · ждут сверки: на входе {m.get('strategy_waits_in', 0)}, перед выпуском "
+                   f"{m.get('strategy_waits_release', 0)} · за 24 ч отклонено {m.get('strategy_rejected_24h', 0)}, переписано "
+                   f"{m.get('strategy_rewritten_24h', 0)}, остановлено выпусков {m.get('strategy_blocked_releases_24h', 0)}")
     if news_line(cfg, a):
         out.append(news_line(cfg, a))
     if state is not None and isinstance(state.data.get("base"), dict) and state.data["base"]:
@@ -5169,7 +5842,7 @@ kind_field = "work_kind"         # поле вида работы: change (по 
 enforce = {"true" if args.enforce else "false"}            # false = наблюдение: только заметки lean-status и lean-asks; true = действует
 poll_seconds = 30
 
-[enforce]                        # точечные переопределения режима: dispatch, probe, return, gate, park, news, notes, plan, release, decide, close
+[enforce]                        # точечные переопределения режима: dispatch, probe, return, gate, park, news, notes, plan, release, decide, close, strategy
 notes = true
 
 [limits]
@@ -5268,6 +5941,14 @@ rules = []                       # постоянные решения влад�
 # owner_names = []               # как владельца называют в адресатах (blocker_owner, owner, [people]); «владелец» и «автор задачи» — всегда
 # batch = 5                      # 1..10 вопросов за запуск; эскалирует только деньги сверх лимитов, необратимые изменения
 #                                # данных клиентов или цен, юридические обязательства и реальные платежи
+
+# [strategy]                     # стратег: миссия, видение и стратегия проекта — фильтр на входе (карточка до работы) и на выходе
+# enabled = false                # (изменение до выпуска); стратег — одноразовый агент, вердикты на доску пишет конвейер
+# path = "docs/STRATEGY.md"      # от корня проекта; разделы «Миссия», «Видение», «Стратегия» (нет раздела — предупреждение doctor)
+# batch = 5                      # 1..10 карточек за одну сверку
+# strategy_cooldown_minutes = 10 # пауза между запусками стратега
+# strategy_per_day = 48          # не больше стольких запусков стратега за сутки
+# exempt_sources = []            # proposed_by / actor, чьи карточки не фильтруются (например, ["владелец"])
 
 # [[agents.watch]]               # интерактивные сеансы Codex, чьё здоровье показывать в lean-agents и outputs/lean/agents.md
 # name = "Ведущий сеанс"         # как подписать строку
@@ -5373,6 +6054,89 @@ def news_backfill(cfg: Config, since_raw: str) -> int:
     return 0
 
 
+def strategy_audit(cfg: Config, since_raw: str, dry_run: bool = False) -> int:
+    """Retrospective: the strategist goes over cards released since ``since`` and lists those that contradict the
+    mission, vision or strategy with a proposal (delete / rework) — into the journal note ``lean-strategy`` and
+    ``outputs/lean/strategy-audit-<time>.md``. No card is changed. ``dry_run`` prints the brief and starts nothing.
+    Runs the worker in the foreground (at most limits.max_minutes); never touches state.json, which the running
+    technologist owns."""
+    since = parse_ts(since_raw)
+    if since is None:
+        raise LeanError(f"--since: нужна дата ISO 8601, сейчас {since_raw!r}", 2)
+    if not cfg.strategy.get("path"):
+        raise LeanError("strategy-audit: задайте [strategy] path — документ с разделами «Миссия», «Видение», «Стратегия»", 2)
+    doc = strategy_doc(cfg)
+    if doc["error"]:
+        raise LeanError(f"strategy-audit: {doc['error']}", 2)
+    board = Board(cfg.url, cfg.actor)
+    picked = []
+    for t in visible_tasks(board.read(), cfg):
+        if t.get("status") not in {"released", "done"} or release_skipped(t) or strategy_rejected(t) or news_text_card(cfg, t):
+            continue
+        if result_kind(cfg, t) and not str(t.get("released_at") or "").strip():
+            continue
+        at = parse_ts(str(t.get("released_at") or "").strip()) or (parse_ts(t.get("updated_at")) if t.get("status") == "released" else None)
+        if at is not None and at >= since:
+            picked.append((at, t))
+    picked.sort(key=lambda x: x[0], reverse=True)
+    cards = [t for _, t in picked[:STRATEGY_AUDIT_CARDS]]
+    brief = brief_strategy_audit(cfg, doc, cards, max(0, len(picked) - len(cards)), since)
+    if dry_run:
+        print(brief)
+        return 0
+    if not cards:
+        print(json.dumps({"cards": 0, "findings": 0, "note": "с этой даты выпущенных карточек нет"}, ensure_ascii=False, indent=1))
+        return 0
+    stamp = now().strftime("%Y%m%d-%H%M%S")
+    run_dir = cfg.state_dir / "runs" / f"strategy-audit-{stamp}"
+    run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    brief_path, last_path, out_path = run_dir / "brief.md", run_dir / "last.md", run_dir / "stdout.log"
+    brief_path.write_text(brief, encoding="utf-8")
+    state = State(cfg.state_dir)  # read only: the account choice; never saved here
+    account = pick_account(cfg, state, "strategist")
+    argv, env = worker_argv(cfg, "strategist", brief_path, last_path, run_dir)
+    env["LEAN_ACCOUNT"] = account
+    if argv[0] != "claude":
+        env["CODEX_HOME"] = account
+    try:
+        with out_path.open("ab") as out, brief_path.open("rb") as stdin:
+            proc = subprocess.run(argv, stdin=stdin, stdout=out, stderr=subprocess.STDOUT, cwd=str(cfg.root), env=env,
+                                  timeout=float(cfg.limits["max_minutes"]) * 60)
+        code = proc.returncode
+    except subprocess.TimeoutExpired:
+        code = None
+    except OSError as error:
+        raise LeanError(f"Не удалось запустить стратега: {error}")
+    answer = worker_answer(run_dir, ("findings",))
+    if answer is None:
+        raise LeanError(f"strategy-audit: стратег не вернул ответ JSON (код {code}); вывод — {out_path}")
+    findings = answer_items(answer, "findings")
+    summary = clip(collapse(answer.get("summary")), 300)
+    cfg.outputs_dir.mkdir(parents=True, exist_ok=True)
+    report = cfg.outputs_dir / f"strategy-audit-{stamp}.md"
+    lines = [f"# Стратег · ретроспектива с {iso(since)[:16]}", "", f"Карточек просмотрено: {len(cards)}"
+             + (f" (ещё {len(picked) - len(cards)} не вошли)" if len(picked) > len(cards) else "") + f" · противоречат стратегии: {len(findings)}", ""]
+    if summary:
+        lines += [summary, ""]
+    for x in findings:
+        lines.append(f"- **{x.get('id')}** — {clip(collapse(x.get('problem')), 320)} → {clip(collapse(x.get('proposal')), 40) or 'переделать'}"
+                     + (f": {clip(collapse(x.get('card')), 320)}" if collapse(x.get("card")) else ""))
+    report.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    rel = str(report.relative_to(cfg.root))
+    short = "; ".join(f"{x.get('id')}: {clip(collapse(x.get('problem')), 80)} → {clip(collapse(x.get('proposal')), 20) or 'переделать'}"
+                      for x in findings[:5])
+    board.upsert("journal", "lean-strategy", {
+        "title": f"Стратег · ретроспектива с {iso(since)[:10]} · {len(findings)} из {len(cards)}", "timing": iso()[:16],
+        "body": clip("\n".join(lines[2:]), 4000),
+        "result": clip((f"Противоречат стратегии {len(findings)} из {len(cards)} выпущенных: {short}" if findings
+                        else f"Противоречий стратегии среди {len(cards)} выпущенных карточек не найдено.") + (f" {summary}" if summary else ""), 600),
+        "next": clip("Решает владелец: по каждой — удалить или переделать (новая карточка); конвейер сам ничего не менял." if findings
+                     else "Действий не нужно.", 320),
+        "evidence": [rel]})
+    print(json.dumps({"cards": len(cards), "findings": len(findings), "journal": "lean-strategy", "file": rel}, ensure_ascii=False, indent=1))
+    return 0
+
+
 def doctor(cfg: Config) -> int:
     report = {"config": str(cfg.path), "root_exists": cfg.root.is_dir(), "board": cfg.url}
     try:
@@ -5442,6 +6206,16 @@ def doctor(cfg: Config) -> int:
     if cfg.news["enabled"] and cfg.news["mode"] == "in_release" and not news_verifier(cfg):
         warnings.append("news.mode = in_release без проверки на проде (release.mode не executor, нет verify_url и publish_cmd): "
                         "новость считается выпущенной вместе с версией, где её подтвердили пробы")
+    st = cfg.strategy
+    report["strategy"] = {"enabled": st["enabled"], "path": st["path"], "batch": st["batch"], "exempt_sources": st["exempt_sources"]}
+    if st["path"]:
+        doc = strategy_doc(cfg)
+        report["strategy"].update({"readable": not doc["error"], "missing_sections": doc["missing"]})
+        if doc["error"]:
+            warnings.append(f"strategy.path: {doc['error']}" + (" — при включённом стратеге выдача и выпуск остановятся" if st["enabled"] else ""))
+        elif doc["missing"]:
+            warnings.append(f"strategy.path: в {st['path']} нет разделов {', '.join('«' + x + '»' for x in doc['missing'])} "
+                            "(заголовок Markdown с этим словом) — стратег судит по неполному документу")
     report["warnings"] = warnings
     print(json.dumps(report, ensure_ascii=False, indent=1))
     return 0 if report.get("board_ok") and report["worker_bin"] else 1
@@ -5491,6 +6265,9 @@ def main(argv=None) -> int:
     sub.add_parser("doctor")
     p = sub.add_parser("news-backfill")
     p.add_argument("--since", required=True, help="ISO 8601: catch-up news cards for releases since then")
+    p = sub.add_parser("strategy-audit")
+    p.add_argument("--since", required=True, help="ISO 8601: released cards since then, checked against [strategy] path")
+    p.add_argument("--dry-run", action="store_true", help="print the strategist brief, start nothing")
     args = ap.parse_args(argv)
     try:
         if args.cmd == "init":
@@ -5517,6 +6294,8 @@ def main(argv=None) -> int:
             return doctor(cfg)
         if args.cmd == "news-backfill":
             return news_backfill(cfg, args.since)
+        if args.cmd == "strategy-audit":
+            return strategy_audit(cfg, args.since, args.dry_run)
     except LeanError as error:
         print(str(error), file=sys.stderr)
         return error.code

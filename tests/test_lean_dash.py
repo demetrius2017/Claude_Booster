@@ -356,3 +356,19 @@ def test_result_kinds_finish_at_done_station_with_a_kind_marker(dash, lean, proj
     assert {t["id"] for t in done} == {"d1", "skip1"} and next(t for t in done if t["id"] == "skip1")["skip"] == "проверка на копии"
     page = (Path(dash.__file__).parent / "lean_dash.html").read_text(encoding="utf-8")
     assert 'done: "готово"' in page and "KIND_SHORT" in page and "done: 1100" in page
+
+
+def test_strategist_waits_are_marked_on_queue_tokens_and_the_role_has_a_label(dash, lean, project):
+    (project.root / "docs").mkdir()
+    (project.root / "docs" / "s.md").write_text("## Миссия\nа\n## Видение\nб\n## Стратегия\nв\n", encoding="utf-8")
+    project.strategy.update({"enabled": True, "path": "docs/s.md"})
+    now_ = lean.now()
+    snap = dash.build_snapshot(lean, project, dash.read_state(lean, project), fixture_board(now_), [], now_)
+    queue = next(s for s in snap["stations"] if s["id"] == "queue")
+    q1 = next(t for t in queue["tokens"] if t["id"] == "q1")
+    assert q1["strategy"] == "ждёт сверки со стратегией"
+    assert snap["metrics"]["strategy_waits_in"] == 1 and snap["metrics"]["strategy_rejected_24h"] == 0
+    assert dash.ROLE_LABEL["strategist"] == "Стратег" and dash.ROLE_STATION["strategist"] == "queue"
+    project.strategy["enabled"] = False
+    snap = dash.build_snapshot(lean, project, dash.read_state(lean, project), fixture_board(now_), [], now_)
+    assert "strategy" not in next(t for s in snap["stations"] if s["id"] == "queue" for t in s["tokens"] if t["id"] == "q1")

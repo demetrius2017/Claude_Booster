@@ -602,6 +602,7 @@ function tokenRows(t) {
     ["Новость", t.station === "site" ? (t.news ? "есть" : "нет — новость о выпуске не опубликована") : ""],
     ["Последнее", clipText(t.message, 220) + (t.message_age ? ` — ${t.message_age}` : "")],
     ["", t.proposed ? "Предложена планировщиком, ждёт паузы владельца" : ""],
+    ["Стратег", t.strategy ? t.strategy[0].toUpperCase() + t.strategy.slice(1) : ""],
   ];
 }
 

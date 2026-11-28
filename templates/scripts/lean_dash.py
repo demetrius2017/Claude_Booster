@@ -104,9 +104,11 @@ SWIM_ROLES = [
     ("news", "Новость"),
     ("planner", "Планировщик"),
     ("decider", "Решения"),
+    ("strategist", "Стратег"),
 ]
 ROLE_STATION = {"executor": "work", "probe-ui": "check", "probe-api": "check", "probe-result": "check", "release": "release",
-                "news": "site", "planner": "queue", "decider": "people"}
+                "news": "site", "planner": "queue", "decider": "people",
+                "strategist": "queue"}
 ROLE_LABEL = dict(SWIM_ROLES)
 RESOLUTION_LABEL = {"criterion": "нет критерия", "not_verified": "подтвердить", "self-repeat": "повтор удержания",
                     "external": "внешнее", "mixed": "удержание", "systemic": "системное"}
@@ -252,6 +254,8 @@ def build_snapshot(lean, cfg, state, data: dict | None, history: list[dict], now
     release_running = {tid for r in runs.values() if isinstance(r, dict)
                        and r.get("role") == "release" and r.get("status") == "running" for tid in cards_of(r)}
     proposed_ids = {p["task_id"] for p in a.proposed}
+    strategy_ids = set(a.metrics.get("strategy_wait_ids") or [])  # [strategy]: open cards waiting for the strategist
+    strategy_release = {x["task_id"]: x["strategy"] for x in a.awaiting if x.get("strategy")}
     seen = state.data.get("tasks") or {}
 
     def token(t: dict, station: str, **extra) -> dict:
@@ -280,7 +284,8 @@ def build_snapshot(lean, cfg, state, data: dict | None, history: list[dict], now
         stations[station]["tokens"].append(tok)
 
     for t in a.queue:
-        put("queue", token(t, "queue", proposed=t["id"] in proposed_ids))
+        put("queue", token(t, "queue", proposed=t["id"] in proposed_ids,
+                           **({"strategy": "ждёт сверки со стратегией"} if t["id"] in strategy_ids else {})))
     for t in a.in_progress:
         put("work", token(t, "work"))
     for t in sorted(a.ready, key=lean.prio_key):
@@ -293,7 +298,8 @@ def build_snapshot(lean, cfg, state, data: dict | None, history: list[dict], now
             live = any(r.get("role") == f"probe-{k}" for r in running_by_task.get(t["id"], []))
             lanes[k] = "run" if live else "pass" if verdict == "PASS" else "fail" if verdict == "FAIL" else "wait"
         if t["id"] in awaiting_ids or t["id"] in release_running:
-            put("release", token(t, "release", lanes=lanes, releasing=t["id"] in release_running))
+            put("release", token(t, "release", lanes=lanes, releasing=t["id"] in release_running,
+                                 **({"strategy": strategy_release[t["id"]]} if t["id"] in strategy_release else {})))
         else:
             problem, short = candidate_problem(t.get("candidate"))
             put("check", token(t, "check", lanes=lanes, blocked=problem, blocked_short=short))
@@ -357,7 +363,9 @@ def build_snapshot(lean, cfg, state, data: dict | None, history: list[dict], now
         "counts": _counts(stations),
         "metrics": {k: a.metrics.get(k) for k in ("queue", "in_progress", "ready", "holds", "asks", "asks_overdue",
                                                   "released_24h", "released_7d", "lead_hours_median", "idle_minutes",
-                                                  "closed_by_kind_24h", "closed_no_release_24h")},
+                                                  "closed_by_kind_24h", "closed_no_release_24h", "strategist",
+                                                  "strategy_waits_in", "strategy_waits_release", "strategy_rejected_24h",
+                                                  "strategy_rewritten_24h", "strategy_blocked_releases_24h")},
         "last_tick": {"at": last_tick.get("at"), "actions": list(last_tick.get("actions") or [])[:8],
                       "violations": list(last_tick.get("violations") or [])[:12]},
         "violations": list(a.violations)[:20],

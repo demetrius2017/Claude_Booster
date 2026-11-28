@@ -31,7 +31,7 @@ Every error carries ``function`` and ``key`` (when known) so the page shows it u
 Write: a timestamped backup ``lean.toml.bak-YYYYmmdd-HHMMSS`` next to the config (last 10 kept), then an atomic
 replace (tmp + ``os.replace``, file mode preserved). Optional restart of the technologist: ``lean.py stop`` +
 ``start`` (detached when hosted inside the dashboard, which ``stop`` itself shuts down).
-Features the installed ``lean.py`` lacks are hidden: news modes, ``[release] base_cmd`` and ``precheck_cmd``/``smoke_cmd`` are detected by loading
+Features the installed ``lean.py`` lacks are hidden: news modes, ``[release] base_cmd``, ``precheck_cmd``/``smoke_cmd`` and ``[strategy]`` are detected by loading
 a synthetic config in a private temp directory (a bogus news mode accepted = news modes unsupported).
 
 CLI / Examples
@@ -200,6 +200,26 @@ FUNCTIONS: list[dict] = [
          {"name": "kind_field", "key": "board.kind_field", "type": "str", "label": "Поле вида работы", "readonly": True,
           "hint": "значения: change | check | doc | ops (изменение | проверка | документ | операция)"},
      ]},
+    {"id": "strategy", "station": "ready", "title": "Стратег на входе",
+     "explain": "Каждая новая карточка до работы сверяется с миссией, видением и стратегией проекта: агент-стратег "
+                "принимает её, переписывает критерий, чтобы решение делал продукт, или откладывает. Изменение критерия — "
+                "повторная сверка. Карточки из «без фильтра» не сверяются.",
+     "control": "toggle_bool", "key": "strategy.enabled", "feature": "strategy",
+     "keys": ["strategy.enabled", "strategy.path", "strategy.batch", "strategy.exempt_sources",
+              "strategy.strategy_cooldown_minutes", "strategy.strategy_per_day"],
+     "params": [
+         {"name": "path", "key": "strategy.path", "type": "str", "label": "Документ стратегии",
+          "hint": "путь от корня проекта; разделы «Миссия», «Видение», «Стратегия»"},
+         {"name": "batch", "key": "strategy.batch", "type": "int", "min": 1, "max": 10, "label": "Карточек за сверку"},
+         {"name": "exempt_sources", "key": "strategy.exempt_sources", "type": "list", "label": "Без фильтра",
+          "hint": "proposed_by или actor карточки, по одному в строке (например, владелец)"},
+         {"name": "strategy_cooldown_minutes", "key": "strategy.strategy_cooldown_minutes", "type": "number",
+          "positive": True, "max": 1440, "label": "Минут между сверками"},
+         {"name": "strategy_per_day", "key": "strategy.strategy_per_day", "type": "int", "min": 1, "max": 500,
+          "label": "Сверок в сутки, не больше"},
+     ],
+     "requires": [{"if": {"strategy.enabled": [True]}, "need": {"strategy.path": "nonempty"},
+                   "msg": "Стратегу нужен документ проекта с миссией, видением и стратегией"}]},
     # 3 work
     {"id": "executors", "station": "work", "title": "Исполнители",
      "explain": "Одноразовые агенты берут по карточке; при исчерпании лимита аккаунта линия переходит на следующий.",
@@ -306,6 +326,13 @@ FUNCTIONS: list[dict] = [
      "requires": [{"if": {"release.batch": "gt1"}, "need": {"release.mode": ["executor"]},
                    "msg": "Поезду выпуска нужен режим выпуска «Агент»: выключите поезд или смените режим",
                    "hint": "нужен режим выпуска «Агент»"}]},
+    {"id": "strategy_release", "station": "release", "title": "Стратег перед выпуском",
+     "explain": "Перед выпуском изменения стратег сверяет итог и новость с миссией, видением и стратегией и проверяет, "
+                "что новость понятна; несоответствие — удержание владельцу с объяснением, выпуск не начинается. "
+                "Включается вместе со стратегом на входе.",
+     "control": "toggle_bool", "key": "strategy.enabled", "feature": "strategy", "keys": ["strategy.enabled"],
+     "requires": [{"if": {"strategy.enabled": [True]}, "need": {"strategy.path": "nonempty"},
+                   "msg": "Стратегу нужен документ проекта: укажите его в «Стратег на входе»"}]},
     # 7 news
     {"id": "news", "station": "news", "title": "Новость выпуска",
      "explain": "Пользователи узнают о каждом выпуске из короткой новости; кто её публикует, зависит от режима.",
@@ -423,7 +450,7 @@ def _accepts(lean, text: str) -> bool:
 def detect_features(lean) -> dict:
     """Which optional keys the installed lean.py understands. A bogus news mode accepted = news.mode unknown."""
     base = '[board]\nadapter = "external"\nurl = "http://127.0.0.1:9"\n'
-    feats: dict = {"news.mode": [], "release.base_cmd": False, "release.precheck_cmd": False}
+    feats: dict = {"news.mode": [], "release.base_cmd": False, "release.precheck_cmd": False, "strategy": False}
     if not _accepts(lean, base):
         return feats
     if not _accepts(lean, base + '[news]\nmode = "__lean_setup_probe__"\n'):
@@ -438,6 +465,8 @@ def detect_features(lean) -> dict:
         feats["news.mode"] = [m for m in NEWS_MODES if ok(m)]
     feats["release.base_cmd"] = _accepts(lean, base + '[release]\nbase_cmd = "true"\n')
     feats["release.precheck_cmd"] = _accepts(lean, base + '[release]\nprecheck_cmd = "true"\nsmoke_cmd = "true"\n')
+    # [strategy]: a lean that knows the table refuses a bogus batch (an older one ignores unknown tables).
+    feats["strategy"] = _accepts(lean, base + '[strategy]\nbatch = 5\n') and not _accepts(lean, base + '[strategy]\nbatch = 0\n')
     return feats
 
 
@@ -447,7 +476,7 @@ def visible_functions(features: dict) -> list[dict]:
     modes = features.get("news.mode") or []
     for f in FUNCTIONS:
         feat = f.get("feature")
-        if feat == "release.base_cmd" and not features.get("release.base_cmd"):
+        if feat in {"release.base_cmd", "strategy"} and not features.get(feat):
             continue
         hidden = [p for p in f.get("params", []) if p.get("feature") and not features.get(p["feature"])]
         if hidden:  # params of keys the installed lean.py lacks: not shown, not written
@@ -481,6 +510,7 @@ def visible_functions(features: dict) -> list[dict]:
 def effective_values(cfg, raw: dict) -> dict:
     """Effective value of every catalogue key (defaults included) as the technologist sees it."""
     sections = {"limits": cfg.limits, "planner": cfg.planner, "release": cfg.release, "decider": cfg.decider,
+                "strategy": getattr(cfg, "strategy", {}),
                 "news": cfg.news, "probes": cfg.probes, "executors": cfg.executors,
                 "board": cfg.raw.get("board", {}), "dash": cfg.raw.get("dash", {})}
     out: dict = {}
