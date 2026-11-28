@@ -198,12 +198,15 @@ svg[data-flow="stop"] .rail { stroke: rgba(139,147,184,0.45); }
   .ecg { stroke-dasharray: none; }
   .tip { transition: none; }
 }
+  .setup-link{color:#8B93B8;text-decoration:none;font-size:14px;border:1px solid rgba(139,147,184,.35);border-radius:999px;padding:4px 12px;margin-left:16px}
+  .setup-link:hover,.setup-link:focus-visible{color:#E8ECFF;border-color:#5CE1FF;outline:none}
 </style>
 </head>
 <body>
 <div class="wrap">
   <header class="top">
     <h1 id="title">Линия конвейера</h1>
+    <a class="setup-link" href="/setup">Настройка линии</a>
     <div class="meta" id="updated">загрузка…</div>
   </header>
   <section class="andon" id="andon" data-level="wait" aria-live="polite">

@@ -807,7 +807,14 @@ def main(argv=None) -> int:
     if args.once:
         print(json.dumps(dash.refresh(), ensure_ascii=False, indent=1))
         return 0
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(dash))
+    handler = make_handler(dash)
+    try:  # «Настройка линии» on /setup of the same server, when lean_setup is installed next to the dashboard
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import lean_setup
+        handler = lean_setup.register(handler, lean_setup.mount_for_dash(Path(args.config).expanduser().resolve(), lean=lean))
+    except Exception as e:  # noqa: BLE001 — the dashboard works without the setup page, and says why
+        print(f"lean_dash: страница настройки недоступна: {e}", file=sys.stderr, flush=True)
+    server = ThreadingHTTPServer((args.host, args.port), handler)
     server.daemon_threads = True
     host, port = server.server_address[:2]
     threading.Thread(target=dash.loop, name="lean-dash-refresh", daemon=True).start()

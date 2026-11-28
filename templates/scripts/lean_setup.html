@@ -213,12 +213,14 @@ button:hover:not(:disabled) { border-color: rgba(92,225,255,0.6); }
   .master { padding: 12px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+.dash-link{display:inline-block;color:#8B93B8;text-decoration:none;font-size:14px;margin-bottom:6px}.dash-link:hover,.dash-link:focus-visible{color:#E8ECFF}
 </style>
 </head>
 <body>
 <div class="wrap">
   <header class="top">
     <div>
+      <a class="dash-link" href="/" id="dash-link">Линия</a>
       <h1>Настройка линии</h1>
       <div class="sub"><b id="project"></b><span id="mode"></span> · <span class="path" id="cfgpath" tabindex="0"></span></div>
     </div>
