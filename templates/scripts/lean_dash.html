@@ -200,6 +200,7 @@ svg[data-flow="stop"] .rail { stroke: rgba(139,147,184,0.45); }
 }
   .setup-link{color:#8B93B8;text-decoration:none;font-size:14px;border:1px solid rgba(139,147,184,.35);border-radius:999px;padding:4px 12px;margin-left:16px}
   .setup-link:hover,.setup-link:focus-visible{color:#E8ECFF;border-color:#5CE1FF;outline:none}
+.tok text.warn, text.warn { fill: #FFB547; }
 </style>
 </head>
 <body>
@@ -590,6 +591,7 @@ function tokenRows(t) {
     ["Пробы", t.blocked ? "не начаты" : shortLanes(t).replace(/^пробы: /, "")],
     ["На станции", t.age_minutes !== null && t.age_minutes !== undefined ? `${fmtMin(t.age_minutes)} (с ${hm(t.since)})` : ""],
     ["Выпущено", t.released_at ? hm(t.released_at) : ""],
+    ["Новость", t.station === "site" ? (t.news ? "есть" : "нет — новость о выпуске не опубликована") : ""],
     ["Последнее", clipText(t.message, 220) + (t.message_age ? ` — ${t.message_age}` : "")],
     ["", t.proposed ? "Предложена планировщиком, ждёт паузы владельца" : ""],
   ];
@@ -621,7 +623,9 @@ function updateToken(g, t) {
   g.classList.toggle("releasing", !!t.releasing);
   g.classList.toggle("blocked", !!t.blocked);
   if (g._sub) {
-    g._sub.textContent = clipText(t.blocked ? t.blocked_short || t.blocked : shortLanes(t), Math.floor((g._w - 28) / 5.8));
+    const noNews = t.station === "site" && t.news === false;
+    g._sub.textContent = clipText(t.blocked ? t.blocked_short || t.blocked : (noNews ? "без новости" : shortLanes(t)), Math.floor((g._w - 28) / 5.8));
+    g._sub.classList.toggle("warn", noNews);
     g._sub.classList.toggle("bad", !!t.blocked);
   }
   g._lanes.replaceChildren();

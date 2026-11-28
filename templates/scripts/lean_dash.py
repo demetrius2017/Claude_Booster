@@ -293,12 +293,12 @@ def build_snapshot(lean, cfg, state, data: dict | None, history: list[dict], now
             put("check", token(t, "check", lanes=lanes, blocked=problem, blocked_short=short))
     site = []
     for t in tasks:
-        if t.get("status") in {"released", "done"}:
+        if is_release(lean, t):
             at = release_time(lean, t, now_)
             if at is not None and now_ - at <= timedelta(hours=24):
                 site.append((at, t))
     for at, t in sorted(site, key=lambda x: x[0], reverse=True):
-        put("site", token(t, "site", released_at=_iso(at), status=t.get("status")))
+        put("site", token(t, "site", released_at=_iso(at), status=t.get("status"), news=has_news(t)))
     people_ids: list = []
     for t in [*a.holds, *[x for x in tasks if x.get("status") == "not_verified"], *a.deferred]:
         if t["id"] not in people_ids:
@@ -497,11 +497,21 @@ def andon_state(lean, cfg, state, a, agents: list, tech: dict | None, error: str
     return {"level": level, "text": text, "minutes": m.get(M_IDLE), "causes": causes}
 
 
+
+def is_release(lean, t: dict) -> bool:
+    """A real release: status released with an explicit, readable released_at. "done" cards (closed meta or
+    internal work) and releases without a time are not shown as «на сайте»."""
+    return t.get("status") == "released" and _ts(lean, t.get("released_at")) is not None
+
+
+def has_news(t: dict) -> bool:
+    return any(str(t.get(k) or "").strip() for k in ("news_published_at", "news", "news_path", "news_title", "news_url"))
+
 def takt_block(lean, cfg, a, tasks: list, now_: datetime) -> dict:
     target = float(cfg.limits.get("target_releases_per_hour") or 0)
     hours = [0] * 24
     for t in tasks:
-        if t.get("status") not in {"released", "done"}:
+        if not is_release(lean, t):
             continue
         at = release_time(lean, t, now_)
         if at is None:
@@ -511,10 +521,10 @@ def takt_block(lean, cfg, a, tasks: list, now_: datetime) -> dict:
             hours[23 - int(ago)] += 1
     released_1h = a.metrics.get(M_RELEASED_1H)
     if released_1h is None:  # an older lean: count by the same release times
-        released_1h = sum(1 for t in tasks if t.get("status") in {"released", "done"}
+        released_1h = sum(1 for t in tasks if is_release(lean, t)
                           and (at := release_time(lean, t, now_)) is not None and now_ - at <= timedelta(hours=1))
     return {"released_1h": int(released_1h), "target": target if target > 0 else None,
-            "released_24h": int(a.metrics.get(M_RELEASED_24H) or sum(hours)), "hours": hours,
+            "released_24h": sum(hours), "hours": hours,
             "lead_hours_median": a.metrics.get("lead_hours_median"), "pace": a.metrics.get("pace") or ""}
 
 
@@ -523,7 +533,7 @@ def cfd_block(lean, history: list[dict], tasks: list, now_: datetime) -> dict:
     for every point from the board's release times. Before the first sample the series is seeded hourly with the
     released band only (seeded=True): the panel never invents past WIP."""
     start = now_ - timedelta(hours=CFD_HOURS)
-    rel_times = sorted(at for t in tasks if t.get("status") in {"released", "done"}
+    rel_times = sorted(at for t in tasks if is_release(lean, t)
                        and (at := release_time(lean, t, now_)) is not None and at >= start)
 
     def released_by(at: datetime) -> int:
