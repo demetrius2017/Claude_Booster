@@ -332,6 +332,13 @@ def load_config(path: Path) -> Config:
     cfg_raw["board"]["criterion_fields"] = list(fields) if isinstance(fields, list) else [str(fields)]
     cfg_raw["board"]["executor_aliases"] = [x.strip() for x in aliases]
     cfg_raw["people"] = load_people(raw.get("people"))
+    dash = raw.get("dash") or {}
+    if not isinstance(dash, dict) or set(dash) - {"port"}:
+        raise LeanError("[dash]: допустим только ключ port", 2)
+    dash_port = dash.get("port", 0)
+    if isinstance(dash_port, bool) or not isinstance(dash_port, int) or not (dash_port == 0 or 1024 <= dash_port <= 65535):
+        raise LeanError(f"dash.port должен быть 0 (без панели) или 1024–65535, сейчас {dash_port!r}", 2)
+    cfg_raw["dash"] = {"port": dash_port}
     cfg_raw["agents"] = load_agents(raw.get("agents"))
     exec_match = executor_patterns_for(cfg_raw["board"]["executor_aliases"])[0]
     for name, forms in cfg_raw["people"].items():
@@ -3308,6 +3315,8 @@ def plist_paths(cfg: Config) -> dict[str, Path]:
     paths = {"lean": agents_dir() / f"{base}.plist"}
     if cfg.adapter == "builtin":
         paths["board"] = agents_dir() / f"{base}.board.plist"
+    if (cfg.raw.get("dash") or {}).get("port"):
+        paths["dash"] = agents_dir() / f"{base}.dash.plist"
     return paths
 
 
@@ -3361,14 +3370,25 @@ def start(cfg: Config, foreground: bool) -> int:
         res = bootstrap(domain, paths["board"])
         if res.returncode not in (0, 37):  # 37 = already loaded
             raise LeanError(f"launchctl bootstrap доски: {res.stderr.strip() or res.stdout.strip()}")
+    if "dash" in paths:
+        dash_port = int(cfg.raw["dash"]["port"])
+        dash_argv = [python, "-B", str(HERE / "lean_dash.py"), "--config", str(cfg.path), "--port", str(dash_port), "--host", "127.0.0.1"]
+        label = paths["dash"].stem
+        write_plist(label, dash_argv, logs / f"{label}.log", paths["dash"], cfg.root, agent_env)
+        launchctl("bootout", f"{domain}/{label}")
+        res = bootstrap(domain, paths["dash"])
+        if res.returncode not in (0, 37):
+            raise LeanError(f"launchctl bootstrap панели: {res.stderr.strip() or res.stdout.strip()}")
     label = paths["lean"].stem
     write_plist(label, daemon_argv(python, cfg), logs / f"{label}.log", paths["lean"], cfg.root, agent_env)
     launchctl("bootout", f"{domain}/{label}")
     res = bootstrap(domain, paths["lean"])
     if res.returncode not in (0, 37):
         raise LeanError(f"launchctl bootstrap технолога: {res.stderr.strip() or res.stdout.strip()}")
-    print(json.dumps({"started": [p.stem for p in paths.values()], "board": cfg.url, "logs": str(logs),
-                      "enforce": cfg.enforce}, ensure_ascii=False))
+    started = {"started": [p.stem for p in paths.values()], "board": cfg.url, "logs": str(logs), "enforce": cfg.enforce}
+    if "dash" in paths:
+        started["dash"] = f"http://127.0.0.1:{cfg.raw['dash']['port']}/"
+    print(json.dumps(started, ensure_ascii=False))
     return 0
 
 
@@ -3553,6 +3573,9 @@ path = ""                        # одна страница стандарта 
 
 [authorizations]
 rules = []                       # постоянные решения владельца, попадают в каждый бриф
+
+# [dash]                         # панель потока (lean_dash.py) запускается вместе с технологом
+# port = 18790                   # 0 или нет секции — без панели
 
 # [planner]                      # пустая очередь и линия стоит — одноразовый планировщик предлагает следующие карточки
 # enabled = false

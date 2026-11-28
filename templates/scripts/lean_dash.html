@@ -1,0 +1,1139 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Линия конвейера</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='4' fill='%230B1026'/><circle cx='8' cy='8' r='4.5' fill='%235CE1FF'/></svg>">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600&family=Unbounded:wght@400;600&display=swap">
+<style>
+:root {
+  --floor-a: #0B1026;
+  --floor-b: #121A3A;
+  --panel: rgba(20, 28, 64, 0.55);
+  --panel-line: rgba(139, 147, 184, 0.16);
+  --capsule: #18224A;
+  --capsule-line: rgba(92, 225, 255, 0.28);
+  --run: #3BE39A;
+  --wait: #FFB547;
+  --stop: #FF4D6A;
+  --human: #A98BFF;
+  --flow: #5CE1FF;
+  --dead: #5A6288;
+  --text: #E8ECFF;
+  --muted: #8B93B8;
+  --display: "Unbounded", "Avenir Next", "Segoe UI", system-ui, sans-serif;
+  --body: "Onest", "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  min-height: 100vh;
+  color: var(--text);
+  font: 15px/1.45 var(--body);
+}
+/* The floor spans the whole document (no fixed attachment: no seam in long pages or captures). */
+html {
+  min-height: 100%;
+  background-color: var(--floor-a);
+  background-image:
+    linear-gradient(30deg, rgba(92,225,255,0.035) 1px, transparent 1px),
+    linear-gradient(150deg, rgba(92,225,255,0.035) 1px, transparent 1px),
+    linear-gradient(180deg, var(--floor-a) 0%, var(--floor-b) 100%);
+  background-size: 56px 32px, 56px 32px, 100% 100%;
+}
+.wrap { max-width: 1320px; margin: 0 auto; padding: 18px 24px 48px; }
+header.top { display: flex; align-items: baseline; justify-content: space-between; gap: 6px 16px; flex-wrap: wrap; }
+header.top h1 { margin: 0; font: 600 20px/1.2 var(--body); letter-spacing: 0.01em; }
+header.top h1 span { color: var(--muted); font-weight: 400; }
+.meta { color: var(--muted); font-size: 13px; white-space: nowrap; }
+
+/* Andon strip */
+.andon {
+  margin: 14px 0 18px; display: flex; align-items: center; gap: 14px; padding: 14px 18px;
+  border-radius: 14px; border: 1px solid var(--panel-line); background: var(--panel);
+  --lamp: var(--muted);
+}
+.andon[data-level="run"] { --lamp: var(--run); }
+.andon[data-level="wait"] { --lamp: var(--wait); }
+.andon[data-level="stop"] { --lamp: var(--stop); background: rgba(255, 77, 106, 0.14); border-color: rgba(255, 77, 106, 0.55); }
+.andon[data-level="human"] { --lamp: var(--human); }
+.lamp { flex: none; width: 16px; height: 16px; border-radius: 50%; background: var(--lamp); box-shadow: 0 0 0 4px color-mix(in srgb, var(--lamp) 22%, transparent), 0 0 18px var(--lamp); }
+.andon[data-level="stop"] .lamp { animation: beacon 1.6s ease-in-out infinite; }
+@keyframes beacon { 50% { box-shadow: 0 0 0 9px color-mix(in srgb, var(--lamp) 10%, transparent), 0 0 28px var(--lamp); } }
+.andon-body { flex: 1; min-width: 0; }
+.andon-text { font: 500 18px/1.35 var(--body); }
+.andon-min { font: 600 26px/1 var(--display); color: var(--lamp); white-space: nowrap; }
+.andon-min small { font: 400 13px var(--body); color: var(--muted); margin-left: 4px; }
+.andon details { color: var(--muted); font-size: 13px; margin-top: 6px; }
+.andon summary { cursor: pointer; width: max-content; }
+.andon ul { margin: 6px 0 0; padding-left: 18px; }
+.andon li { margin: 2px 0; }
+.andon .tech { margin-top: 6px; }
+.conn { display: none; margin: -8px 0 16px; padding: 10px 16px; border-radius: 10px; background: rgba(255,77,106,0.18); border: 1px solid rgba(255,77,106,0.6); font-weight: 500; }
+.conn.on { display: block; }
+
+/* Hero */
+.hero { position: relative; border-radius: 18px; padding: 6px 4px 0; background:
+  radial-gradient(1200px 380px at 50% 40%, rgba(92,225,255,0.06), transparent 70%); }
+.hero svg { display: block; width: 100%; height: auto; overflow: visible; }
+.st-count { font: 600 34px/1 var(--display); fill: var(--text); }
+.st-count.zero { opacity: .4; }
+.st-count.neck { fill: var(--wait); }
+.st-count.neck.stop { fill: var(--stop); }
+.st-name { font: 500 14px var(--body); fill: var(--muted); }
+.st-limit { font: 400 12px var(--body); fill: var(--muted); }
+.siding-label { font: 500 13px var(--body); fill: var(--muted); }
+.siding-label .n { font: 600 15px var(--display); fill: var(--muted); }
+.tok text { font: 500 12px var(--body); fill: var(--text); pointer-events: none; }
+.tok text.sub { font-size: 11px; fill: var(--muted); }
+.tok text.sub.bad { fill: #FF8197; }
+.tok .pri { font: 600 10px var(--display); fill: var(--muted); }
+.tok rect.body { fill: var(--capsule); stroke: var(--capsule-line); stroke-width: 1; }
+.tok.proposed rect.body { stroke-dasharray: 4 3; }
+.tok.releasing rect.body { stroke: var(--flow); filter: url(#glow-soft); }
+.tok.blocked rect.body { stroke: var(--stop); stroke-width: 1.6; fill: #2A1A3E; }
+.tok.fresh rect.body { stroke: var(--flow); }
+.tok { cursor: default; outline: none; }
+.tok:focus-visible rect.body, .tok:hover rect.body { stroke: var(--flow); stroke-width: 2; }
+.more rect { fill: var(--floor-a); stroke: rgba(139,147,184,0.25); }
+.more text { font: 600 12px var(--display); fill: var(--muted); }
+.agent { outline: none; }
+.agent:focus-visible .halo, .agent:hover .halo { stroke-width: 2.5; }
+.agent text { font: 500 12px var(--body); fill: var(--text); pointer-events: none; }
+.agent text.sub { fill: var(--muted); font-size: 11px; }
+.ecg { fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 55 45; animation: ecg var(--beat, 1.4s) linear infinite; }
+.ecg.flat { animation: none; stroke-dasharray: none; opacity: .7; }
+@keyframes ecg { from { stroke-dashoffset: 100; } to { stroke-dashoffset: 0; } }
+.rails { filter: drop-shadow(0 0 3px rgba(92,225,255,0.55)); }
+.rail { stroke: rgba(92,225,255,0.62); stroke-width: 2.2; fill: none; }
+svg[data-flow="stop"] .rails { filter: none; }
+svg[data-flow="stop"] .rail { stroke: rgba(139,147,184,0.45); }
+.rail.side { stroke: rgba(139,147,184,0.32); stroke-width: 1.6; }
+.sleepers { stroke: rgba(139,147,184,0.18); stroke-width: 9; stroke-dasharray: 2 14; fill: none; }
+.flowline { stroke: var(--flow); stroke-width: 2; fill: none; opacity: .7; stroke-dasharray: 3 22; animation: flow 3.5s linear infinite; }
+@keyframes flow { to { stroke-dashoffset: -100; } }
+.drop { stroke: rgba(92,225,255,0.5); stroke-width: 1.5; }
+.slot { fill: none; stroke: rgba(139,147,184,0.32); stroke-dasharray: 5 4; }
+.slot.full { stroke: var(--wait); stroke-dasharray: none; stroke-width: 1.6; filter: url(#glow-amber); }
+.slot.over { stroke: var(--stop); stroke-dasharray: none; }
+.slot-note { font: 400 11px var(--body); fill: var(--wait); }
+.platform { fill: rgba(92,225,255,0.07); stroke: rgba(92,225,255,0.3); }
+.platform.neck { fill: rgba(255,181,71,0.16); stroke: var(--wait); }
+.platform.neck.stop { fill: rgba(255,77,106,0.18); stroke: var(--stop); }
+.barrier rect { fill: var(--stop); }
+.barrier text { font: 500 11px var(--body); fill: #FF8197; }
+.barrier .bg { fill: var(--floor-a); opacity: .85; }
+.lane-label { font: 600 10px var(--display); fill: var(--muted); }
+
+/* Panels */
+.grid { display: grid; gap: 16px; margin-top: 16px; }
+.row2 { grid-template-columns: minmax(260px, 340px) 1fr; }
+.panel { background: var(--panel); border: 1px solid var(--panel-line); border-radius: 14px; padding: 14px 16px 16px; min-width: 0; }
+.panel h2 { margin: 0 0 10px; font: 600 15px/1.3 var(--body); color: var(--text); }
+.panel h2 .hint { color: var(--muted); font-weight: 400; font-size: 13px; margin-left: 6px; }
+.panel svg { display: block; width: 100%; height: auto; overflow: visible; }
+.axis text, .tick { font: 400 11px var(--body); fill: var(--muted); }
+.axis line { stroke: rgba(139,147,184,0.18); }
+.takt { display: flex; align-items: center; gap: 16px; }
+.takt .ring { width: 132px; flex: none; }
+.ring-num { font: 600 34px/1 var(--display); fill: var(--text); }
+.ring-sub { font: 400 12px var(--body); fill: var(--muted); }
+.takt-big { flex: none; min-width: 96px; }
+.takt-big b { font: 600 46px/1 var(--display); display: block; }
+.takt-big span { color: var(--muted); font-size: 13px; }
+.takt-facts { color: var(--muted); font-size: 13px; }
+.takt-facts b { font: 600 20px var(--display); color: var(--text); display: block; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 14px; color: var(--muted); font-size: 12px; margin-top: 8px; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+.readout { color: var(--muted); font-size: 12px; min-height: 18px; margin-top: 4px; }
+.cfd-col text { font: 400 11px var(--body); fill: var(--muted); }
+.cfd-col text b, .cfd-col .v { fill: var(--text); }
+.bar { outline: none; }
+.bar:hover, .bar:focus-visible { stroke: #E8ECFF; stroke-width: 1.5; }
+.bar-label { font: 500 10px var(--body); fill: #0B1026; pointer-events: none; }
+
+/* People */
+.people { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 8px 14px; align-items: start; }
+.pg { border-radius: 10px; background: rgba(11,16,38,0.4); border: 1px solid var(--panel-line); }
+.pg.late { border-color: rgba(255,77,106,0.5); }
+.pg summary { cursor: pointer; list-style: none; display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; padding: 9px 12px; }
+.pg summary::-webkit-details-marker { display: none; }
+.pg .who { font-weight: 500; font-size: 14px; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.pg .n { font: 600 15px var(--display); color: var(--human); text-align: right; }
+.pg.late .n { color: var(--stop); }
+.pg .when { color: var(--muted); font-size: 12px; grid-column: 1 / -1; }
+.pg .when.bad { color: #FF8197; }
+.pg ul { margin: 0; padding: 0 12px 10px; list-style: none; }
+.pg li { font-size: 13px; color: var(--muted); padding: 5px 0; border-top: 1px solid rgba(139,147,184,0.1); }
+.pg li b { color: var(--text); font-weight: 500; }
+.pg li .due { display: block; font-size: 12px; }
+.pg li.late .due { color: #FF8197; }
+.empty { color: var(--muted); font-size: 13px; }
+
+/* Tooltip */
+.tip { position: fixed; z-index: 10; max-width: 360px; pointer-events: none; opacity: 0; transform: translateY(4px);
+  transition: opacity .12s, transform .12s; padding: 12px 14px; border-radius: 12px; font-size: 13px;
+  background: rgba(14, 20, 48, 0.97); border: 1px solid rgba(92,225,255,0.35); box-shadow: 0 12px 36px rgba(0,0,0,0.45); }
+.tip.on { opacity: 1; transform: none; }
+.tip .t { font-weight: 600; margin-bottom: 6px; }
+.tip .r { color: var(--muted); margin-top: 4px; }
+.tip .r b { color: var(--text); font-weight: 500; }
+.tip .r.bad b { color: #FF8197; }
+:focus-visible { outline: 2px solid var(--flow); outline-offset: 2px; }
+
+@media (max-width: 900px) {
+  .row2 { grid-template-columns: 1fr; }
+  .wrap { padding: 12px 16px 40px; }
+  .andon-text { font-size: 16px; }
+  .andon { flex-wrap: wrap; align-items: flex-start; }
+  header.top h1 { font-size: 18px; }
+  .people { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ecg, .flowline, .andon[data-level="stop"] .lamp { animation: none !important; }
+  .ecg { stroke-dasharray: none; }
+  .tip { transition: none; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <h1 id="title">Линия конвейера</h1>
+    <div class="meta" id="updated">загрузка…</div>
+  </header>
+  <section class="andon" id="andon" data-level="wait" aria-live="polite">
+    <div class="lamp" aria-hidden="true"></div>
+    <div class="andon-body">
+      <div class="andon-text" id="andon-text">Читаю доску…</div>
+      <details id="andon-why" hidden><summary>Почему</summary><ul id="andon-causes"></ul><div class="tech" id="andon-tech"></div></details>
+    </div>
+    <div class="andon-min" id="andon-min"></div>
+  </section>
+  <div class="conn" id="conn" role="alert"></div>
+
+  <section class="hero" aria-label="Линия: карточки по станциям и агенты">
+    <svg id="line" role="group" aria-label="Конвейер карточек: очередь, работа, проверка, выпуск, на сайте; ниже — карточки у людей"></svg>
+  </section>
+
+  <div class="grid row2">
+    <section class="panel">
+      <h2>Такт<span class="hint">выпуски</span></h2>
+      <div class="takt" id="takt"></div>
+      <svg id="spark" viewBox="0 0 300 70" aria-label="Выпуски по часам за сутки"></svg>
+      <div class="readout" id="spark-readout"></div>
+    </section>
+    <section class="panel">
+      <h2>Поток за сутки<span class="hint" id="cfd-hint"></span></h2>
+      <svg id="cfd" aria-label="Накопительная диаграмма потока"></svg>
+      <div class="readout" id="cfd-readout"></div>
+      <div class="legend" id="cfd-legend"></div>
+    </section>
+  </div>
+
+  <section class="panel" style="margin-top:16px">
+    <h2>Смены агентов<span class="hint" id="swim-hint"></span></h2>
+    <svg id="swim" aria-label="Запуски агентов по ролям"></svg>
+    <div class="legend" id="swim-legend"></div>
+  </section>
+
+  <section class="panel" style="margin-top:16px">
+    <h2>Люди<span class="hint" id="people-hint"></span></h2>
+    <div class="people" id="people"></div>
+  </section>
+</div>
+<div class="tip" id="tip" role="tooltip"></div>
+
+<script>
+"use strict";
+const NS = "http://www.w3.org/2000/svg";
+const COLORS = { green: "#3BE39A", yellow: "#FFB547", red: "#FF4D6A", waiting: "#A98BFF", dead: "#5A6288", nodata: "#5A6288" };
+const LANE_COLORS = { pass: "#3BE39A", fail: "#FF4D6A", run: "#5CE1FF", wait: "transparent" };
+const LANE_WORD = { pass: "PASS", fail: "FAIL", run: "идёт", wait: "ждёт" };
+const BAND_COLORS = { site: "#5CE1FF", release: "#46BEDF", check: "#3796BC", work: "#2E7099", queue: "#2C4E7C", people: "#A98BFF" };
+const OUTCOME_COLORS = { ok: "#3BE39A", warn: "#FFB547", fail: "#FF4D6A", run: "#5CE1FF", unknown: "#5A6288" };
+const OUTCOME_LABEL = { ok: "успешно", warn: "с замечанием", fail: "снят", run: "работает", unknown: "нет данных" };
+const LEVEL_WORD = { green: "активен", yellow: "тихо", red: "молчит", waiting: "ждёт человека", dead: "не найден", nodata: "нет данных" };
+const STATION_WORD = { queue: "очередь", work: "работа", check: "проверка", release: "выпуск", site: "на сайте", people: "у людей" };
+const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+const POLL_MS = 5000;
+const VERTICAL_BELOW = 960;   // below this the line runs top-down at 1:1 scale
+
+let snap = null;
+let prevStations = new Map();   // token id -> station id (from the previous poll)
+let firstRender = true;
+let layoutKey = "";
+
+function el(name, attrs, parent) {
+  const n = document.createElementNS(NS, name);
+  for (const k in attrs || {}) if (attrs[k] !== undefined && attrs[k] !== null) n.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(n);
+  return n;
+}
+function txt(name, attrs, text, parent) { const n = el(name, attrs, parent); n.textContent = text; return n; }
+function h(tag, cls, text, parent) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined && text !== null) n.textContent = text;
+  if (parent) parent.appendChild(n);
+  return n;
+}
+function clipText(s, n) { s = String(s || ""); return s.length <= n ? s : s.slice(0, Math.max(1, n - 1)).trimEnd() + "…"; }
+function fmtMin(m) {
+  if (m === null || m === undefined || isNaN(m)) return "";
+  m = Math.max(0, Math.floor(m));
+  return m < 60 ? `${m} мин` : `${Math.floor(m / 60)} ч ${m % 60} мин`;
+}
+function lateWord(m) {
+  m = Math.max(0, Math.floor(m || 0));
+  if (m < 60) return `просрочено ${m} мин`;
+  if (m < 48 * 60) return `просрочено ${Math.floor(m / 60)} ч`;
+  return `просрочено ${Math.floor(m / 1440)} дн`;
+}
+function hm(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (isNaN(d)) return "—";
+  const today = new Date().toDateString() === d.toDateString();
+  return d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }) + (today ? "" : " " + d.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" }));
+}
+function plural(n, one, few, many) {
+  const a = Math.abs(n) % 100, b = a % 10;
+  if (a > 10 && a < 20) return many;
+  if (b > 1 && b < 5) return few;
+  if (b === 1) return one;
+  return many;
+}
+function niceTicks(max, n) {
+  const raw = Math.max(1, max) / (n || 4);
+  const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 5, 10].map(k => k * mag).find(s => s >= raw) || raw;
+  const top = Math.max(step, Math.ceil(max / step) * step);
+  const ticks = [];
+  for (let v = 0; v <= top + 1e-9; v += step) ticks.push(Math.round(v));
+  return { top, ticks };
+}
+function widthOf(node, fallback) {
+  const w = node.getBoundingClientRect().width || node.parentElement.clientWidth;
+  return Math.max(240, Math.round(w || fallback));
+}
+
+/* ───────────── tooltip ───────────── */
+const tip = document.getElementById("tip");
+function showTip(target, rows) {
+  tip.replaceChildren();
+  rows.forEach((r, i) => {
+    if (!r || (r[1] === "" || r[1] === null || r[1] === undefined)) return;
+    if (i === 0) { h("div", "t", r[1], tip); return; }
+    const d = h("div", "r" + (r[2] ? " bad" : ""), null, tip);
+    if (r[0]) { d.appendChild(document.createTextNode(r[0] + ": ")); }
+    h("b", null, r[1], d);
+  });
+  const b = target.getBoundingClientRect();
+  tip.classList.add("on");
+  const tw = tip.offsetWidth, th = tip.offsetHeight;
+  let x = b.left + b.width / 2 - tw / 2, y = b.top - th - 10;
+  if (y < 8) y = b.bottom + 10;
+  x = Math.max(8, Math.min(window.innerWidth - tw - 8, x));
+  y = Math.max(8, Math.min(window.innerHeight - th - 8, y));
+  tip.style.left = x + "px"; tip.style.top = y + "px";
+}
+function hideTip() { tip.classList.remove("on"); }
+function bindTip(node, rowsFn) {
+  node.addEventListener("pointerenter", () => showTip(node, rowsFn()));
+  node.addEventListener("pointerleave", hideTip);
+  node.addEventListener("focus", () => showTip(node, rowsFn()));
+  node.addEventListener("blur", hideTip);
+}
+window.addEventListener("scroll", hideTip, { passive: true });
+
+/* ───────────── layout of the line ───────────── */
+function agentsAt(id) { return (snap.agents || []).filter(a => a.kind !== "technologist" && a.station === id); }
+
+function lineLayout(width, stations, siding) {
+  const vertical = width < VERTICAL_BELOW;
+  const ids = stations.map(s => s.id);
+  const thOf = id => (id === "check" ? 42 : 26);
+  if (!vertical) {
+    const W = 1200, trackY = 300, gap = 6, tw = 210;
+    const xs = { queue: 118, work: 362, check: 606, release: 850, site: 1088 };
+    const pos = {};
+    const mainAgents = ids.some(id => agentsAt(id).length);
+    for (const id of ids) {
+      const x = xs[id], th = thOf(id), visible = id === "check" ? 3 : 4;
+      const seat = trackY - 16;   // the bottom token sits on the rail
+      pos[id] = {
+        x, labelY: 40, tokenW: tw, visible, th,
+        slot: i => ({ x: x - tw / 2, y: seat - th - i * (th + gap) }),
+        more: () => ({ x: x - 44, y: seat - th - visible * (th + gap) + 2 }),
+        agent: (i, n) => ({ x: x - (n - 1) * 58 + i * 116, y: trackY + 64 }),
+        seat,
+      };
+    }
+    const sy = trackY + (mainAgents ? 170 : 78);
+    const nPeople = agentsAt("people").length;
+    const labelX = 150, agentX0 = 290;
+    const tokX0 = agentX0 + (nPeople ? nPeople * 92 : 0);
+    const stw = 138, step = 146;
+    const visibleSide = Math.max(1, Math.floor((W - 40 - tokX0 - 110) / step));
+    pos.people = {
+      x: labelX, labelY: sy, tokenW: stw, visible: visibleSide, horizontal: true, th: 26,
+      slot: i => ({ x: tokX0 + i * step, y: sy - 13 }),
+      more: () => ({ x: tokX0 + visibleSide * step, y: sy - 11 }),
+      agent: (i) => ({ x: agentX0 + 40 + i * 92, y: sy }),
+    };
+    return { vertical, W, H: sy + (nPeople ? 86 : 30), trackY, xs, pos, gap, sidingY: sy };
+  }
+  // Vertical: the track runs down the left edge; stations are blocks below each other.
+  const W = Math.max(300, Math.round(width)), gap = 6, visible = 3, tw = W - 96;
+  const pos = {};
+  let y = 18;
+  const order = [...ids, "people"];
+  for (const id of order) {
+    const s = id === "people" ? siding : stations.find(x => x.id === id);
+    const top = y, th = thOf(id);
+    const nAgents = agentsAt(id).length;
+    const shown = Math.min(s.count, visible) + (s.count > visible ? 1 : 0);
+    const slots = Math.max(shown, id === "work" || id === "check" ? (s.limit || 0) : 0);
+    const block = 52 + slots * (th + gap) + (nAgents ? 78 : 0) + 18;
+    pos[id] = {
+      x: 70, y: top, labelY: top + 30, tokenW: tw, visible, th,
+      slot: i => ({ x: 82, y: top + 48 + i * (th + gap) }),
+      more: () => ({ x: 82, y: top + 48 + visible * (th + gap) }),
+      agent: i => ({ x: 120 + i * 112, y: top + 48 + slots * (th + gap) + 22 }),
+      node: { x: 34, y: top + 24 },
+    };
+    y += block;
+  }
+  return { vertical, W, H: y + 10, pos, gap };
+}
+
+/* ───────────── hero rendering ───────────── */
+const svg = document.getElementById("line");
+let L = null;
+let layers = null;
+const tokenNodes = new Map();
+const agentNodes = new Map();
+
+function glowFilter(d, id, std, color) {
+  const f = el("filter", { id, x: "-60%", y: "-80%", width: "220%", height: "260%" }, d);
+  if (color) {
+    el("feGaussianBlur", { in: "SourceAlpha", stdDeviation: std, result: "b" }, f);
+    el("feFlood", { "flood-color": color, "flood-opacity": "0.75", result: "c" }, f);
+    el("feComposite", { in: "c", in2: "b", operator: "in", result: "g" }, f);
+    const m = el("feMerge", {}, f); el("feMergeNode", { in: "g" }, m); el("feMergeNode", { in: "SourceGraphic" }, m);
+  } else {
+    el("feGaussianBlur", { stdDeviation: std, result: "b" }, f);
+    const m = el("feMerge", {}, f); el("feMergeNode", { in: "b" }, m); el("feMergeNode", { in: "SourceGraphic" }, m);
+  }
+}
+function defs(root) {
+  const d = el("defs", {}, root);
+  glowFilter(d, "glow", "4");
+  glowFilter(d, "glow-soft", "2.5");
+  glowFilter(d, "glow-amber", "3", "#FFB547");
+}
+
+function buildStatic() {
+  svg.replaceChildren();
+  svg.setAttribute("viewBox", `0 0 ${L.W} ${L.H}`);
+  defs(svg);
+  const stat = el("g", {}, svg);
+  const rails = el("g", { class: "rails" }, stat);
+  layers = { stat, labels: el("g", {}, svg), slots: el("g", {}, svg), agents: el("g", {}, svg), tokens: el("g", {}, svg), over: el("g", {}, svg) };
+  if (!L.vertical) {
+    const y = L.trackY, x0 = 30, x1 = L.W - 30;
+    const main = `M${x0},${y} L${x1},${y}`;
+    // Siding first (under the main line): branches off near the start, runs dim under the line.
+    const sy = L.sidingY;
+    el("path", { class: "rail side", d: `M60,${y + 4} C110,${y + 4} 90,${sy} 140,${sy} L${L.W - 40},${sy}` }, stat);
+    el("path", { d: main, class: "sleepers" }, stat);
+    // The check station runs on a double rail (UI above, API below).
+    const cx = L.xs.check, lanes = (snap.stations.find(s => s.id === "check") || {}).lanes || [];
+    if (lanes.length > 1) {
+      const a = cx - 120, b = cx + 120, d = 16;
+      el("path", { class: "rail", d: `M${x0},${y - 4} L${a},${y - 4} C${a + 40},${y - 4} ${a + 50},${y - d} ${a + 90},${y - d} L${b - 90},${y - d} C${b - 50},${y - d} ${b - 40},${y - 4} ${b},${y - 4} L${x1},${y - 4}` }, rails);
+      el("path", { class: "rail", d: `M${x0},${y + 4} L${a},${y + 4} C${a + 40},${y + 4} ${a + 50},${y + d} ${a + 90},${y + d} L${b - 90},${y + d} C${b - 50},${y + d} ${b - 40},${y + 4} ${b},${y + 4} L${x1},${y + 4}` }, rails);
+      // Lane names sit right of the cards (the bottom card covers the upper rail at the station).
+      txt("text", { x: cx + 132, y: y - 12, "text-anchor": "start", class: "lane-label" }, lanes[0].toUpperCase(), stat);
+      txt("text", { x: cx + 132, y: y + 22, "text-anchor": "start", class: "lane-label" }, lanes[1].toUpperCase(), stat);
+    } else {
+      el("path", { class: "rail", d: `M${x0},${y - 4} L${x1},${y - 4}` }, rails);
+      el("path", { class: "rail", d: `M${x0},${y + 4} L${x1},${y + 4}` }, rails);
+    }
+    layers.flow = el("path", { d: main, class: "flowline" }, stat);
+    layers.platforms = {};
+    for (const s of snap.stations) {
+      layers.platforms[s.id] = el("rect", { class: "platform", x: L.xs[s.id] - 50, y: y - 9, width: 100, height: 18, rx: 9 }, stat);
+    }
+  } else {
+    const x = 34;
+    el("path", { class: "sleepers", d: `M${x},10 L${x},${L.H - 10}` }, stat);
+    el("path", { class: "rail", d: `M${x - 4},10 L${x - 4},${L.H - 10}` }, rails);
+    el("path", { class: "rail", d: `M${x + 4},10 L${x + 4},${L.H - 10}` }, rails);
+    layers.flow = el("path", { class: "flowline", d: `M${x},10 L${x},${L.H - 10}` }, stat);
+    layers.platforms = {};
+    for (const id of Object.keys(L.pos)) {
+      const n = L.pos[id].node;
+      layers.platforms[id] = el("circle", { cx: n.x, cy: n.y, r: 9, class: "platform" }, stat);
+    }
+  }
+}
+
+function moreChip(parent, x, y, n) {
+  const label = `+${n} ${plural(n, "карточка", "карточки", "карточек")}`;
+  const w = 16 + label.length * 7.2;
+  const m = el("g", { class: "more", transform: `translate(${x},${y})` }, parent);
+  el("rect", { x: 0, y: 0, width: w, height: 22, rx: 11 }, m);
+  txt("text", { x: w / 2, y: 15, "text-anchor": "middle" }, label, m);
+}
+
+function renderLabels() {
+  const g = layers.labels; g.replaceChildren();
+  const sl = layers.slots; sl.replaceChildren();
+  const ov = layers.over; ov.replaceChildren();
+  const flow = snap.flow || {};
+  const stopped = (flow.state || "") === "stop";
+  svg.dataset.flow = flow.state || "wait";
+  const all = [...snap.stations, snap.siding];
+  for (const s of all) {
+    const p = L.pos[s.id];
+    if (!p) continue;
+    const neck = flow.bottleneck === s.id;
+    const cls = "st-count" + (s.count ? "" : " zero") + (neck ? " neck" + (stopped ? " stop" : "") : "");
+    const plat = layers.platforms && layers.platforms[s.id];
+    if (plat) plat.setAttribute("class", "platform" + (neck ? " neck" + (stopped ? " stop" : "") : ""));
+    if (!L.vertical && s.id !== "people") {
+      txt("text", { x: p.x, y: p.labelY, "text-anchor": "middle", class: cls }, String(s.count), g);
+      txt("text", { x: p.x, y: p.labelY + 22, "text-anchor": "middle", class: "st-name" }, s.label, g);
+      if (s.limit && (s.id === "work" || s.id === "check")) {
+        txt("text", { x: p.x, y: p.labelY + 40, "text-anchor": "middle", class: "st-limit" }, `лимит ${s.limit}`, g);
+      }
+      if (s.count) el("line", { class: "drop", x1: p.x, x2: p.x, y1: p.seat, y2: L.trackY - 6 }, g);
+    } else if (!L.vertical) {
+      const w = 122;
+      el("rect", { x: p.x - 8, y: p.labelY - 13, width: w, height: 26, rx: 13, fill: "#0B1026", stroke: "rgba(139,147,184,0.22)" }, g);
+      const t = txt("text", { x: p.x + 4, y: p.labelY + 5, class: "siding-label" }, "", g);
+      txt("tspan", { class: "n" }, String(s.count), t);
+      txt("tspan", { dx: 6 }, s.label.toLowerCase(), t);
+    } else {
+      txt("text", { x: p.x, y: p.labelY, class: "st-name", style: "font-size:15px;fill:#E8ECFF" }, s.label, g);
+      txt("text", { x: L.W - 12, y: p.labelY + 2, "text-anchor": "end", class: cls, style: "font-size:24px" + (s.id === "people" ? ";fill:#8B93B8" : "") }, String(s.count), g);
+      if (s.limit && (s.id === "work" || s.id === "check")) {
+        txt("text", { x: p.x + 92, y: p.labelY, class: "st-limit" }, `лимит ${s.limit}`, g);
+      }
+    }
+    // WIP limit slots: outlines the tokens fill; a full column glows amber, cards above the limit are red.
+    if (s.limit && (s.id === "work" || s.id === "check")) {
+      const n = Math.max(s.limit, Math.min(s.count, p.visible));
+      const full = s.count >= s.limit;
+      for (let i = 0; i < Math.min(n, p.visible); i++) {
+        const q = p.slot(i);
+        el("rect", { x: q.x - 3, y: q.y - 3, width: p.tokenW + 6, height: p.th + 6, rx: (p.th + 6) / 2,
+          class: "slot" + (i >= s.limit ? " over" : full ? " full" : "") }, sl);
+      }
+      if (s.id === "work" && !s.count && flow.work_note) {
+        const q = p.slot(0);
+        txt("text", { x: q.x + p.tokenW / 2, y: q.y + p.th / 2 + 4, "text-anchor": "middle", class: "slot-note" },
+          clipText(flow.work_note, Math.floor(p.tokenW / 6)), sl);
+      }
+    }
+    if (s.count > p.visible) {
+      const q = p.more();
+      moreChip(ov, q.x, q.y, s.count - p.visible);
+    }
+  }
+  // Barrier at the queue -> work gate when the queue cannot enter.
+  // A queue behind a busy slot while the line runs is normal pull, not a stop: no barrier then.
+  if (flow.queue_block && (snap.counts || {}).queue && flow.state !== "run") {
+    const word = clipText(flow.queue_block.replace(/\s*\(\d+\/\d+\)/, ""), 30);
+    const b = el("g", { class: "barrier" }, ov);
+    txt("title", {}, `Очередь не может войти: ${flow.queue_block}`, b);
+    if (!L.vertical) {
+      const x = (L.xs.queue + L.xs.work) / 2, y = L.trackY;
+      el("rect", { x: x - 3, y: y - 18, width: 6, height: 36, rx: 3 }, b);
+      el("rect", { x: x - 14, y: y - 18, width: 28, height: 5, rx: 2.5 }, b);
+      const tw = 14 + word.length * 6.2;
+      el("rect", { class: "bg", x: x - tw / 2, y: y + 22, width: tw, height: 18, rx: 6 }, b);
+      txt("text", { x, y: y + 35, "text-anchor": "middle" }, word, b);
+    } else {
+      const wp = L.pos.work;
+      const y = wp.y - 6;
+      el("rect", { x: 16, y: y - 3, width: 36, height: 6, rx: 3 }, b);
+      txt("text", { x: 60, y: y + 4 }, `очередь стоит: ${word}`, b);
+    }
+  }
+  layers.flow.style.display = flow.state === "run" && !reduceMotion.matches ? "" : "none";
+}
+
+function shortLanes(t) {
+  const ks = Object.keys(t.lanes || {});
+  if (!ks.length) return "";
+  return "пробы: " + ks.map(k => `${k.toUpperCase()} ${LANE_WORD[t.lanes[k]] || t.lanes[k]}`).join(", ");
+}
+
+function tokenRows(t) {
+  return [
+    ["", t.title],
+    ["Карточка", `${t.id}${t.priority ? ", " + t.priority : ""}`],
+    ["Станция", STATION_WORD[t.station] || t.station],
+    ["Стоит", t.blocked || "", true],
+    ["Критерий", clipText(t.criterion, 260)],
+    ["Версия", t.candidate],
+    ["Пробы", t.blocked ? "не начаты" : shortLanes(t).replace(/^пробы: /, "")],
+    ["На станции", t.age_minutes !== null && t.age_minutes !== undefined ? `${fmtMin(t.age_minutes)} (с ${hm(t.since)})` : ""],
+    ["Выпущено", t.released_at ? hm(t.released_at) : ""],
+    ["Последнее", clipText(t.message, 220) + (t.message_age ? ` — ${t.message_age}` : "")],
+    ["", t.proposed ? "Предложена планировщиком, ждёт паузы владельца" : ""],
+  ];
+}
+
+function tokenNode(t, w, th) {
+  const g = el("g", { class: "tok", tabindex: "0", role: "button" });
+  el("rect", { class: "body", x: 0, y: 0, width: w, height: th, rx: Math.min(th / 2, 14) }, g);
+  const two = th > 30;
+  const hasLanes = t.lanes && Object.keys(t.lanes).length;
+  const right = hasLanes ? 14 + 12 * Object.keys(t.lanes).length : 12;
+  const baseY = two ? 17 : th / 2 + 4;
+  const pri = t.priority ? txt("text", { class: "pri", x: 12, y: baseY }, t.priority, g) : null;
+  const tx = pri ? 36 : 14;
+  const chars = Math.max(6, Math.floor((w - tx - right) / 6.6));
+  g._name = txt("text", { x: tx, y: baseY, class: "name" }, clipText(t.title, chars), g);
+  g._sub = two ? txt("text", { x: 14, y: 33, class: "sub" }, "", g) : null;
+  g._lanes = el("g", {}, g);
+  g._w = w; g._th = th;
+  bindTip(g, () => tokenRows(g._t));
+  return g;
+}
+
+function updateToken(g, t) {
+  g._t = t;
+  const where = STATION_WORD[t.station] || t.station;
+  g.setAttribute("aria-label", `${t.title}: ${where}${t.blocked ? ", стоит: " + t.blocked : ""}`);
+  g.classList.toggle("proposed", !!t.proposed);
+  g.classList.toggle("releasing", !!t.releasing);
+  g.classList.toggle("blocked", !!t.blocked);
+  if (g._sub) {
+    g._sub.textContent = clipText(t.blocked ? t.blocked_short || t.blocked : shortLanes(t), Math.floor((g._w - 28) / 5.8));
+    g._sub.classList.toggle("bad", !!t.blocked);
+  }
+  g._lanes.replaceChildren();
+  const cy = g._sub ? 17 : g._th / 2;
+  if (t.blocked) {
+    const cx = g._w - 16;
+    el("circle", { cx, cy, r: 5.5, fill: "#FF4D6A", filter: "url(#glow)" }, g._lanes);
+    el("path", { d: `M${cx - 2.5},${cy - 2.5} L${cx + 2.5},${cy + 2.5} M${cx + 2.5},${cy - 2.5} L${cx - 2.5},${cy + 2.5}`, stroke: "#0B1026", "stroke-width": 1.6 }, g._lanes);
+  } else if (t.lanes) {
+    const ks = Object.keys(t.lanes);
+    ks.forEach((k, i) => {
+      const v = t.lanes[k];
+      const cx = g._w - 14 - (ks.length - 1 - i) * 12;
+      el("circle", { cx, cy, r: 4, fill: LANE_COLORS[v] || "transparent", stroke: v === "wait" ? "#8B93B8" : LANE_COLORS[v], "stroke-width": 1.2,
+        filter: v === "run" ? "url(#glow)" : null }, g._lanes);
+    });
+  }
+}
+
+function placeAt(g, x, y) { g.style.transform = `translate(${x}px, ${y}px)`; g._x = x; g._y = y; }
+
+function animateMove(g, from, to) {
+  if (reduceMotion.matches || !g.animate) { placeAt(g, to.x, to.y); return; }
+  const frames = [{ transform: `translate(${from.x}px, ${from.y}px)` }];
+  if (!L.vertical) {
+    const ty = L.trackY - g._th / 2;
+    frames.push({ transform: `translate(${from.x}px, ${ty}px)`, offset: 0.2 });
+    frames.push({ transform: `translate(${to.x}px, ${ty}px)`, offset: 0.8 });
+  }
+  frames.push({ transform: `translate(${to.x}px, ${to.y}px)` });
+  placeAt(g, to.x, to.y);
+  g.classList.add("fresh");
+  g.animate(frames, { duration: 2200, easing: "cubic-bezier(.45,0,.2,1)" }).finished.then(() => g.classList.remove("fresh"), () => {});
+}
+
+function renderTokens() {
+  const seen = new Set();
+  const all = [...snap.stations, snap.siding];
+  const nextStations = new Map();
+  for (const s of all) {
+    const p = L.pos[s.id];
+    if (!p) continue;
+    s.tokens.forEach((t, i) => {
+      nextStations.set(t.id, s.id);
+      if (i >= p.visible) return;
+      seen.add(t.id);
+      const to = p.slot(i);
+      let g = tokenNodes.get(t.id);
+      const fresh = !g || g._w !== p.tokenW || g._th !== p.th;
+      if (fresh) {
+        if (g) g.remove();
+        g = tokenNode(t, p.tokenW, p.th);
+        tokenNodes.set(t.id, g);
+        layers.tokens.appendChild(g);
+      }
+      updateToken(g, t);
+      const before = prevStations.get(t.id);
+      const moved = !firstRender && before && before !== s.id;
+      if (moved) {
+        const fromP = L.pos[before];
+        const from = g._x !== undefined && !fresh ? { x: g._x, y: g._y } : (fromP ? fromP.slot(0) : to);
+        animateMove(g, from, to);
+      } else {
+        placeAt(g, to.x, to.y);
+      }
+    });
+  }
+  for (const [id, g] of tokenNodes) if (!seen.has(id)) { g.remove(); tokenNodes.delete(id); }
+  // Remember stations of every card (also stacked ones) so a move out of "+N" still animates from its station.
+  prevStations = nextStations;
+}
+
+function ecgPath(level) {
+  if (level === "red" || level === "dead" || level === "nodata") return "M0,0 L64,0";
+  return "M0,0 L18,0 L23,-10 L29,11 L35,-16 L41,6 L45,0 L64,0";
+}
+
+function agentRows(a) {
+  return [
+    ["", a.label + (a.task_id ? `, ${a.task_id}` : "")],
+    ["Состояние", LEVEL_WORD[a.level] || a.level],
+    ["Последняя активность", a.age],
+    ["Запущен", a.started_at ? hm(a.started_at) : ""],
+    ["Аккаунт", a.account && a.account !== "—" ? a.account : ""],
+    ["Сообщение", clipText(a.message, 260)],
+  ];
+}
+
+function renderAgents() {
+  const g = layers.agents;
+  const keep = new Set();
+  const groups = {};
+  for (const a of snap.agents) {
+    if (a.kind === "technologist") continue;
+    (groups[a.station] = groups[a.station] || []).push(a);
+  }
+  for (const st in groups) {
+    const p = L.pos[st];
+    if (!p) continue;
+    // Probes keep their lane order (UI left, API right).
+    const order = ((snap.stations.find(x => x.id === "check") || {}).lanes || []);
+    groups[st].sort((x, y) => order.indexOf(x.lane) - order.indexOf(y.lane));
+    groups[st].forEach((a, i) => {
+      keep.add(a.id);
+      const q = p.agent(i, groups[st].length);
+      let n = agentNodes.get(a.id);
+      if (!n) {
+        n = el("g", { class: "agent", tabindex: "0", role: "button" }, g);
+        n._halo = el("circle", { r: 15, class: "halo", fill: "none", "stroke-width": 1.5 }, n);
+        n._core = el("circle", { r: 8, filter: "url(#glow)" }, n);
+        n._ecg = el("path", { class: "ecg", transform: "translate(-32,32)", pathLength: "100" }, n);
+        n._label = txt("text", { y: 58, "text-anchor": "middle" }, "", n);
+        n._sub = txt("text", { y: 72, "text-anchor": "middle", class: "sub" }, "", n);
+        if (!L.vertical && a.station !== "people") {
+          n._tether = el("line", { x1: 0, y1: -15, x2: 0, y2: -48, stroke: "rgba(92,225,255,0.25)", "stroke-dasharray": "2 3" }, n);
+        }
+        bindTip(n, () => agentRows(n._a));
+        agentNodes.set(a.id, n);
+      }
+      n._a = a;
+      const c = COLORS[a.level] || COLORS.nodata;
+      n.setAttribute("transform", `translate(${q.x},${q.y})`);
+      n.setAttribute("aria-label", `${a.label}: ${LEVEL_WORD[a.level] || a.level}${a.task_id ? ", " + a.task_id : ""}`);
+      n._halo.setAttribute("stroke", c);
+      n._core.setAttribute("fill", c);
+      n._ecg.setAttribute("stroke", c);
+      n._ecg.setAttribute("d", ecgPath(a.level));
+      n._ecg.classList.toggle("flat", ["red", "dead", "nodata"].includes(a.level));
+      n._ecg.style.setProperty("--beat", a.level === "green" ? "1.3s" : a.level === "waiting" ? "2.6s" : "3.4s");
+      n._label.textContent = clipText(a.label, 18);
+      n._sub.textContent = clipText(a.task_id || (a.level === "waiting" ? a.age || "" : LEVEL_WORD[a.level] || ""), L.vertical ? 16 : 18);
+    });
+  }
+  for (const [id, n] of agentNodes) if (!keep.has(id)) { n.remove(); agentNodes.delete(id); }
+}
+
+function renderLine() {
+  const width = svg.parentElement.clientWidth;
+  const vertical = width < VERTICAL_BELOW;
+  const key = `${vertical}|${vertical ? Math.round(width) : 0}|${(snap.stations.find(s => s.id === "check") || {}).lanes}|` +
+    [...snap.stations, snap.siding].map(s => `${s.id}:${vertical ? Math.min(s.count, 4) : ""}:${agentsAt(s.id).length > 0 ? (s.id === "people" ? agentsAt(s.id).length : 1) : 0}`).join(",");
+  if (key !== layoutKey) {
+    L = lineLayout(width, snap.stations, snap.siding);
+    buildStatic();
+    tokenNodes.clear(); agentNodes.clear();
+    layoutKey = key;
+  }
+  renderLabels();
+  renderAgents();
+  renderTokens();
+  firstRender = false;
+}
+
+/* ───────────── andon ───────────── */
+function renderAndon() {
+  const a = snap.andon || {};
+  const box = document.getElementById("andon");
+  box.dataset.level = a.level || "wait";
+  document.getElementById("andon-text").textContent = a.text || "";
+  const min = document.getElementById("andon-min");
+  min.replaceChildren();
+  if (a.level === "stop" && a.minutes) {
+    min.appendChild(document.createTextNode(String(Math.floor(a.minutes))));
+    h("small", null, "мин", min);
+  }
+  const causes = (a.causes || []).filter(Boolean);
+  const why = document.getElementById("andon-why");
+  const ul = document.getElementById("andon-causes");
+  ul.replaceChildren(...causes.map(c => h("li", null, clipText(c, 260))));
+  const lt = snap.last_tick || {};
+  const tech = (snap.agents || []).find(x => x.kind === "technologist");
+  const acts = (lt.actions || []).length;
+  const bits = [];
+  if (tech) bits.push(`технолог ${LEVEL_WORD[tech.level] || tech.level}, последний такт ${lt.at ? hm(lt.at) : tech.age}`);
+  if (snap.mode) bits.push(`режим: ${snap.mode}`);
+  bits.push(acts ? `действий в такте: ${acts} (${(lt.actions || []).slice(0, 3).map(x => clipText(x, 60)).join("; ")})` : "в последнем такте действий не было");
+  document.getElementById("andon-tech").textContent = bits.join(". ") + ".";
+  why.hidden = false;
+  const name = snap.project ? ` — ${snap.project}` : "";
+  document.getElementById("title").replaceChildren(document.createTextNode("Линия конвейера"), h("span", null, name));
+  document.title = `${a.level === "stop" ? "● " : ""}Линия конвейера${name}`;
+  const upd = snap.generated_at ? new Date(snap.generated_at).toLocaleTimeString("ru-RU") : "—";
+  document.getElementById("updated").textContent = `${lt.at ? `такт ${hm(lt.at)}, ` : ""}обновлено ${upd}`;
+}
+
+/* ───────────── takt ───────────── */
+function renderTakt() {
+  const t = snap.takt || {};
+  const box = document.getElementById("takt"); box.replaceChildren();
+  const done = t.released_1h || 0;
+  if (t.target) {
+    const ring = el("svg", { class: "ring", viewBox: "0 0 132 132", "aria-hidden": "true" }, box);
+    const R = 54, C = 2 * Math.PI * R, cx = 66, cy = 66;
+    el("circle", { cx, cy, r: R, fill: "none", stroke: "rgba(139,147,184,0.18)", "stroke-width": 10 }, ring);
+    const frac = Math.min(1, done / t.target);
+    const col = done >= t.target ? "#3BE39A" : "#FFB547";
+    el("circle", { cx, cy, r: R, fill: "none", stroke: col, "stroke-width": 10, "stroke-linecap": "round",
+      "stroke-dasharray": `${C * frac} ${C}`, transform: `rotate(-90 ${cx} ${cy})` }, ring);
+    txt("text", { x: cx, y: cy + 8, "text-anchor": "middle", class: "ring-num" }, String(done), ring);
+    txt("text", { x: cx, y: cy + 28, "text-anchor": "middle", class: "ring-sub" }, `из ${t.target} за час`, ring);
+  } else {
+    // No target: a ring would have no reference, so a plain number.
+    const big = h("div", "takt-big", null, box);
+    h("b", null, String(done), big);
+    h("span", null, `${plural(done, "выпуск", "выпуска", "выпусков")} за час`, big);
+  }
+  const f = h("div", "takt-facts", null, box);
+  const add = (num, label) => { const d = h("div", null, null, f); h("b", null, num, d); d.appendChild(document.createTextNode(label)); d.style.marginBottom = "8px"; };
+  add(String(t.released_24h || 0), "выпусков за сутки");
+  if (t.lead_hours_median !== null && t.lead_hours_median !== undefined) add(`${t.lead_hours_median} ч`, "медиана от работы до выпуска");
+  if (!t.target) h("div", null, "цель темпа не задана", f);
+
+  const sp = document.getElementById("spark"); sp.replaceChildren();
+  const hours = t.hours || [];
+  const max = Math.max(1, ...hours);
+  const bw = 300 / 24;
+  const now = Date.now();
+  const readout = document.getElementById("spark-readout");
+  const hourLabel = i => {
+    const a = new Date(now - (24 - i) * 3600e3), b = new Date(now - (23 - i) * 3600e3);
+    const f2 = d => d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+    return `${f2(a)}–${f2(b)}`;
+  };
+  hours.forEach((v, i) => {
+    const bh = v ? Math.max(3, (v / max) * 44) : 1.5;
+    const r = el("rect", { x: i * bw + 1.5, y: 48 - bh, width: bw - 3, height: bh, rx: 2, fill: v ? "#5CE1FF" : "rgba(139,147,184,0.25)", opacity: i === 23 ? 1 : 0.7 }, sp);
+    txt("title", {}, `${hourLabel(i)}: ${v}`, r);
+  });
+  const ax = el("g", { class: "axis" }, sp);
+  for (const k of [0, 6, 12, 18, 24]) {
+    const x = k * bw;
+    el("line", { x1: x, x2: x, y1: 49, y2: 53 }, ax);
+    const lab = k === 24 ? "сейчас" : new Date(now - (24 - k) * 3600e3).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+    txt("text", { x, y: 66, "text-anchor": k === 0 ? "start" : k === 24 ? "end" : "middle" }, lab, ax);
+  }
+  const cursor = el("rect", { y: 0, width: bw, height: 50, fill: "rgba(232,236,255,0.08)", opacity: 0 }, sp);
+  sp.onpointermove = e => {
+    const r = sp.getBoundingClientRect();
+    const i = Math.max(0, Math.min(23, Math.floor((e.clientX - r.left) / r.width * 24)));
+    cursor.setAttribute("x", i * bw); cursor.setAttribute("opacity", 1);
+    const v = hours[i] || 0;
+    readout.textContent = `${hourLabel(i)}: ${v} ${plural(v, "выпуск", "выпуска", "выпусков")}`;
+  };
+  sp.onpointerleave = () => { cursor.setAttribute("opacity", 0); readout.textContent = ""; };
+}
+
+/* ───────────── cumulative flow ───────────── */
+function renderCfd() {
+  const c = snap.cfd || { points: [], bands: [] };
+  const s = document.getElementById("cfd"); s.replaceChildren();
+  const W = widthOf(s, 900), H = W < 600 ? 200 : 230;
+  s.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const pl = 30, pt = 10, pb = 24;
+  const bands = (c.bands || []).filter(b => b.id !== "people");   // people: a separate line, not the top band
+  const labels = Object.fromEntries((c.bands || []).map(b => [b.id, b.label]));
+  const pts = (c.points || []).map(p => ({ t: new Date(p.at).getTime(), seeded: p.seeded, v: p.values }));
+  const live = pts.filter(p => !p.seeded);
+  const liveSpan = live.length > 1 ? live[live.length - 1].t - live[0].t : 0;
+  const short = liveSpan < 2 * 3600e3;   // too little history: release line + a "сейчас" column
+  const pr = short ? 132 : 10;
+  const t0 = new Date(c.from).getTime(), t1 = new Date(c.to).getTime();
+  const X = t => pl + ((t - t0) / Math.max(1, t1 - t0)) * (W - pl - pr);
+  // The "сейчас" column uses the current snapshot, not the last minute sample.
+  const cur = live.length ? { ...live[live.length - 1].v, ...Object.fromEntries(Object.entries(snap.counts || {}).filter(([k]) => k !== "site")) } : {};
+  let max = 1;
+  for (const p of pts) {
+    let sum = 0;
+    for (const b of bands) sum += p.v[b.id] || 0;
+    max = Math.max(max, sum, p.v.people || 0);
+  }
+  max = Math.max(max, cur.people || 0, ["queue", "work", "check", "release"].reduce((n, k) => n + (cur[k] || 0), 0));
+  const { top, ticks } = niceTicks(max, 4);
+  const Y = v => H - pb - (v / top) * (H - pt - pb);
+  const ax = el("g", { class: "axis" }, s);
+  for (const v of ticks) {
+    const y = Y(v);
+    el("line", { x1: pl, x2: W - 10, y1: y, y2: y }, ax);
+    txt("text", { x: pl - 6, y: y + 4, "text-anchor": "end" }, String(v), ax);
+  }
+  const step = W < 600 ? 12 : 6;
+  for (let hr = 0; hr <= 24; hr += step) {
+    const t = t1 - (24 - hr) * 3600e3;
+    txt("text", { x: X(t), y: H - 6, "text-anchor": hr === 0 ? "start" : hr === 24 ? "end" : "middle" }, hr === 24 ? "сейчас" : hm(new Date(t).toISOString()), ax);
+  }
+  const lineOf = (seq, key) => seq.map((p, i) => (i ? "L" : "M") + X(p.t) + "," + Y(p.v[key] || 0)).join(" ");
+  if (short) {
+    // Released so far: a cumulative line over the day (from release times), the live WIP as one column.
+    const seq = pts.length ? [...pts, { t: t1, v: { site: cur.site !== undefined ? cur.site : pts[pts.length - 1].v.site } }] : [];
+    if (seq.length) {
+      const area = lineOf(seq, "site") + ` L${X(t1)},${Y(0)} L${X(seq[0].t)},${Y(0)} Z`;
+      el("path", { d: area, fill: "rgba(92,225,255,0.10)" }, s);
+      el("path", { d: lineOf(seq, "site"), fill: "none", stroke: BAND_COLORS.site, "stroke-width": 2 }, s);
+    }
+    if (live.length) {
+      const colX = W - pr + 18, cw = 26;
+      const g = el("g", { class: "cfd-col" }, s);
+      let base = 0;
+      const rows = [];
+      for (const b of [...bands].reverse()) {          // queue at the bottom of the column ... site at the top
+        if (b.id === "site") continue;
+        const v = cur[b.id] || 0;
+        if (v) {
+          el("rect", { x: colX, y: Y(base + v), width: cw, height: Y(base) - Y(base + v), fill: BAND_COLORS[b.id], opacity: 0.85 }, g);
+          rows.push([b.id, v, (Y(base) + Y(base + v)) / 2]);
+        }
+        base += v;
+      }
+      if (!rows.length) el("rect", { x: colX, y: Y(0) - 1.5, width: cw, height: 1.5, fill: "#8B93B8" }, g);
+      let lastY = Infinity;
+      for (const [id, v, y] of rows) {
+        const yy = Math.min(y + 4, lastY - 13);
+        lastY = yy;
+        const t = txt("text", { x: colX + cw + 8, y: yy }, "", g);
+        txt("tspan", { class: "v" }, String(v), t);
+        txt("tspan", { dx: 4 }, labels[id].toLowerCase(), t);
+      }
+      if (cur.people) {
+        el("line", { x1: colX - 6, x2: colX + cw + 6, y1: Y(cur.people), y2: Y(cur.people), stroke: BAND_COLORS.people, "stroke-width": 2, "stroke-dasharray": "4 3" }, g);
+        const t = txt("text", { x: colX + cw + 8, y: Math.min(Y(cur.people) + 4, lastY - 13) }, "", g);
+        txt("tspan", { class: "v" }, String(cur.people), t);
+        txt("tspan", { dx: 4 }, "у людей", t);
+      }
+    }
+  } else {
+    const ext = [...live, { t: t1, v: live[live.length - 1].v }];
+    const seeded = pts.filter(p => p.seeded);
+    if (seeded.length) {
+      const seq = [...seeded, { t: live[0].t, v: { site: live[0].v.site } }];
+      el("path", { d: lineOf(seq, "site") + ` L${X(seq[seq.length - 1].t)},${Y(0)} L${X(seq[0].t)},${Y(0)} Z`, fill: "rgba(92,225,255,0.10)" }, s);
+      el("path", { d: lineOf(seq, "site"), fill: "none", stroke: BAND_COLORS.site, "stroke-width": 1.5, opacity: .7 }, s);
+    }
+    const base = ext.map(() => 0);
+    for (const b of bands) {
+      const topv = ext.map((p, i) => base[i] + (p.v[b.id] || 0));
+      let d = "";
+      ext.forEach((p, i) => { d += (i ? " L" : "M") + X(p.t) + "," + Y(topv[i]); });
+      for (let i = ext.length - 1; i >= 0; i--) d += ` L${X(ext[i].t)},${Y(base[i])}`;
+      el("path", { d: d + " Z", fill: BAND_COLORS[b.id] || "#5A6288", opacity: b.id === "site" ? 0.9 : 0.75 }, s);
+      topv.forEach((v, i) => base[i] = v);
+    }
+    el("path", { d: lineOf(ext, "people"), fill: "none", stroke: BAND_COLORS.people, "stroke-width": 2, "stroke-dasharray": "5 4" }, s);
+  }
+  const cross = el("line", { y1: pt, y2: H - pb, stroke: "#E8ECFF", opacity: 0, "stroke-width": 1 }, s);
+  const readout = document.getElementById("cfd-readout");
+  const showAt = clientX => {
+    const r = s.getBoundingClientRect();
+    const x = (clientX - r.left) / r.width * W;
+    if (!pts.length) return;
+    let best = pts[0];
+    for (const q of pts) if (Math.abs(X(q.t) - x) < Math.abs(X(best.t) - x)) best = q;
+    cross.setAttribute("x1", X(best.t)); cross.setAttribute("x2", X(best.t)); cross.setAttribute("opacity", .4);
+    const keys = [...bands.map(b => b.id), "people"].filter(k => best.v[k] !== undefined);
+    readout.textContent = `${hm(new Date(best.t).toISOString())}: ` + keys.map(k => `${labels[k].toLowerCase()} ${best.v[k]}`).join(", ") + (best.seeded ? " (до начала записи — только выпуски)" : "");
+  };
+  s.onpointermove = e => showAt(e.clientX);
+  s.onpointerleave = () => { cross.setAttribute("opacity", 0); readout.textContent = ""; };
+  document.getElementById("cfd-hint").textContent = c.live_since
+    ? (short ? `история копится с ${hm(c.live_since)}; пока видны выпуски и текущий срез` : `запись с ${hm(c.live_since)}`)
+    : "запись ещё не начата: показаны только выпуски";
+  const lg = document.getElementById("cfd-legend"); lg.replaceChildren();
+  const legendItem = (color, label, dashed) => {
+    const sp = h("span", null, null, lg); const i = h("i", null, null, sp);
+    i.style.background = dashed ? `repeating-linear-gradient(90deg, ${color} 0 4px, transparent 4px 7px)` : color;
+    if (dashed) { i.style.height = "3px"; i.style.verticalAlign = "3px"; }
+    sp.appendChild(document.createTextNode(label));
+  };
+  if (short) {
+    legendItem(BAND_COLORS.site, labels.site || "Выпущено");
+    for (const b of [...bands].reverse()) if (b.id !== "site") legendItem(BAND_COLORS[b.id], b.label);
+  } else {
+    for (const b of [...bands].reverse()) legendItem(BAND_COLORS[b.id], b.label);
+  }
+  legendItem(BAND_COLORS.people, labels.people || "У людей", true);
+}
+
+/* ───────────── swimlanes ───────────── */
+function renderSwim() {
+  const w = snap.swimlanes || { lanes: [], watch: [] };
+  const s = document.getElementById("swim"); s.replaceChildren();
+  const lanes = [...(w.lanes || []), ...(w.watch || []).map(x => ({ id: "watch:" + x.name, label: x.name, watch: x }))];
+  const W = widthOf(s, 1200), narrow = W < 600;
+  const lh = 28, pl = narrow ? 92 : 128, pr = 10, pt = 6, pb = 22;
+  const H = pt + lanes.length * lh + pb;
+  s.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const t0 = new Date(w.from).getTime(), t1 = new Date(w.to).getTime();
+  const X = t => pl + ((t - t0) / Math.max(1, t1 - t0)) * (W - pl - pr);
+  const ax = el("g", { class: "axis" }, s);
+  const hours = Math.round((t1 - t0) / 3600e3) || 0;
+  const every = narrow ? 2 : 1;
+  for (let k = 0; k <= hours; k += every) {
+    const t = t0 + k * 3600e3, x = X(t);
+    el("line", { x1: x, x2: x, y1: pt, y2: H - pb }, ax);
+    txt("text", { x, y: H - 6, "text-anchor": k === 0 ? "start" : "middle" }, hm(new Date(t).toISOString()), ax);
+  }
+  lanes.forEach((lane, i) => {
+    const y = pt + i * lh;
+    const quiet = lane.watch ? false : !(lane.bars || []).length;
+    txt("text", { x: 0, y: y + lh / 2 + 4, class: "tick", style: quiet ? "" : "fill:#E8ECFF" }, clipText(lane.label, narrow ? 13 : 20), s);
+    el("line", { x1: pl, x2: W - pr, y1: y + lh / 2, y2: y + lh / 2, stroke: "rgba(139,147,184,0.10)" }, s);
+    if (lane.watch) {
+      for (const seg of lane.watch.segments || []) {
+        const a = X(new Date(seg.start).getTime()), b = Math.max(a + 2, X(new Date(seg.end).getTime()));
+        el("rect", { x: a, y: y + lh / 2 - 3, width: b - a, height: 6, rx: 3, fill: COLORS[seg.level] || COLORS.nodata, opacity: .65 }, s);
+      }
+      const la = lane.watch.last_activity ? new Date(lane.watch.last_activity).getTime() : null;
+      if (la && la >= t0) {
+        const m = el("circle", { cx: X(la), cy: y + lh / 2, r: 5, fill: COLORS[lane.watch.level] || COLORS.nodata, tabindex: "0", class: "bar",
+          "aria-label": `${lane.watch.name}: ${LEVEL_WORD[lane.watch.level] || lane.watch.level}` }, s);
+        bindTip(m, () => [["", lane.watch.name], ["Состояние", LEVEL_WORD[lane.watch.level] || lane.watch.level], ["Последняя активность", hm(lane.watch.last_activity)], ["Сообщение", clipText(lane.watch.message, 220)]]);
+      }
+      return;
+    }
+    for (const b of lane.bars || []) {
+      const a = X(new Date(b.start).getTime());
+      const e = b.end ? X(new Date(b.end).getTime()) : X(t1);
+      const bw = Math.max(3, e - a - 1.5);
+      const r = el("rect", { x: a, y: y + 6, width: bw, height: lh - 12, rx: 4, fill: OUTCOME_COLORS[b.outcome] || OUTCOME_COLORS.unknown, class: "bar",
+        opacity: b.outcome === "run" ? 0.95 : 0.7, tabindex: "0", filter: b.outcome === "run" ? "url(#swim-glow)" : null,
+        "aria-label": `${lane.label}${b.task_id ? ", " + b.task_id : ""}: ${b.words || OUTCOME_LABEL[b.outcome]}` }, s);
+      if (b.task_id && bw > 8 + b.task_id.length * 5.4) txt("text", { x: a + 5, y: y + lh / 2 + 3.5, class: "bar-label" }, b.task_id, s);
+      bindTip(r, () => [["", `${lane.label}${b.task_id ? ", " + b.task_id : ""}`], ["Итог", b.words || OUTCOME_LABEL[b.outcome]],
+        ["Начало", hm(b.began)], ["Конец", b.end ? hm(b.end) : "идёт"], ["Результат", b.effect]]);
+    }
+  });
+  const nowX = X(t1);
+  el("line", { x1: nowX, x2: nowX, y1: pt - 2, y2: H - pb, stroke: "#5CE1FF", "stroke-width": 1.5 }, s);
+  const dd = el("defs", {}, s);
+  const f = el("filter", { id: "swim-glow", x: "-20%", y: "-80%", width: "140%", height: "260%" }, dd);
+  el("feGaussianBlur", { stdDeviation: "2", result: "b" }, f);
+  const m = el("feMerge", {}, f); el("feMergeNode", { in: "b" }, m); el("feMergeNode", { in: "SourceGraphic" }, m);
+  document.getElementById("swim-hint").textContent = `${hours} ч`;
+  const lg = document.getElementById("swim-legend"); lg.replaceChildren();
+  for (const k of ["run", "ok", "warn", "fail"]) {
+    const sp = h("span", null, null, lg); const i = h("i", null, null, sp); i.style.background = OUTCOME_COLORS[k]; sp.appendChild(document.createTextNode(OUTCOME_LABEL[k]));
+  }
+}
+
+/* ───────────── people ───────────── */
+const openGroups = new Set();
+function dueWord(q) {
+  if (q.late) return lateWord(q.late_minutes);
+  return q.due_at ? `срок ${hm(q.due_at)}` : (q.due ? `срок ${q.due.replace("T", " ")}` : "");
+}
+function renderPeople() {
+  const box = document.getElementById("people"); box.replaceChildren();
+  const groups = snap.asks || [];
+  const total = groups.reduce((n, g) => n + g.count, 0);
+  const late = groups.reduce((n, g) => n + (g.late || 0), 0);
+  document.getElementById("people-hint").textContent = total ? `${total} ${plural(total, "вопрос", "вопроса", "вопросов")}${late ? `, срок прошёл у ${late}` : ""}` : "";
+  if (!groups.length) { h("div", "empty", "Вопросов людям нет.", box); return; }
+  for (const g of groups) {
+    const d = h("details", "pg" + (g.late ? " late" : ""), null, box);
+    if (openGroups.has(g.name)) d.open = true;
+    d.addEventListener("toggle", () => { d.open ? openGroups.add(g.name) : openGroups.delete(g.name); });
+    const sm = h("summary", null, null, d);
+    const who = h("span", "who", g.name, sm); who.title = g.name;
+    h("span", "n", String(g.count), sm);
+    const first = g.items[0] || {};
+    const when = g.late ? `${lateWord(first.late_minutes)}${g.late > 1 ? ` (${g.late} из ${g.count})` : ""}` : (g.earliest ? `ближайший срок ${hm(g.earliest)}` : "без срока");
+    h("span", "when" + (g.late ? " bad" : ""), when, sm);
+    const list = h("ul", null, null, d);
+    for (const q of g.items) {
+      const li = h("li", q.late ? "late" : "", null, list);
+      h("b", null, clipText(q.title || q.task_id, 80), li);
+      if (q.need) li.appendChild(document.createTextNode(` — ${clipText(q.need, 160)}`));
+      const dw = dueWord(q);
+      if (dw) h("span", "due", `${dw}, ${q.kind}`, li);
+      li.title = q.task_id;
+    }
+  }
+}
+
+/* ───────────── loop ───────────── */
+function render() {
+  renderAndon();
+  try { renderLine(); } catch (e) { console.error(e); setConn(`ошибка отрисовки линии: ${e.message}`); }
+  renderTakt();
+  renderCfd();
+  renderSwim();
+  renderPeople();
+}
+function setConn(text) {
+  const c = document.getElementById("conn");
+  c.textContent = text || "";
+  c.classList.toggle("on", !!text);
+}
+async function poll() {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 8000);
+  try {
+    const r = await fetch("/api/dash", { cache: "no-store", signal: ctl.signal });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    snap = await r.json();
+    setConn(snap.error && snap.stale_board_at ? `Нет связи с доской: ${snap.error}. Показано состояние на ${hm(snap.stale_board_at)}.` : "");
+    render();
+  } catch (e) {
+    const why = e.name === "AbortError" ? "панель не ответила за 8 с" : e.message;
+    setConn(`Нет связи с панелью: ${why}${snap ? `. Показано состояние на ${new Date(snap.generated_at).toLocaleTimeString("ru-RU")}.` : ""}`);
+    if (!snap) {
+      const box = document.getElementById("andon");
+      box.dataset.level = "stop";
+      document.getElementById("andon-text").textContent = `Нет связи с панелью: ${why}`;
+    }
+  } finally {
+    clearTimeout(timer);
+    setTimeout(poll, POLL_MS);
+  }
+}
+let resizeTimer = null;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => { if (snap) { layoutKey = ""; renderLine(); renderCfd(); renderSwim(); } }, 150);
+});
+reduceMotion.addEventListener && reduceMotion.addEventListener("change", () => snap && render());
+poll();
+</script>
+</body>
+</html>

@@ -2775,3 +2775,10 @@ def test_ready_without_usable_candidate_goes_back_to_work_once(tmp_path):
     a2 = mod.assess(data, cfg, state)
     assert not [x for x in a2.actions if x["type"] == "fix_candidate"]
     assert any(v.startswith("p1: готово candidate — проза") for v in a2.violations), a2.violations
+
+
+def test_dash_port_validation_and_plist(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    assert "dash" not in mod.plist_paths(cfg)
+    cfg.raw["dash"] = {"port": 18790}
+    assert mod.plist_paths(cfg)["dash"].name.endswith(".dash.plist")
