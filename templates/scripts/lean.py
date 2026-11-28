@@ -220,6 +220,7 @@ class Config:
     standard_text: str
     authorizations: list
     raw: dict = field(default_factory=dict)
+    planner: dict = field(default_factory=dict)
 
     def enforced(self, action: str) -> bool:
         if action == "notes":
@@ -272,15 +273,22 @@ def load_config(path: Path) -> Config:
     limits = {"in_progress": 1, "ready": 2, "hold_days": 7, "stall_minutes": 45, "max_minutes": 180,
               "executor_retries": 1, "max_returns": 2, "probe_slots": 2, "note_minutes": 10, "standard_chars": 4000,
               "idle_minutes": 60, "escalate_hours": 24, "agent_quiet_minutes": 5, "agents_note_minutes": 2,
-              "agents_recent_hours": 6}
+              "agents_recent_hours": 6, "release_wait_minutes": 60, "plan_cooldown_minutes": 120, "plan_per_day": 4,
+              "plan_grace_minutes": 30}
     limits.update(raw.get("limits", {}))
-    for key in ("idle_minutes", "escalate_hours", "agent_quiet_minutes", "agents_recent_hours"):
+    limits.setdefault("plan_after_minutes", limits["idle_minutes"])  # default: plan as soon as the idle andon fires
+    for key in ("idle_minutes", "escalate_hours", "agent_quiet_minutes", "agents_recent_hours", "release_wait_minutes",
+                "plan_after_minutes", "plan_cooldown_minutes"):
         value = limits[key]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not value > 0:
             raise LeanError(f"limits.{key} должен быть положительным числом, сейчас {value!r}", 2)
-    value = limits["agents_note_minutes"]
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-        raise LeanError(f"limits.agents_note_minutes должен быть неотрицательным числом, сейчас {value!r}", 2)
+    for key in ("agents_note_minutes", "plan_grace_minutes"):
+        value = limits[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            raise LeanError(f"limits.{key} должен быть неотрицательным числом, сейчас {value!r}", 2)
+    value = limits["plan_per_day"]
+    if type(value) is not int or value < 1:
+        raise LeanError(f"limits.plan_per_day должен быть целым числом от 1, сейчас {value!r}", 2)
     aliases = board.get("executor_aliases", [])
     if not isinstance(aliases, list) or not all(isinstance(x, str) and x.strip() for x in aliases):
         raise LeanError(f"board.executor_aliases должен быть списком непустых строк, сейчас {aliases!r}", 2)
@@ -324,7 +332,41 @@ def load_config(path: Path) -> Config:
         enforce_overrides=raw.get("enforce", {}), poll_seconds=int(board.get("poll_seconds", 30)),
         limits=limits, executors=executors, probes=probes, news=news, standard_text=standard_text,
         authorizations=list(raw.get("authorizations", {}).get("rules", [])), raw=cfg_raw,
+        planner=load_planner(raw.get("planner")),
     )
+
+
+PLANNER_DEFAULTS = {"enabled": False, "sources": [], "max_cards": 2, "tag": "предложено конвейером"}
+
+
+def load_planner(value: Any) -> dict:
+    """[planner]: {enabled, sources, max_cards, tag}. Refuses (code 2) a non-table, unknown keys, a non-bool enabled,
+    sources that are not project-relative strings (absolute or escaping the root via ".."), max_cards outside 1..5
+    and an empty tag. A missing source file is not an error here: doctor warns, the brief lists it as missing."""
+    if value is None:
+        return dict(PLANNER_DEFAULTS)
+    if not isinstance(value, dict):
+        raise LeanError(f"[planner] должен быть таблицей, сейчас {value!r}", 2)
+    unknown = set(value) - set(PLANNER_DEFAULTS)
+    if unknown:
+        raise LeanError(f"[planner]: неизвестные ключи {sorted(unknown)} (допустимы {', '.join(PLANNER_DEFAULTS)})", 2)
+    out = {**PLANNER_DEFAULTS, **value}
+    if not isinstance(out["enabled"], bool):
+        raise LeanError(f"planner.enabled должен быть true или false, сейчас {out['enabled']!r}", 2)
+    sources = out["sources"]
+    if not isinstance(sources, list) or not all(isinstance(x, str) and x.strip() for x in sources):
+        raise LeanError(f"planner.sources должен быть списком непустых строк (пути от корня проекта), сейчас {sources!r}", 2)
+    for src in sources:
+        rel = Path(src.strip())
+        if rel.is_absolute() or ".." in rel.parts:
+            raise LeanError(f"planner.sources: «{src}» должен быть путём внутри проекта (относительным, без ..)", 2)
+    out["sources"] = [x.strip() for x in sources]
+    if type(out["max_cards"]) is not int or not 1 <= out["max_cards"] <= 5:
+        raise LeanError(f"planner.max_cards должен быть целым числом от 1 до 5, сейчас {out['max_cards']!r}", 2)
+    if not isinstance(out["tag"], str) or not out["tag"].strip():
+        raise LeanError(f"planner.tag должен быть непустой строкой, сейчас {out['tag']!r}", 2)
+    out["tag"] = out["tag"].strip()
+    return out
 
 
 def load_people(value: Any) -> dict:
@@ -508,7 +550,7 @@ class State:
         self.events = self.dir / "events.jsonl"
         self.data = {"schema": SCHEMA, "tasks": {}, "runs": {}, "accounts": {}, "notes": {},
                      "probes": {}, "news": {}, "returns": {}, "dispatched": {}, "parked": {}, "seq": 0,
-                     "idle_since": None}
+                     "idle_since": None, "awaiting_release": {}}
         if self.path.is_file():
             try:
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
@@ -660,6 +702,8 @@ class Assessment:
     fails: list                # FAIL audits touching ready/released cards
     metrics: dict
     groups: list = field(default_factory=list)  # asks grouped by addressee, most overdue first
+    awaiting: list = field(default_factory=list)  # ready cards with all probes PASS waiting for the owner's release
+    proposed: list = field(default_factory=list)  # planner cards inside their grace window (not dispatchable yet)
 
 
 def visible_tasks(data: dict, cfg: Config) -> list:
@@ -787,6 +831,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
 
     # FAIL audits on ready/released cards -> return to work.
     fails = []
+    owner_wait: dict = {}  # ready card id -> "release" (all probes PASS) | "probes" (ran, not confirmed): waits for the owner
     for a in audits:
         if a.get("verdict") != "FAIL":
             continue
@@ -803,6 +848,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         returns_so_far = int(state.data["dispatched"].get(t["id"], {}).get("returns", 0))
         if returns_so_far >= int(cfg.limits["max_returns"]):
             cap_key = f"return-cap:{t['id']}:{a['id']}"
+            if t["status"] == "ready":
+                owner_wait[t["id"]] = "probes"  # repeated FAIL past max_returns: the owner decides, not the line
             if cap_key not in state.data["returns"]:
                 actions.append({"type": "probe_blocked", "task_id": t["id"], "key": cap_key, "candidate": t.get("candidate", ""),
                                 "why": f"{returns_so_far} возвратов по карточке, FAIL {a['id']} повторился"})
@@ -818,6 +865,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     required = list(cfg.probes.get("required") or [])
     running_probes = [r for r in state.data["runs"].values() if str(r.get("role", "")).startswith("probe") and r.get("status") == "running"]
     probe_budget = max(0, int(cfg.limits["probe_slots"]) - len(running_probes))
+    old_awaiting = state.data.get("awaiting_release") if isinstance(state.data.get("awaiting_release"), dict) else {}
+    awaiting_now: dict = {}
     for t in sorted(ready, key=prio_key):
         cand = str(t.get("candidate") or "").strip()
         if not cand:
@@ -832,6 +881,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         attempted = state.data["probes"].get(f"{t['id']}:{cand}", [])
         if any(have.get(k, {}).get("verdict") == "FAIL" for k in required) and f"{t['id']}:{have[next(k for k in required if have.get(k, {}).get('verdict') == 'FAIL')]['id']}" in state.data["returns"]:
             key = f"same-candidate:{t['id']}:{cand}"
+            owner_wait[t["id"]] = "probes"
             if key not in state.data["returns"]:
                 actions.append({"type": "probe_blocked", "task_id": t["id"], "key": key, "candidate": cand,
                                 "why": f"карточка снова готова на той же версии {cand} после FAIL"})
@@ -846,8 +896,16 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             actions.append({"type": "probe", "task_id": t["id"], "candidate": cand, "probe": k,
                             "why": f"карточка готова на {cand}, проба {k} не проводилась"})
         if required and all(have.get(k, {}).get("verdict") == "PASS" for k in required):
-            actions.append({"type": "release_ok", "task_id": t["id"], "candidate": cand,
-                            "why": "обе пробы PASS: карточку можно выпускать"})
+            # Released-awaiting: remembered per task:candidate; release_ok is an action only when first observed.
+            key = f"{t['id']}:{cand}"
+            owner_wait[t["id"]] = "release"
+            prev = old_awaiting.get(key) if isinstance(old_awaiting.get(key), dict) else None
+            since = parse_ts((prev or {}).get("since")) or now_
+            awaiting_now[key] = {"task_id": t["id"], "candidate": cand, "since": iso(since)}
+            if prev is None:
+                actions.append({"type": "release_ok", "task_id": t["id"], "candidate": cand,
+                                "why": "обе пробы PASS: карточку можно выпускать"})
+    state.data["awaiting_release"] = awaiting_now  # a card that left ready or changed candidate is dropped here
 
     # Released without passing probes -> gate our own cards; only report the others.
     for t in tasks:
@@ -904,6 +962,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                 and not any(have.get(k, {}).get("verdict") == "FAIL" for k in required):
             unverified = [k for k in required if have.get(k, {}).get("verdict") != "PASS"]
             key = f"probe-blocked:{t['id']}:{cand}"
+            owner_wait[t["id"]] = "probes"
             if key not in state.data["returns"]:
                 actions.append({"type": "probe_blocked", "task_id": t["id"], "key": key, "candidate": cand,
                                 "why": "пробы не подтвердили карточку: " + ", ".join(f"{k} НЕ ПРОВЕРЕНО" for k in unverified)})
@@ -921,7 +980,15 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         actions.append({"type": "reopen", "task_id": t["id"], "key": f"reopen:{t['id']}:{t.get('version')}",
                         "why": "удержание системное: остаток — работа исполнителя" if systemic else "удержание на себя: остаток — работа исполнителя"})
     # Definition of ready: a card without an acceptance criterion is a question to its author, not work.
-    dispatchable = []
+    # A planner card (proposed_by "*-planner", or created during a planner run per reap()) waits
+    # limits.plan_grace_minutes after the later of proposed_at and first observation: the owner's veto window cannot be
+    # skipped by a stale, zone-less or invented proposed_at. Cards over planner.max_cards wait for the owner.
+    dispatchable, proposed = [], []
+    grace = timedelta(minutes=float(cfg.limits["plan_grace_minutes"]))
+    planner_cards = state.data.get("planner_cards") if isinstance(state.data.get("planner_cards"), dict) else {}
+    for tid in [k for k in planner_cards if k not in by_id]:
+        planner_cards.pop(tid, None)  # the card left the board
+    state.data["planner_cards"] = planner_cards
     criterion_fields = cfg.raw["board"]["criterion_fields"]
     for t in queue:
         if not any(str(t.get(f) or "").strip() if not isinstance(t.get(f), list) else t.get(f) for f in criterion_fields):
@@ -930,8 +997,27 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                          "due": (t.get("due") or "")[:16], "overdue": False, "resolution": "criterion",
                          "due_at": parse_ts(t.get("due")),
                          "due_unparsed": bool(str(t.get("due") or "").strip()) and parse_ts(t.get("due")) is None})
-        else:
-            dispatchable.append(t)
+            continue
+        pc = planner_cards.get(t["id"]) if isinstance(planner_cards.get(t["id"]), dict) else None
+        if pc is not None and pc.get("excess") and t.get("version") == pc.get("version"):
+            violations.append(f"{t['id']}: планировщик предложил сверх лимита planner.max_cards ({cfg.planner.get('max_cards')}) — "
+                              "не выдаю, пока владелец не решит (отредактируйте карточку или снимите её с open)")
+            continue
+        if str(t.get("proposed_by") or "").endswith("-planner") or pc is not None:
+            if pc is not None and not str(t.get("proposed_by") or "").endswith("-planner"):
+                violations.append(f"{t['id']}: карточка создана во время запуска планировщика без proposed_by — держу паузу как для предложения")
+            first = parse_ts(seen.get(t["id"], {}).get("first_seen")) or now_
+            at = parse_ts(t.get("proposed_at"))
+            if at is None or at > now_ + timedelta(minutes=5):
+                violations.append(f"{t['id']}: proposed_at {'в будущем' if at else 'не распознано'} "
+                                  f"({clip(t.get('proposed_at') or 'пусто', 40)}); пауза отсчитана от первого наблюдения {local_hm(first, now_)}")
+                at = first
+            at = max(at, first)  # a past proposed_at never shortens the window below what the owner could see
+            if now_ < at + grace:
+                proposed.append({"task_id": t["id"], "title": t.get("title", ""), "starts_at": iso(at + grace),
+                                 "starts": local_hm(at + grace, now_)})
+                continue
+        dispatchable.append(t)
     # Dispatch: free slot -> first queue card, pull not push (no dispatch while the check column is full).
     free = min(lim_ip - len(in_progress), exec_budget)
     if free > 0 and dispatchable and len(ready) >= lim_ready:
@@ -946,9 +1032,10 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         if r.get("status") != "running":
             continue
         _last, minutes, hard = run_signals(r, by_id.get(r.get("task_id") or ""), now_)
-        if r.get("role") == "executor" and (minutes > float(cfg.limits["stall_minutes"]) or hard > float(cfg.limits["max_minutes"])):
+        if r.get("role") in {"executor", "planner"} and (minutes > float(cfg.limits["stall_minutes"]) or hard > float(cfg.limits["max_minutes"])):
+            who = "исполнитель без записи на доску" if r.get("role") == "executor" else "планировщик без вывода"
             actions.append({"type": "kill", "run_id": rid, "task_id": r.get("task_id"),
-                            "why": f"исполнитель без записи на доску {int(minutes)} мин (всего {int(hard)} мин)"})
+                            "why": f"{who} {int(minutes)} мин (всего {int(hard)} мин)"})
         elif r.get("role") != "executor" and hard > float(cfg.limits["max_minutes"]):
             actions.append({"type": "kill", "run_id": rid, "task_id": r.get("task_id"), "why": f"проба дольше {int(hard)} мин"})
 
@@ -988,10 +1075,16 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         escalation = (f"Просрочено {len(escalated)} вопросов дольше {escalate_h:g} ч: самый старый {q['task_id']} → {q['addressee']}"
                       f" (срок {q['due']})")
 
-    # Andon: nothing flows (no card in work or check, nothing dispatchable, no live run) for longer than idle_minutes.
-    running_any = any(r.get("status") == "running" for r in state.data["runs"].values())
+    # Andon: nothing flows (no card in work, no ready card the line still works on, nothing dispatchable, no live run)
+    # for longer than idle_minutes. Ready cards waiting only for the owner, planner proposals in their grace window and
+    # a live planner run are not flow: the idle clock keeps running (the planner's own guards keep it to one run).
+    running_any = any(r.get("status") == "running" and r.get("role") != "planner" for r in state.data["runs"].values())
+    flowing_ready = [t for t in ready if t["id"] not in owner_wait]
+    # Queue work counts as flow only while it can be pulled: behind a full check column it stands like everything else.
+    ready_full = len(ready) >= lim_ready
+    pullable = dispatchable if not ready_full else []
     idle_minutes = None
-    if in_progress or ready or dispatchable or running_any:
+    if in_progress or flowing_ready or pullable or running_any:
         state.data["idle_since"] = None
     else:
         since = parse_ts(state.data.get("idle_since"))
@@ -1000,11 +1093,34 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             since = now_
         idle_minutes = max(0, int((now_ - since).total_seconds() // 60))
     criterion_asks = sum(1 for q in asks if q["resolution"] == "criterion")
-    andon = idle_minutes is not None and (now_ - parse_ts(state.data["idle_since"])) > timedelta(minutes=float(cfg.limits["idle_minutes"]))
+    idle_for = (now_ - parse_ts(state.data["idle_since"])) if idle_minutes is not None else None
+    andon = idle_for is not None and idle_for > timedelta(minutes=float(cfg.limits["idle_minutes"]))
+    release_waits = sum(1 for v in owner_wait.values() if v == "release")
+    probe_waits = sum(1 for v in owner_wait.values() if v == "probes")
+    awaiting = []
+    for rec in awaiting_now.values():
+        since = parse_ts(rec["since"]) or now_
+        awaiting.append({**rec, "minutes": max(0, int((now_ - since).total_seconds() // 60)), "since_hm": local_hm(since, now_)})
+    awaiting.sort(key=lambda x: (-x["minutes"], x["task_id"]))
+    release_wait = float(cfg.limits["release_wait_minutes"])
+    overdue_release = [x for x in awaiting if now_ - parse_ts(x["since"]) > timedelta(minutes=release_wait)]
+    andon_release = bool(overdue_release)
     head = []
+    if andon_release:
+        head.append("АНДОН: проверено и ждёт решения о выпуске: "
+                    + "; ".join(f"{x['task_id']} с {x['since_hm']} ({x['minutes']} мин)" for x in overdue_release))
     if andon:
-        head.append(f"АНДОН: линия стоит {str(idle_minutes // 60) + ' ч' if idle_minutes >= 60 else 'менее часа'} — нет работы в очереди; причины: удержаний у людей {hold_asks}, "
-                    f"на себя {len(self_holds)}, без критерия {criterion_asks}, отложено {len(deferred)}")
+        head.append(f"АНДОН: линия стоит {str(idle_minutes // 60) + ' ч' if idle_minutes >= 60 else 'менее часа'} — {'очередь не может двигаться' if dispatchable else 'нет работы в очереди'}; причины: удержаний у людей {hold_asks}, "
+                    f"на себя {len(self_holds)}, без критерия {criterion_asks}, отложено {len(deferred)}, ждут вашего решения о выпуске {release_waits}"
+                    + (f", ждут решения по пробам {probe_waits}" if probe_waits else "")
+                    + (f", предложено и ждёт паузы {len(proposed)}" if proposed else "")
+                    + (f", очередь ждёт места в проверке {len(dispatchable)} (колонка {len(ready)}/{lim_ready})" if dispatchable else ""))
+    # Planner: an empty line asks a one-off planner to propose next cards from the project's sources.
+    planner_why = planner_gate(cfg, state, now_, idle_for, dispatchable, proposed, accounts_ok,
+                               f"{len(ready)}/{lim_ready}" if ready_full else "")
+    if planner_why is None:
+        actions.append({"type": "plan", "why": f"линия стоит {fmt_minutes(idle_for.total_seconds() / 60)}, очередь пуста: "
+                                               f"планировщик предложит до {cfg.planner['max_cards']} карточек"})
     if escalation:
         head.append(escalation)
     violations[:0] = head  # the line-level signals stay visible ahead of per-card violations
@@ -1038,9 +1154,44 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         "deferred": len(deferred), "queue": len(queue), "released_seen": len(released),
         "lead_hours_median": round(sorted(lead)[len(lead) // 2], 1) if lead else None,
         "returns": len(state.data["returns"]), "executor_waits": len(executor_waits),
+        "awaiting_release": len(awaiting), "awaiting_release_minutes": max((x["minutes"] for x in awaiting), default=None),
+        "andon_release": andon_release, "awaiting_probes_decision": probe_waits, "proposed": len(proposed),
+        "planner": planner_why or "запуск",
     }
     return Assessment(tasks, in_progress, ready, holds, holds_unparked, deferred, queue, asks, violations, actions,
-                      probes_by_task, fails, metrics, ask_groups)
+                      probes_by_task, fails, metrics, ask_groups, awaiting, proposed)
+
+
+def planner_gate(cfg: Config, state: State, now_: datetime, idle_for: timedelta | None, dispatchable: list,
+                 proposed: list, accounts_ok: bool, ready_full: str = "") -> str | None:
+    """None when a planner run may start now; otherwise why not (shown in metrics["planner"]). One run at a time,
+    not before limits.plan_after_minutes of idle, limits.plan_cooldown_minutes after the last run, at most
+    limits.plan_per_day runs in 24 h; never while the queue has dispatchable work or proposals in their grace window,
+    nor while the check column is full (ready_full = "n/limit"): new cards could not be pulled. A failed start
+    (state.data["plan_failures"]) counts like a run for the cooldown and the daily cap."""
+    if not cfg.planner.get("enabled"):
+        return "выключен"
+    runs = [r for r in state.data["runs"].values() if isinstance(r, dict) and r.get("role") == "planner"]
+    if any(r.get("status") == "running" for r in runs):
+        return "уже работает"
+    if ready_full:
+        return f"колонка проверки полна ({ready_full}): новые карточки некуда тянуть"
+    if dispatchable:
+        return "в очереди есть работа"
+    if proposed:
+        return "предложенные карточки ждут паузы"
+    if idle_for is None or idle_for < timedelta(minutes=float(cfg.limits["plan_after_minutes"])):
+        return "линия не стоит достаточно долго"
+    failures = state.data.get("plan_failures") if isinstance(state.data.get("plan_failures"), list) else []
+    starts = [parse_ts(r.get("started_at")) for r in runs] + [parse_ts(f) for f in failures]
+    starts = [s for s in starts if s is not None]
+    if starts and now_ - max(starts) < timedelta(minutes=float(cfg.limits["plan_cooldown_minutes"])):
+        return f"пауза после запуска {local_hm(max(starts), now_)}"
+    if sum(1 for s in starts if now_ - s < timedelta(hours=24)) >= int(cfg.limits["plan_per_day"]):
+        return f"исчерпан лимит {cfg.limits['plan_per_day']} запусков за сутки"
+    if not accounts_ok:
+        return "аккаунты на паузе"
+    return None
 
 
 # ───────────────────────────── briefs ────────────────────────────────
@@ -1144,6 +1295,63 @@ def brief_news(cfg: Config, t: dict, actor: str) -> str:
 """
 
 
+PLAN_CARDS_LIMIT = 40          # existing cards listed in the planner brief (the rest are counted)
+PLAN_CARDS_CHARS = 2200
+
+
+def brief_planner(cfg: Config, data: dict, a: Assessment, actor: str) -> str:
+    """Brief for a one-off planner on an empty line: read the sources, propose up to planner.max_cards open cards."""
+    pl = cfg.planner
+    sources = []
+    for src in pl.get("sources") or []:
+        sources.append(f"- {src}" if (cfg.root / src).is_file() else f"- {src} — ФАЙЛА НЕТ: не придумывай его содержание, упомяни в заметке lean-plan")
+    tasks = [t for t in data.get("tasks", []) if isinstance(t, dict) and t.get("id")]
+    def safe_key(t: dict) -> tuple:  # board fields of any type must not break the brief (prio_key compares raw values)
+        return (PRIORITY_RANK.get(str(t.get("priority")), 9), str(t.get("order", "")), str(t.get("id")))
+    live = sorted((t for t in tasks if t.get("status") in OPEN_STATUSES), key=safe_key)
+    done = sorted((t for t in tasks if t.get("status") in {"released", "done"}), key=lambda t: str(t.get("updated_at") or ""), reverse=True)
+    lines, used, shown = [], 0, 0
+    criterion_fields = cfg.raw["board"]["criterion_fields"]
+    for t in [*live, *done[:15]]:
+        crit = next((collapse(t.get(f)) for f in criterion_fields if collapse(t.get(f))), "")
+        line = f"- {t['id']} · {t.get('status')} · {clip(collapse(t.get('title')), 80)}" + (f" — {clip(crit, 100)}" if crit else "")
+        if shown >= PLAN_CARDS_LIMIT or used + len(line) > PLAN_CARDS_CHARS:
+            break
+        lines.append(line)
+        used += len(line) + 1
+        shown += 1
+    rest = len(live) + len(done[:15]) - shown
+    if rest > 0:
+        lines.append(f"… ещё {rest} (полный список: GET {cfg.url}/api/workspace)")
+    asks = "; ".join(f"{g['name']} {len(g['items'])}" for g in a.groups[:8]) or "нет"
+    tag = pl.get("tag") or PLANNER_DEFAULTS["tag"]
+    stamp = iso()  # exact time with its offset: the planner copies it, it does not guess a zone
+    return f"""# Задание конвейера · планировщик · пустая очередь
+Проект {cfg.name}, корень {cfg.root}. Очередь пуста и линия стоит. Ты одноразовый планировщик: предложи до {pl.get('max_cards', 2)} следующих карточек, которые двигают продукт по источникам ниже, и завершись. Код не меняй.
+
+## Источники (прочитай их)
+{chr(10).join(sources) or "- не заданы: опирайся на README проекта"}
+
+## Карточки на доске (не дублируй их смысл)
+{chr(10).join(lines) or "- нет"}
+
+## Вопросы людям сейчас
+Всего {len(a.asks)}: {asks}
+
+## Правила
+1. Каждая карточка — POST {cfg.url}/api/workspace с JSON {{"kind":"task","id":"<новый латинский id>","actor":"{actor}","version":0,"fields":{{"title":"<ясное название>","status":"open","priority":"P1|P2|P3","workstream":"<если очевидно>","criterion":"<до 320: что изменится для пользователя и как проверить>","tags":["{tag}"],"proposed_by":"{actor}","proposed_at":"{stamp}"}}}}. proposed_at — ровно эта строка; version 0 — только создание; занятый id возьми другой.
+2. Не больше {pl.get('max_cards', 2)} карточек: лишние конвейер не выдаст и отдаст владельцу. Не дублируй смысл существующих карточек и не меняй другие карточки.
+3. Не предлагай работу, которой нужны деньги владельца, окно на рабочем сервере или реальные заявки: такое — вопрос владельцу в заметке lean-plan.
+4. Нечего предлагать — запиши заметку журнала: POST {{"kind":"journal","id":"lean-plan","actor":"{actor}","fields":{{"title":"Планировщик · {stamp[:16]}","timing":"{stamp[:16]}","result":"<почему нечего предложить, до 600>","next":"<вопрос владельцу, до 320>"}}}} (без version).
+5. Карточка уйдёт исполнителю не раньше чем через {cfg.limits['plan_grace_minutes']:g} мин после proposed_at; владелец отменяет её полем deferred = "yes" (уходит в «Отложено» и не выдаётся).
+
+{authorizations_block(cfg)}
+## Стандарт
+Правила планировщика выше имеют приоритет над стандартом: ты не берёшь карточку в работу, а только создаёшь новые.
+{clip(cfg.standard_text, int(cfg.limits.get('standard_chars') or 4000))}
+"""
+
+
 # ───────────────────────────── workers ───────────────────────────────
 
 def pick_account(cfg: Config, state: State, role: str) -> str:
@@ -1195,19 +1403,22 @@ def spawn(cfg: Config, state: State, role: str, task: dict, brief: str, **meta) 
     state.data["seq"] = int(state.data.get("seq", 0)) + 1
     run_id = f"{role}-{task['id']}-{now().strftime('%Y%m%d-%H%M%S')}-{state.data['seq']}"
     run_dir = cfg.state_dir / "runs" / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
     brief_path, last_path, out_path = run_dir / "brief.md", run_dir / "last.md", run_dir / "stdout.log"
-    brief_path.write_text(brief, encoding="utf-8")
-    account = pick_account(cfg, state, role)
-    argv, env = worker_argv(cfg, role, brief_path, last_path, run_dir)
-    env["LEAN_ACCOUNT"] = account
-    if argv[0] != "claude":
-        env["CODEX_HOME"] = account
-    out = out_path.open("ab")
-    try:
-        proc = subprocess.Popen(argv, stdin=brief_path.open("rb"), stdout=out, stderr=subprocess.STDOUT,
-                                cwd=str(cfg.root), env=env, start_new_session=True)
-    except OSError as error:
+    try:  # a start that fails leaves no run folder behind: only real runs have one
+        run_dir.mkdir(parents=True, exist_ok=True)
+        brief_path.write_text(brief, encoding="utf-8")
+        account = pick_account(cfg, state, role)
+        argv, env = worker_argv(cfg, role, brief_path, last_path, run_dir)
+        env["LEAN_ACCOUNT"] = account
+        if argv[0] != "claude":
+            env["CODEX_HOME"] = account
+        with out_path.open("ab") as out, brief_path.open("rb") as stdin:
+            proc = subprocess.Popen(argv, stdin=stdin, stdout=out, stderr=subprocess.STDOUT,
+                                    cwd=str(cfg.root), env=env, start_new_session=True)
+    except (OSError, LeanError) as error:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        if isinstance(error, LeanError):
+            raise
         raise LeanError(f"Не удалось запустить исполнителя: {error}")
     expect = os.path.basename(argv[0]) if argv[0] != "/bin/sh" else str(brief_path)
     state.data["runs"][run_id] = {"role": role, "task_id": task["id"], "pid": proc.pid, "account": account,
@@ -1580,6 +1791,10 @@ def finished_status(r: dict) -> tuple[str, str]:
         return "✗", "снят технологом" if r.get("kill_requested") else f"остановлен ({r.get('why') or 'вручную'})"
     if r.get("quota"):
         return "⚠", "упёрся в лимит аккаунта"
+    if r.get("role") == "planner" and "ничего не записано" in effect:
+        return "⚠", "завершился без карточек и заметки"
+    if r.get("role") == "planner" and any(x in effect for x in ("сверх лимита", "без proposed_by", "без автора", "изменил существующие", "предложено ?")):
+        return "⚠", "нарушил правила планировщика"
     if "не закрыта" in effect or "ничего не записано" in effect:
         return "⚠", "завершился, не закрыв карточку"
     if "аудит не записан" in effect:
@@ -1841,8 +2056,11 @@ def upsert_note(state: State, board: Any, nid: str, fields: dict, minutes: float
         return False
 
 
-def reap(cfg: Config, state: State, board: Board, data: dict) -> None:
-    """Record finished runs, verify their board effect, cool down exhausted accounts."""
+def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
+    """Record finished runs, verify their board effect, cool down exhausted accounts. Returns the board data the rest
+    of the tick works on: a fresh read when a planner run was reaped (it holds the cards the run posted at its end and
+    the conveyor's own holds on them), otherwise the tick's read."""
+    current = data
     for run_id, r in list(state.data["runs"].items()):
         if r.get("status") != "running" or alive(int(r["pid"]), r.get("expect", "")):
             continue
@@ -1902,6 +2120,15 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> None:
                     state.event("error", what="probe-fallback", error=str(error))
         elif r["role"] == "news":
             effect = "черновик: " + (task.get("news_draft", "нет") if task else "?")
+        elif r["role"] == "planner":
+            try:  # the tick read the board before this run ended: cards posted at the very end are only in a fresh read
+                fresh, stale = board.read(), ""
+                if not isinstance(fresh, dict) or not isinstance(fresh.get("tasks"), list):
+                    raise LeanError(f"ответ доски без списка tasks ({type(fresh).__name__})")
+            except LeanError as error:
+                fresh, stale = current, f" · доска не перечитана ({clip(error, 80)}), счёт по чтению такта"
+            effect = planner_effect(cfg, state, board, run_id, r, fresh) + stale
+            current = fresh
         r["effect"] = effect
         state.event("exit", run_id=run_id, role=r["role"], task_id=tid, effect=effect, quota=bool(r.get("quota")),
                     tail=clip(out.replace("\n", " ")[-200:], 200))
@@ -1909,7 +2136,7 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> None:
         if cfg.enforced("receipts") if "receipts" in cfg.enforce_overrides else cfg.enforce:
             try:
                 board.write("journal", f"lean-run-{run_id}"[:96], {
-                    "title": f"Конвейер · {r['role']} · {clip(task.get('title','') if task else tid, 50)}",
+                    "title": f"Конвейер · {r['role']} · {clip(task.get('title','') if task else (tid or 'пустая очередь'), 50)}",
                     "task_id": tid, "timing": f"{r['started_at'][11:16]}–{r['ended_at'][11:16]}",
                     "result": clip(f"Запуск {r['role']} завершён. Эффект: {effect}. Аккаунт {os.path.basename(r['account'])}."
                                    + (f" Токены: вход {r['usage']['input_tokens']}, выход {r['usage']['output_tokens']}, ходов {r['usage']['turns']}." if r.get("usage", {}).get("turns") else ""), 600),
@@ -1917,6 +2144,78 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> None:
                 })
             except LeanError as error:
                 state.event("error", what="receipt", error=str(error))
+    return current
+
+
+def planner_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, data: dict) -> str:
+    """"предложено N карточек: ids" for the cards created during the run (absent from the {id: version} snapshot taken
+    at spawn), whether or not they carry proposed_by; a card another writer created (record actor differs) is not
+    counted. Each counted card goes to state["planner_cards"], so assess() holds the veto pause for it. Cards beyond
+    planner.max_cards are marked excess (not dispatched until the owner touches them; put on hold when the conveyor
+    acts). Existing cards the planner itself changed are reported."""
+    try:
+        raw = json.loads((Path(r["dir"]) / "before_ids.json").read_text(encoding="utf-8"))
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        return f"предложено ? карточек: снимок доски до запуска не читается ({type(error).__name__})"
+    if isinstance(raw, dict):
+        before = {str(k): v for k, v in raw.items()}
+    elif isinstance(raw, list):
+        before = {str(k): None for k in raw}  # older snapshot: ids only, no versions to compare
+    else:
+        return f"предложено ? карточек: снимок доски до запуска не того вида ({type(raw).__name__})"
+    actor = str(r.get("proposed_by") or "")
+    tasks = [t for t in data.get("tasks", []) if isinstance(t, dict) and t.get("id")]
+    def by_planner(t: dict) -> bool:
+        return str(t.get("proposed_by") or "") == actor or str(t.get("actor") or "") == actor
+    fresh_cards = sorted((t for t in tasks if str(t["id"]) not in before), key=lambda t: (str(t.get("updated_at") or ""), str(t["id"])))
+    ours = [t for t in fresh_cards if by_planner(t)]
+    # A board without a record actor cannot tell a person's card from the planner's: such a card gets the veto pause
+    # and a flag, but is never counted against max_cards or put on hold. A card another writer created is not touched.
+    unknown = [t for t in fresh_cards if not by_planner(t) and not str(t.get("actor") or "").strip()]
+    new = ours + unknown
+    limit = int(cfg.planner.get("max_cards") or PLANNER_DEFAULTS["max_cards"])
+    excess = ours[limit:]
+    unmarked = sorted(str(t["id"]) for t in ours if str(t.get("proposed_by") or "") != actor)
+    changed = sorted(str(t["id"]) for t in tasks if str(t["id"]) in before and before[str(t["id"])] is not None
+                     and t.get("version") != before[str(t["id"])] and str(t.get("actor") or "") == actor)
+    excess_ids = {str(t["id"]) for t in excess}
+    if not isinstance(state.data.get("planner_cards"), dict):
+        state.data["planner_cards"] = {}
+    cards = state.data["planner_cards"]
+    for t in new:
+        cards[str(t["id"])] = {"run": run_id, "version": t.get("version"), "excess": str(t["id"]) in excess_ids}
+    if excess and cfg.enforced("plan"):
+        for t in excess:
+            try:
+                rec = board.write("task", t["id"], {
+                    "status": "hold", "hold_resolution": "mixed", "blocker_owner": "владелец", "due": iso(now() + timedelta(days=1)),
+                    "blocker": clip(f"Конвейер: планировщик предложил {len(new)} карточек при лимите {limit}; эта сверх лимита. "
+                                    "Верните в open, если она нужна, или снимите.", 500)}, t.get("version"))
+                version = (rec.get("record") or {}).get("version", cards[str(t["id"])]["version"])
+                cards[str(t["id"])]["version"] = version
+                t.update({"status": "hold", "blocker_owner": "владелец", "version": version})  # this tick sees the hold
+            except LeanError as error:  # the card stays marked excess at its version: assess() still does not dispatch it
+                state.event("error", what="planner-excess-hold", task_id=t["id"], error=str(error))
+    r["proposed"] = sorted(str(t["id"]) for t in new)
+    parts = []
+    if ours:
+        parts.append(f"предложено {len(ours)} карточек: " + ", ".join(sorted(str(t["id"]) for t in ours)[:5]))
+    elif unknown:
+        parts.append("предложено 0 карточек")
+    else:
+        started = parse_ts(r.get("started_at"))
+        note = next((e for e in data.get("entries", []) if e.get("id") == "lean-plan"), None)
+        fresh = note is not None and (started is None or (parse_ts(note.get("updated_at")) or started) >= started)
+        parts.append("предложено 0 карточек · " + ("заметка lean-plan записана" if fresh else "ничего не записано"))
+    if excess:
+        parts.append(f"сверх лимита {limit}: " + ", ".join(sorted(str(t["id"]) for t in excess)[:5]) + " — ждут решения владельца")
+    if unmarked:
+        parts.append("без proposed_by: " + ", ".join(unmarked[:5]))
+    if unknown:
+        parts.append("новые карточки без автора: " + ", ".join(sorted(str(t["id"]) for t in unknown)[:5]) + " (пауза применена)")
+    if changed:
+        parts.append("изменил существующие карточки: " + ", ".join(changed[:5]))
+    return " · ".join(parts)
 
 
 # ───────────────────────────── actions ───────────────────────────────
@@ -1931,13 +2230,14 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
     for act in a.actions:
         kind, tid = act["type"], act.get("task_id")
         t = by_id.get(tid or "")
-        label = f"{kind} {tid or act.get('run_id')}: {act['why']}"
+        subject = tid or act.get("run_id") or ""
+        label = f"{kind} {subject}: {act['why']}" if subject else f"{kind}: {act['why']}"
         if kind in STATUS_ACTIONS and tid in touched:
             done.append("отложено до следующего такта · " + label)  # one status write per card per tick
             continue
         enforce = cfg.enforced({"dispatch": "dispatch", "redispatch": "dispatch", "probe": "probe", "return": "return",
                                 "gate": "gate", "park": "park", "unpark": "park", "news": "news", "kill": "dispatch",
-                                "release_ok": "notes", "probe_blocked": "probe", "reopen": "park"}[kind])
+                                "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "plan": "plan"}.get(kind, kind))
         if not enforce:
             done.append("наблюдение · " + label)
             continue
@@ -2011,6 +2311,28 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
             elif kind == "reopen" and t:
                 board.write("task", tid, {"status": "open", "hold_resolution": "", "lean_note": "Конвейер: удержание на исполнителе возвращено в очередь как незавершённая работа."}, t["version"])
                 state.data["returns"][act["key"]] = iso()
+            elif kind == "plan":
+                actor = cfg.actor + "-planner"
+                try:
+                    try:
+                        brief = brief_planner(cfg, data, a, actor)
+                    except Exception as error:  # noqa: BLE001 - an odd card must not abort the tick before the notes
+                        raise LeanError(f"бриф планировщика не собран: {type(error).__name__}: {error}")
+                    run_id = spawn(cfg, state, "planner", {"id": "plan"}, brief, task_id="", proposed_by=actor)
+                except LeanError:
+                    # A failed start counts like a run for the cooldown and the daily cap: no retry on every tick.
+                    cutoff = now() - timedelta(hours=24)
+                    fails = [f for f in (state.data.get("plan_failures") or []) if (parse_ts(f) or cutoff) > cutoff]
+                    state.data["plan_failures"] = fails + [iso()]
+                    state.save()
+                    raise
+                # Card versions as the tick read them, before the worker started: reap() finds new and changed cards.
+                before = {t["id"]: t.get("version") for t in data.get("tasks", []) if isinstance(t, dict) and t.get("id")}
+                try:  # reap() compares against this snapshot; without it the effect says so instead of guessing
+                    (Path(state.data["runs"][run_id]["dir"]) / "before_ids.json").write_text(json.dumps(before), encoding="utf-8")
+                except OSError as error:
+                    state.event("error", what="plan-snapshot", error=str(error))
+                state.save()
             elif kind == "release_ok":
                 pass
             done.append("сделано · " + label)
@@ -2052,6 +2374,20 @@ def publish_news(cfg: Config, state: State, board: Board, data: dict) -> None:
 
 # ───────────────────────────── notes ─────────────────────────────────
 
+def standing_lines(cfg: Config, a: Assessment) -> list[str]:
+    """Standing facts shown every tick (release_ok itself is an action only once): cards waiting for the owner's
+    release decision, planner proposals in their grace window, the planner's state when it is enabled."""
+    out = []
+    if a.awaiting:
+        out.append("Ждут вашего решения о выпуске: " + "; ".join(
+            f"{x['task_id']} ({x['candidate']}) с {x['since_hm']}, {fmt_minutes(x['minutes'])}" for x in a.awaiting))
+    for x in a.proposed:
+        out.append(f"предложено: {x['task_id']} стартует в {x['starts']}")
+    if cfg.planner.get("enabled"):
+        out.append(f"Планировщик: {a.metrics.get('planner')}")
+    return out
+
+
 def write_notes(cfg: Config, state: State, board: Board, a: Assessment, done: list[str]) -> None:
     if not cfg.enforced("notes"):
         return
@@ -2060,6 +2396,7 @@ def write_notes(cfg: Config, state: State, board: Board, a: Assessment, done: li
     status_lines = [
         f"{mode} · {iso()[:16]}",
         f"В работе {m['in_progress']}/{cfg.limits['in_progress']} · проверка {m['ready']}/{cfg.limits['ready']} · очередь {m['queue']} · удержание {m['holds']} (ждут людей {m['holds_external']}, на себя {m['self_holds']}) · отложено {m['deferred']}",
+        *standing_lines(cfg, a),
         f"Выпуски по доске: 24 ч — {m['released_24h']}, 7 дней — {m['released_7d']}"
         + (f" (дата выпуска не распознана: {m['released_unparsed']})" if m["released_unparsed"] else "")
         + f" · под наблюдением {m['released_seen']} · медиана старт→выпуск {m['lead_hours_median'] if m['lead_hours_median'] is not None else '—'} ч · возвратов {m['returns']}",
@@ -2097,7 +2434,7 @@ def write_notes(cfg: Config, state: State, board: Board, a: Assessment, done: li
     body_asks = clip(f"Кому: {who or 'никому'}. " + asks_short, 500)
     title = f"Конвейер · {mode.split(': ')[1]}"
     notes = {
-        "lean-status": {"title": ("АНДОН · " + title) if m.get("andon") else title, "timing": iso()[:16], "body": body_status,
+        "lean-status": {"title": ("АНДОН · " + title) if m.get("andon") or m.get("andon_release") else title, "timing": iso()[:16], "body": body_status,
                         "result": result_status, "next": clip(" | ".join(a.violations[:2]) or "Нарушений нет.", 320),
                         "evidence": ["outputs/lean/status.md"]},
         "lean-asks": {"title": f"Вопросы людям · {len(a.asks)} (просрочено {m['asks_overdue']})", "timing": iso()[:16], "body": body_asks,
@@ -2113,7 +2450,7 @@ def write_notes(cfg: Config, state: State, board: Board, a: Assessment, done: li
 
 def tick(cfg: Config, state: State, board: Board) -> Assessment:
     data = board.read()
-    reap(cfg, state, board, data)
+    data = reap(cfg, state, board, data)
     a = assess(data, cfg, state)
     done = apply(cfg, state, board, data, a)
     publish_news(cfg, state, board, data)
@@ -2145,7 +2482,8 @@ def run_loop(cfg: Config, once: bool) -> int:
             a = tick(cfg, state, board)
             if once:
                 print(json.dumps({"metrics": a.metrics, "violations": a.violations,
-                                  "actions": state.data["last_tick"]["actions"]}, ensure_ascii=False, indent=1))
+                                  "actions": state.data["last_tick"]["actions"], "awaiting_release": a.awaiting,
+                                  "proposed": a.proposed}, ensure_ascii=False, indent=1))
                 return 0
         except LeanError as error:
             state.event("error", what="tick", error=str(error))
@@ -2286,8 +2624,11 @@ def status(cfg: Config, as_json: bool) -> int:
         a = assess(data, cfg, state)
         info["metrics"] = a.metrics
         info["violations"] = a.violations
-        info["would"] = [f"{x['type']} {x.get('task_id','')}: {x['why']}" for x in a.actions]
+        info["would"] = [f"{x['type']} {x['task_id']}: {x['why']}" if x.get("task_id") else f"{x['type']}: {x['why']}" for x in a.actions]
         info["asks"] = [f"{q['task_id']} → {q['to']} до {q['due'] or '—'}: {q['need'][:80]}" for q in a.asks]
+        info["awaiting_release"] = a.awaiting
+        info["proposed"] = a.proposed
+        info["standing"] = standing_lines(cfg, a)
     except LeanError as error:
         info["board_error"] = str(error)
     info["runs"] = {k: {kk: v[kk] for kk in ("role", "task_id", "status", "started_at") if kk in v}
@@ -2303,6 +2644,8 @@ def status(cfg: Config, as_json: bool) -> int:
     if "metrics" in info:
         m = info["metrics"]
         print(f"В работе {m['in_progress']}/{cfg.limits['in_progress']} · проверка {m['ready']}/{cfg.limits['ready']} · очередь {m['queue']} · удержание {m['holds']} (ждут людей {m['holds_external']}, на себя {m['self_holds']}) · отложено {m['deferred']}")
+        for line in info["standing"]:
+            print("  · " + line)
         for v in info["violations"]:
             print("  ! " + v)
         for w in info["would"]:
@@ -2367,7 +2710,7 @@ criterion_fields = ["criterion"]  # поля карточки, хотя бы о�
 enforce = {"true" if args.enforce else "false"}            # false = наблюдение: только заметки lean-status и lean-asks; true = действует
 poll_seconds = 30
 
-[enforce]                        # точечные переопределения режима: dispatch, probe, return, gate, park, news, notes
+[enforce]                        # точечные переопределения режима: dispatch, probe, return, gate, park, news, notes, plan
 notes = true
 
 [limits]
@@ -2382,6 +2725,11 @@ escalate_hours = 24              # вопросы людям, просрочен
 agent_quiet_minutes = 5          # агент без активности дольше этого — 🟡 «тихо»; дольше stall_minutes — 🔴 «молчит»
 agents_note_minutes = 2          # заметка lean-agents обновляется не чаще этого
 agents_recent_hours = 6          # завершённые запуски за это окно видны в lean-agents
+release_wait_minutes = 60        # карточка с PASS всех проб ждёт решения о выпуске дольше этого — АНДОН
+# plan_after_minutes = 60        # планировщик стартует после стольких минут простоя (по умолчанию = idle_minutes)
+plan_cooldown_minutes = 120      # пауза между запусками планировщика
+plan_per_day = 4                 # не больше стольких запусков планировщика за сутки
+plan_grace_minutes = 30          # предложенная карточка ждёт столько минут после proposed_at: окно, чтобы её отменить
 
 [executors]
 kind = "codex"                   # codex | claude | custom
@@ -2410,6 +2758,12 @@ path = ""                        # одна страница стандарта 
 
 [authorizations]
 rules = []                       # постоянные решения владельца, попадают в каждый бриф
+
+# [planner]                      # пустая очередь и линия стоит — одноразовый планировщик предлагает следующие карточки
+# enabled = false
+# sources = ["docs/SPEC.md", "roadmap.md"]   # пути от корня проекта: ТЗ, дорожная карта; нет файла — предупреждение doctor
+# max_cards = 2                  # 1..5 карточек за запуск
+# tag = "предложено конвейером"  # тег предложенных карточек; поле proposed_by = "<actor>-planner"
 
 # [[agents.watch]]               # интерактивные сеансы Codex, чьё здоровье показывать в lean-agents и outputs/lean/agents.md
 # name = "Ведущий сеанс"         # как подписать строку
@@ -2484,6 +2838,14 @@ def doctor(cfg: Config) -> int:
     report["accounts"] = {a: Path(os.path.expanduser(a)).is_dir() for a in cfg.executors.get("accounts") or []}
     report["probes"] = {k: bool(cfg.probes.get(k)) for k in ("ui", "api")}
     report["enforce"] = cfg.enforce
+    warnings = []
+    if cfg.planner.get("enabled"):
+        sources = {src: (cfg.root / src).is_file() for src in cfg.planner.get("sources") or []}
+        report["planner"] = {"enabled": True, "sources": sources}
+        warnings += [f"planner.sources: файла нет — {src}" for src, ok in sources.items() if not ok]
+        if not sources:
+            warnings.append("planner.sources пуст: планировщик опирается только на карточки доски и README")
+    report["warnings"] = warnings
     print(json.dumps(report, ensure_ascii=False, indent=1))
     return 0 if report.get("board_ok") and report["worker_bin"] else 1
 

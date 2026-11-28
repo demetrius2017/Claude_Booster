@@ -35,6 +35,23 @@ def post(payload):
                                  headers={"Content-Type": "application/json"}, method="POST")
     with urllib.request.urlopen(req, timeout=10) as r: return json.load(r)
 first = brief.splitlines()[0]
+if "планировщик" in first:
+    from datetime import datetime, timezone
+    actor = re.search(r'"proposed_by":"([^"]+)"', brief).group(1)
+    n = int(scenario.get("plan_cards", 2))
+    with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"first": first, "tid": "plan", "home": os.environ.get("CODEX_HOME", "")}) + "\n")
+    unmarked = int(scenario.get("plan_unmarked", 0))  # the last N cards come without proposed_by/proposed_at
+    for i in range(n):
+        fields = {"title": f"Предложение {i + 1}", "status": "open", "priority": "P2", "criterion": "крит предложения",
+                  "tags": ["предложено конвейером"]}
+        if i < n - unmarked:
+            fields.update({"proposed_by": actor, "proposed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+        post({"kind": "task", "id": f"plan-card-{i + 1}", "actor": actor, "version": 0, "fields": fields})
+        time.sleep(0.01)
+    if n == 0:
+        post({"kind": "journal", "id": "lean-plan", "actor": actor, "fields": {"title": "План", "result": "нечего предложить"}})
+    sys.exit(0)
 tid = re.search(r'карточка (\S+)', first).group(1)
 with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as fh:
     fh.write(json.dumps({"first": first, "tid": tid, "home": os.environ.get("CODEX_HOME", "")}) + "\n")
@@ -1422,3 +1439,515 @@ def test_not_verified_asks_the_people_named_in_blocker_owner(tmp_path):
     a = mod.assess(data, cfg, state)
     to = {q["task_id"]: q["to"] for q in a.asks}
     assert to == {"nv1": "Проектировщик ИОС1", "nv2": "Петров", "nv3": "владелец"}, to
+
+
+# ───────────── release-awaiting andon, planner for an empty queue ─────────────
+
+def _probe_audits(tid, cand, verdict="PASS"):
+    return [{"id": f"probe-{k}-{tid}-v{cand}", "kind": "audit", "task_id": tid, "candidate": cand, "verdict": verdict,
+             "probe": k} for k in ("ui", "api")]
+
+
+def _shift(monkeypatch, mod, minutes):
+    real_now = mod.now.__wrapped__ if hasattr(mod.now, "__wrapped__") else mod.now
+
+    def fake():
+        return real_now() + mod.timedelta(minutes=minutes)
+    fake.__wrapped__ = real_now
+    monkeypatch.setattr(mod, "now", fake)
+
+
+def test_release_awaiting_makes_line_idle_fires_andon_and_clears(tmp_path, monkeypatch):
+    mod, cfg, state = _offline(tmp_path, "idle_minutes = 60\nrelease_wait_minutes = 30")
+    card = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1"}
+    data = {"tasks": [card], "entries": _probe_audits("r1", "v1")}
+    a = mod.assess(data, cfg, state)
+    assert [x["type"] for x in a.actions] == ["release_ok"]
+    assert a.metrics["awaiting_release"] == 1 and a.metrics["idle_minutes"] == 0 and not a.metrics["andon_release"]
+    assert a.awaiting[0]["task_id"] == "r1" and a.awaiting[0]["candidate"] == "v1"
+    since = state.data["awaiting_release"]["r1:v1"]["since"]
+    a = mod.assess(data, cfg, state)
+    assert not any(x["type"] == "release_ok" for x in a.actions)  # emitted once per candidate
+    assert a.awaiting and mod.standing_lines(cfg, a)[0].startswith("Ждут вашего решения о выпуске: r1 (v1) с ")
+    _shift(monkeypatch, mod, 40)
+    a = mod.assess(data, cfg, state)
+    assert a.violations[0].startswith("АНДОН: проверено и ждёт решения о выпуске: r1 с ") and "(40 мин)" in a.violations[0], a.violations
+    assert a.metrics["andon_release"] and not a.metrics["andon"] and a.metrics["awaiting_release_minutes"] == 40
+    _, notes = _notes(mod, cfg, state, a)
+    assert notes["lean-status"]["title"].startswith("АНДОН · ")
+    _shift(monkeypatch, mod, 70)
+    a = mod.assess(data, cfg, state)
+    assert a.metrics["andon"] and a.violations[0].startswith("АНДОН: проверено и ждёт решения о выпуске: r1")
+    assert a.violations[1].startswith("АНДОН: линия стоит 1 ч") and a.violations[1].endswith("ждут вашего решения о выпуске 1"), a.violations
+    assert state.data["awaiting_release"]["r1:v1"]["since"] == since
+    # New candidate: probes needed again, the card is flow, the release wait is dropped.
+    card["candidate"] = "v2"
+    a = mod.assess(data, cfg, state)
+    assert not a.awaiting and state.data["awaiting_release"] == {} and not a.metrics["andon_release"] and not a.metrics["andon"]
+    assert {x["type"] for x in a.actions} == {"probe"}
+    data["entries"] += _probe_audits("r1", "v2")
+    a = mod.assess(data, cfg, state)
+    assert [x["type"] for x in a.actions] == ["release_ok"] and a.awaiting[0]["minutes"] == 0
+    # Released: no longer waiting.
+    card["status"] = "released"
+    a = mod.assess(data, cfg, state)
+    assert not a.awaiting and state.data["awaiting_release"] == {} and not a.metrics["andon_release"]
+
+
+def test_unconfirmed_probes_wait_for_owner_and_do_not_count_as_flow(tmp_path, monkeypatch):
+    mod, cfg, state = _offline(tmp_path, "idle_minutes = 60")
+    state.data["probes"]["p1:v1"] = ["ui", "api"]
+    data = {"tasks": [{"id": "p1", "version": 1, "status": "ready", "title": "Пробы", "candidate": "v1"}],
+            "entries": _probe_audits("p1", "v1", "НЕ ПРОВЕРЕНО")}
+    a = mod.assess(data, cfg, state)
+    assert a.metrics["idle_minutes"] == 0 and a.metrics["awaiting_probes_decision"] == 1 and not a.awaiting
+    _shift(monkeypatch, mod, 61)
+    a = mod.assess(data, cfg, state)
+    assert a.metrics["andon"] and "ждут решения по пробам 1" in a.violations[0], a.violations
+    assert not a.metrics["andon_release"]
+
+
+def _planner_cfg(tmp_path, planner="enabled = true", limits=""):
+    return _offline(tmp_path, "idle_minutes = 60\n" + limits, extra_toml=f"[planner]\n{planner}\n")
+
+
+def _hold_only(mod):
+    return {"tasks": [{"id": "h1", "version": 1, "status": "hold", "title": "Ждёт", "blocker": "x",
+                       "blocker_owner": "Инженер", "due": _at(mod, 48)}], "entries": []}
+
+
+def _planner_run(mod, state, tmp_path, name, minutes_ago, status="exited"):
+    d = tmp_path / "runs" / name
+    d.mkdir(parents=True, exist_ok=True)
+    state.data["runs"][name] = {"role": "planner", "task_id": "", "pid": os.getpid(), "account": "a", "status": status,
+                                "dir": str(d), "expect": "",
+                                "started_at": (mod.now() - mod.timedelta(minutes=minutes_ago)).isoformat(timespec="seconds")}
+
+
+def _plans(a):
+    return [x for x in a.actions if x["type"] == "plan"]
+
+
+def test_planner_triggers_only_after_idle_long_enough(tmp_path, monkeypatch):
+    mod, cfg, state = _planner_cfg(tmp_path)
+    data = _hold_only(mod)
+    a = mod.assess(data, cfg, state)
+    assert not _plans(a) and a.metrics["planner"] == "линия не стоит достаточно долго"
+    _shift(monkeypatch, mod, 61)
+    a = mod.assess(data, cfg, state)
+    assert len(_plans(a)) == 1 and a.metrics["planner"] == "запуск"
+
+
+def test_planner_disabled_by_default(tmp_path, monkeypatch):
+    mod, cfg, state = _offline(tmp_path, "idle_minutes = 60")
+    assert cfg.planner == {"enabled": False, "sources": [], "max_cards": 2, "tag": "предложено конвейером"}
+    assert cfg.limits["plan_after_minutes"] == 60
+    data = _hold_only(mod)
+    mod.assess(data, cfg, state)
+    _shift(monkeypatch, mod, 300)
+    a = mod.assess(data, cfg, state)
+    assert a.metrics["andon"] and not _plans(a) and a.metrics["planner"] == "выключен"
+
+
+def test_planner_waits_while_queue_has_work(tmp_path, monkeypatch):
+    mod, cfg, state = _planner_cfg(tmp_path)
+    data = _hold_only(mod)
+    mod.assess(data, cfg, state)
+    _shift(monkeypatch, mod, 61)
+    data["tasks"].append({"id": "w1", "version": 1, "status": "open", "title": "Работа", "criterion": "крит"})
+    a = mod.assess(data, cfg, state)
+    assert not _plans(a) and any(x["type"] == "dispatch" for x in a.actions)
+
+
+@pytest.mark.parametrize("runs,limits,needle", [
+    ([("planner-1", 30, "exited")], "", "пауза после запуска"),
+    ([("planner-1", 200, "exited"), ("planner-2", 400, "exited")], "plan_per_day = 2\nplan_cooldown_minutes = 1", "исчерпан лимит 2"),
+    ([("planner-1", 10, "running")], "", "уже работает"),
+])
+def test_planner_cooldown_daily_cap_and_live_run(tmp_path, monkeypatch, runs, limits, needle):
+    mod, cfg, state = _planner_cfg(tmp_path, limits=limits)
+    data = _hold_only(mod)
+    mod.assess(data, cfg, state)
+    _shift(monkeypatch, mod, 61)
+    for name, ago, status in runs:
+        _planner_run(mod, state, tmp_path, name, ago, status)
+    a = mod.assess(data, cfg, state)
+    assert not _plans(a) and needle in a.metrics["planner"], a.metrics["planner"]
+    if needle == "уже работает":
+        assert a.metrics["andon"]  # a live planner is not flow: the idle clock keeps running
+
+
+def test_planner_after_cap_window_and_plan_after_minutes(tmp_path, monkeypatch):
+    mod, cfg, state = _planner_cfg(tmp_path, limits="plan_after_minutes = 200\nplan_per_day = 1\nplan_cooldown_minutes = 1")
+    data = _hold_only(mod)
+    mod.assess(data, cfg, state)
+    _shift(monkeypatch, mod, 120)
+    a = mod.assess(data, cfg, state)
+    assert a.metrics["andon"] and not _plans(a)  # andon after idle_minutes, planner only after plan_after_minutes
+    _shift(monkeypatch, mod, 201)
+    _planner_run(mod, state, tmp_path, "planner-old", 25 * 60)  # older than 24 h: not counted
+    assert len(_plans(mod.assess(data, cfg, state))) == 1
+
+
+def test_planner_grace_blocks_dispatch_then_allows_it(tmp_path, monkeypatch):
+    mod, cfg, state = _planner_cfg(tmp_path, limits="plan_grace_minutes = 30")
+    data = _hold_only(mod)
+    data["tasks"] += [
+        {"id": "pc1", "version": 1, "status": "open", "title": "Предложено", "criterion": "крит", "proposed_by": "lean-planner",
+         "proposed_at": mod.iso()},
+        {"id": "pc2", "version": 1, "status": "open", "title": "Без даты", "criterion": "крит", "proposed_by": "lean-planner",
+         "proposed_at": "завтра"},
+        {"id": "pc3", "version": 1, "status": "open", "title": "Будущее", "criterion": "крит", "proposed_by": "lean-planner",
+         "proposed_at": _at(mod, 100)},
+    ]
+    a = mod.assess(data, cfg, state)
+    assert not any(x["type"] == "dispatch" for x in a.actions) and not _plans(a)
+    assert [x["task_id"] for x in a.proposed] == ["pc1", "pc2", "pc3"] and a.metrics["planner"] == "предложенные карточки ждут паузы"
+    assert any(v.startswith("pc2: proposed_at не распознано (завтра)") for v in a.violations), a.violations
+    assert any(v.startswith("pc3: proposed_at в будущем") for v in a.violations), a.violations
+    assert "предложено: pc1 стартует в " in "\n".join(mod.standing_lines(cfg, a))
+    _, notes = _notes(mod, cfg, state, a)
+    assert "предложено: pc1 стартует в " in notes["lean-status"]["body"]
+    # A human card behind proposals is not blocked by them.
+    data["tasks"].append({"id": "own", "version": 1, "status": "open", "title": "Своя", "criterion": "крит", "priority": "P3"})
+    a = mod.assess(data, cfg, state)
+    assert [x["task_id"] for x in a.actions if x["type"] == "dispatch"] == ["own"]
+    data["tasks"].pop()
+    _shift(monkeypatch, mod, 31)
+    a = mod.assess(data, cfg, state)
+    assert not a.proposed and [x["task_id"] for x in a.actions if x["type"] == "dispatch"] == ["pc1"]
+
+
+def test_planner_brief_is_compact_and_lists_missing_sources(tmp_path):
+    mod, cfg, state = _planner_cfg(tmp_path, planner='enabled = true\nsources = ["docs/spec.md", "roadmap.md"]\nmax_cards = 3')
+    (cfg.root / "roadmap.md").write_text("# План\n", encoding="utf-8")
+    data = {"tasks": [{"id": f"c{i}", "version": 1, "status": "not_verified" if i % 2 else "released", "title": "Очень длинное название " * 8,
+                       "criterion": "критерий приёмки " * 30, "owner": "Инженер"} for i in range(150)], "entries": []}
+    a = mod.assess(data, cfg, state)
+    brief = mod.brief_planner(cfg, data, a, "lean-planner")
+    assert len(brief) < 6000, len(brief)  # roughly 2k tokens, like the executor brief
+    assert brief.splitlines()[0] == "# Задание конвейера · планировщик · пустая очередь"
+    assert "- docs/spec.md — ФАЙЛА НЕТ" in brief and "- roadmap.md\n" in brief
+    assert "… ещё " in brief and '"proposed_by":"lean-planner"' in brief and "до 3 следующих карточек" in brief
+    assert '"tags":["предложено конвейером"]' in brief and "lean-plan" in brief
+
+
+def test_planner_run_creates_cards_reap_counts_them_and_grace_holds_dispatch(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        h.edit_toml("max_returns = 2", "max_returns = 2\nidle_minutes = 0.001\nplan_after_minutes = 0.001")
+        h.edit_toml("[news]\nenabled = true", '[news]\nenabled = true\n[planner]\nenabled = true\nsources = ["docs/spec.md"]')
+        h.set_scenario(plan_cards=2, executor="silent", sleep=0)
+        doc = json.loads(h.line("doctor", check=False).stdout)
+        assert doc["warnings"] == ["planner.sources: файла нет — docs/spec.md"]
+        h.post("task", "wait", {"title": "Ждёт", "status": "hold", "blocker": "x", "blocker_owner": "Инженер",
+                                "due": "2030-01-01T10:00:00+01:00"}, 0)
+        out = h.tick()  # idle starts (iso() keeps whole seconds, so a tiny plan_after may already pass here)
+        if not any(x.startswith("сделано · plan: ") for x in out["actions"]):
+            time.sleep(0.2)
+            out = h.tick()
+        assert any(x.startswith("сделано · plan: ") for x in out["actions"]), out
+        h.wait_workers()
+        out = h.tick()
+        run = next(r for r in h.state()["runs"].values() if r["role"] == "planner")
+        assert run["effect"] == "предложено 2 карточек: plan-card-1, plan-card-2" and run["proposed"] == ["plan-card-1", "plan-card-2"]
+        assert not any("dispatch" in x for x in out["actions"]) and not any(x.startswith("сделано · plan") for x in out["actions"]), out
+        assert [p["task_id"] for p in out["proposed"]] == ["plan-card-1", "plan-card-2"]
+        assert out["metrics"]["planner"] == "предложенные карточки ждут паузы"
+        status_md = (h.root / "outputs" / "lean" / "status.md").read_text(encoding="utf-8")
+        assert "предложено: plan-card-1 стартует в " in status_md
+        assert any(e["id"].startswith("lean-run-planner-plan") for e in h.entries())
+        rows = json.loads(h.line("agents", "--json").stdout)
+        assert any(r["kind"] == "finished" and r["role"] == "planner" and "предложено 2" in r["outcome"] for r in rows), rows
+        status_out = h.line("status").stdout
+        assert "предложено: plan-card-1 стартует в " in status_out and "Планировщик: предложенные карточки ждут паузы" in status_out
+        h.edit_toml("max_returns = 2", "max_returns = 2\nplan_grace_minutes = 0.001")
+        time.sleep(0.2)
+        out = h.tick()
+        assert any(x.startswith("сделано · dispatch plan-card-1") for x in out["actions"]), out
+        h.wait_workers()
+    finally:
+        h.close()
+
+
+def test_planner_with_nothing_to_propose_reports_the_note(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        h.edit_toml("max_returns = 2", "max_returns = 2\nidle_minutes = 0.001\nplan_after_minutes = 0.001")
+        h.edit_toml("[news]\nenabled = true", "[news]\nenabled = true\n[planner]\nenabled = true")
+        h.set_scenario(plan_cards=0)
+        h.tick()
+        time.sleep(0.2)
+        h.tick()  # at most one planner run: the second tick sees it live or in cooldown
+        h.wait_workers()
+        out = h.tick()
+        run = next(r for r in h.state()["runs"].values() if r["role"] == "planner")
+        assert run["effect"] == "предложено 0 карточек · заметка lean-plan записана", run
+        assert "пауза после запуска" in out["metrics"]["planner"]
+    finally:
+        h.close()
+
+
+def test_planner_observe_mode_only_reports(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        h.edit_toml("max_returns = 2", "max_returns = 2\nidle_minutes = 0.001\nplan_after_minutes = 0.001")
+        h.edit_toml("[news]\nenabled = true", "[news]\nenabled = true\n[planner]\nenabled = true")
+        h.set_enforce(False)
+        h.tick()
+        time.sleep(0.2)
+        out = h.tick()  # observe mode records no run, so the trigger is reported on every idle tick
+        assert any(x.startswith("наблюдение · plan: ") for x in out["actions"]), out
+        assert not any(r["role"] == "planner" for r in h.state()["runs"].values())
+    finally:
+        h.close()
+
+
+@pytest.mark.parametrize("toml,needle", [
+    ('[planner]\nenabled = "yes"', "planner.enabled"),
+    ('[planner]\nsources = "spec.md"', "planner.sources"),
+    ('[planner]\nsources = ["", "a.md"]', "planner.sources"),
+    ('[planner]\nsources = ["/etc/spec.md"]', "planner.sources"),
+    ('[planner]\nsources = ["../other/spec.md"]', "planner.sources"),
+    ("[planner]\nmax_cards = 0", "planner.max_cards"),
+    ("[planner]\nmax_cards = 6", "planner.max_cards"),
+    ("[planner]\nmax_cards = true", "planner.max_cards"),
+    ('[planner]\ntag = " "', "planner.tag"),
+    ("[planner]\nenable = true", "[planner]: неизвестные ключи"),
+    ("plan_per_day = 0", "limits.plan_per_day"),
+    ("plan_per_day = 1.5", "limits.plan_per_day"),
+    ("plan_grace_minutes = -1", "limits.plan_grace_minutes"),
+    ("release_wait_minutes = 0", "limits.release_wait_minutes"),
+    ('plan_cooldown_minutes = "x"', "limits.plan_cooldown_minutes"),
+    ("plan_after_minutes = -5", "limits.plan_after_minutes"),
+])
+def test_planner_and_release_config_validation(tmp_path, toml, needle):
+    with pytest.raises(Exception) as info:
+        if toml.startswith("[planner]"):
+            _offline(tmp_path, extra_toml=toml)
+        else:
+            _offline(tmp_path, toml)
+    assert type(info.value).__name__ == "LeanError" and needle in str(info.value) and info.value.code == 2, info.value
+
+
+def test_planner_non_table_is_refused(tmp_path):
+    mod = _load_module()
+    p = tmp_path / ".claude" / "lean.toml"
+    p.parent.mkdir(parents=True)
+    p.write_text('planner = 1\n[board]\nadapter = "external"\nurl = "http://127.0.0.1:9"\n', encoding="utf-8")
+    with pytest.raises(mod.LeanError) as info:
+        mod.load_config(p)
+    assert info.value.code == 2 and "[planner] должен быть таблицей" in str(info.value)
+
+
+def test_planner_waits_for_a_free_account(tmp_path, monkeypatch):
+    mod, cfg, state = _planner_cfg(tmp_path)
+    data = _hold_only(mod)
+    mod.assess(data, cfg, state)
+    _shift(monkeypatch, mod, 61)
+    for acct in [mod.os.path.expanduser(mod.os.environ.get("CODEX_HOME", "~/.codex"))]:
+        state.data["accounts"][acct] = {"cooldown_until": _at(mod, 5)}
+    a = mod.assess(data, cfg, state)
+    assert not _plans(a) and a.metrics["planner"] == "аккаунты на паузе"
+
+
+def test_planner_brief_survives_odd_card_fields(tmp_path):
+    mod, cfg, state = _planner_cfg(tmp_path)
+    data = {"tasks": [{"id": "o1", "version": 1, "status": "hold", "title": ["список"], "priority": ["P1"], "order": "x",
+                       "blocker": "x", "blocker_owner": "Инженер", "due": _at(mod, 5)},
+                      {"id": "o2", "version": 1, "status": "not_verified", "title": None, "priority": {"a": 1}, "order": 3}],
+            "entries": []}
+    a = mod.Assessment([], [], [], [], [], [], [], [], [], [], {}, [], {})
+    brief = mod.brief_planner(cfg, data, a, "lean-planner")
+    assert "- o1 · hold" in brief and "- o2 · not_verified" in brief
+
+
+# ───────────── planner review fixes: pull capacity, failed starts, veto window, run audit ─────────────
+
+def test_planner_and_idle_respect_full_check_column(tmp_path, monkeypatch):
+    mod, cfg, state = _planner_cfg(tmp_path, limits="ready = 2")
+    data = {"tasks": [{"id": f"r{i}", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1"} for i in (1, 2)],
+            "entries": _probe_audits("r1", "v1") + _probe_audits("r2", "v1")}
+    mod.assess(data, cfg, state)
+    _shift(monkeypatch, mod, 61)
+    a = mod.assess(data, cfg, state)
+    assert not _plans(a) and a.metrics["planner"].startswith("колонка проверки полна (2/2)"), a.metrics["planner"]
+    # Queue work behind a full check column cannot be pulled: it is not flow, the idle andon still fires.
+    data["tasks"].append({"id": "q1", "version": 1, "status": "open", "title": "В очереди", "criterion": "крит"})
+    a = mod.assess(data, cfg, state)
+    assert a.metrics["andon"] and a.metrics["idle_minutes"] >= 61, a.metrics
+    idle = next(v for v in a.violations if v.startswith("АНДОН: линия стоит"))
+    assert "очередь не может двигаться" in idle and "очередь ждёт места в проверке 1 (колонка 2/2)" in idle, idle
+    assert not _plans(a) and not any(x["type"] == "dispatch" for x in a.actions)
+
+
+def test_failed_planner_start_is_bounded_by_cooldown_and_leaves_no_folder(tmp_path, monkeypatch):
+    mod, cfg, state = _planner_cfg(tmp_path, limits="plan_cooldown_minutes = 120")
+    cfg.enforce = True
+    cfg.executors["codex_bin"] = str(tmp_path / "no-such-codex")
+    data = _hold_only(mod)
+    mod.assess(data, cfg, state)
+    _shift(monkeypatch, mod, 61)
+    lines = []
+    for _ in range(3):
+        a = mod.assess(data, cfg, state)
+        lines += mod.apply(cfg, state, None, data, a)
+    assert [x for x in lines if x.startswith("ошибка · plan")] and len(lines) == 1, lines
+    assert len(state.data["plan_failures"]) == 1
+    assert not (cfg.state_dir / "runs").exists() or not any((cfg.state_dir / "runs").iterdir())
+    assert a.metrics["planner"].startswith("пауза после запуска"), a.metrics["planner"]
+
+
+def test_planner_veto_window_counts_from_first_observation_when_proposed_at_is_old(tmp_path, monkeypatch):
+    mod, cfg, state = _planner_cfg(tmp_path, limits="plan_grace_minutes = 30")
+    data = _hold_only(mod)
+    old = (mod.now().astimezone(mod.timezone.utc) - mod.timedelta(hours=5)).replace(tzinfo=None).isoformat(timespec="seconds")
+    data["tasks"].append({"id": "pc", "version": 1, "status": "open", "title": "Предложено", "criterion": "крит",
+                          "proposed_by": "lean-planner", "proposed_at": old})
+    a = mod.assess(data, cfg, state)
+    assert [x["task_id"] for x in a.proposed] == ["pc"] and not any(x["type"] == "dispatch" for x in a.actions)
+    _shift(monkeypatch, mod, 31)
+    a = mod.assess(data, cfg, state)
+    assert not a.proposed and [x["task_id"] for x in a.actions if x["type"] == "dispatch"] == ["pc"]
+
+
+def test_planner_brief_carries_exact_timestamp_and_precedence(tmp_path):
+    mod, cfg, state = _planner_cfg(tmp_path)
+    data = _hold_only(mod)
+    brief = mod.brief_planner(cfg, data, mod.assess(data, cfg, state), "lean-planner")
+    stamp = brief.split('"proposed_at":"', 1)[1].split('"', 1)[0]
+    assert mod.parse_ts(stamp) is not None and mod.datetime.fromisoformat(stamp).tzinfo is not None
+    assert "Правила планировщика выше имеют приоритет над стандартом" in brief and "удалив" not in brief
+    assert "Не больше 2 карточек" in brief
+
+
+class _Writes:
+    def __init__(self, fail=None):
+        self.writes, self.fail = [], fail  # fail: the module's LeanError class to raise
+
+    def write(self, kind, key, fields, version=None, actor=None):
+        if self.fail:
+            raise self.fail("конфликт версии")
+        self.writes.append((kind, key, fields, version))
+        return {"record": {"version": (version or 0) + 1}}
+
+
+def _planner_snapshot(tmp_path, name, before):
+    d = tmp_path / "runs" / name
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "before_ids.json").write_text(json.dumps(before), encoding="utf-8")
+    return {"role": "planner", "task_id": "", "status": "exited", "dir": str(d), "proposed_by": "lean-planner",
+            "started_at": "2026-01-01T10:00:00+00:00"}
+
+
+def test_planner_effect_counts_every_new_card_enforces_max_cards_and_reports_edits(tmp_path, monkeypatch):
+    mod, cfg, state = _planner_cfg(tmp_path, limits="plan_grace_minutes = 30")
+    cfg.enforce = True
+    r = _planner_snapshot(tmp_path, "planner-1", {"old": 1, "h1": 1})
+    crit = {"status": "open", "criterion": "крит", "title": "Т"}
+    tasks = [
+        {"id": "old", "version": 2, "actor": "lean-planner", **crit},                       # edited by the planner
+        {"id": "h1", "version": 3, "actor": "владелец", "status": "hold", "title": "Ждёт"},  # edited by a person
+        {"id": "p1", "version": 1, "actor": "lean-planner", "proposed_by": "lean-planner", "updated_at": "2026-01-01T10:01:00+00:00", **crit},
+        {"id": "p2", "version": 1, "actor": "lean-planner", "proposed_by": "lean-planner", "updated_at": "2026-01-01T10:02:00+00:00", **crit},
+        {"id": "p3", "version": 1, "actor": "lean-planner", "proposed_by": "lean-planner", "updated_at": "2026-01-01T10:03:00+00:00", **crit},
+        {"id": "x1", "version": 1, "actor": "lean-planner", "updated_at": "2026-01-01T10:04:00+00:00", **crit},   # no proposed_by
+        {"id": "human", "version": 1, "actor": "владелец", **crit},                          # a person's card mid-run
+    ]
+    board = _Writes(fail=mod.LeanError)  # hold write fails: the excess cards must still not be dispatched
+    effect = mod.planner_effect(cfg, state, board, "planner-1", r, {"tasks": tasks, "entries": []})
+    assert effect.startswith("предложено 4 карточек: p1, p2, p3, x1"), effect
+    assert "сверх лимита 2: p3, x1 — ждут решения владельца" in effect and "без proposed_by: x1" in effect
+    assert "изменил существующие карточки: old" in effect and "h1" not in effect and "human" not in effect
+    r["effect"] = effect
+    assert mod.finished_status(r) == ("⚠", "нарушил правила планировщика")
+    assert set(state.data["planner_cards"]) == {"p1", "p2", "p3", "x1"}
+    a = mod.assess({"tasks": tasks, "entries": []}, cfg, state)
+    assert not any(x["type"] == "dispatch" and x["task_id"] != "human" for x in a.actions)
+    _shift(monkeypatch, mod, 31)
+    a = mod.assess({"tasks": [t for t in tasks if t["id"] != "human"], "entries": []}, cfg, state)
+    dispatched = [x["task_id"] for x in a.actions if x["type"] == "dispatch"]
+    assert dispatched and dispatched[0] in {"old", "p1", "p2"} and "p3" not in dispatched and "x1" not in dispatched
+    assert any(v.startswith("p3: планировщик предложил сверх лимита") for v in a.violations)
+    assert any(v.startswith("x1: планировщик предложил сверх лимита") for v in a.violations)
+    # The owner touches an excess card: it is released (pause long past, it may be dispatched).
+    tasks[4]["version"] = 2
+    a = mod.assess({"tasks": [t for t in tasks if t["id"] in {"p3"}], "entries": []}, cfg, state)
+    assert [x["task_id"] for x in a.actions if x["type"] == "dispatch"] == ["p3"]
+
+
+def test_planner_effect_holds_excess_when_conveyor_acts_and_reads_old_snapshot(tmp_path):
+    mod, cfg, state = _planner_cfg(tmp_path)
+    cfg.enforce = True
+    r = _planner_snapshot(tmp_path, "planner-2", ["old"])  # older ids-only snapshot is still accepted
+    tasks = [{"id": f"p{i}", "version": 1, "actor": "lean-planner", "proposed_by": "lean-planner", "status": "open",
+              "updated_at": f"2026-01-01T10:0{i}:00+00:00"} for i in range(1, 4)] + [{"id": "old", "version": 9, "actor": "lean-planner"}]
+    board = _Writes()
+    effect = mod.planner_effect(cfg, state, board, "planner-2", r, {"tasks": tasks, "entries": []})
+    assert effect == "предложено 3 карточек: p1, p2, p3 · сверх лимита 2: p3 — ждут решения владельца", effect
+    assert [(k, key, f["status"], f["blocker_owner"]) for k, key, f, _ in board.writes] == [("task", "p3", "hold", "владелец")]
+    assert state.data["planner_cards"]["p3"]["version"] == 2
+
+
+def test_planner_without_proposed_by_still_gets_the_veto_pause(tmp_path, monkeypatch):
+    mod, cfg, state = _planner_cfg(tmp_path, limits="plan_grace_minutes = 30")
+    r = _planner_snapshot(tmp_path, "planner-3", {})
+    card = {"id": "np", "version": 1, "actor": "lean-planner", "status": "open", "title": "Т", "criterion": "крит"}
+    mod.planner_effect(cfg, state, _Writes(), "planner-3", r, {"tasks": [card], "entries": []})
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    assert [x["task_id"] for x in a.proposed] == ["np"] and not any(x["type"] == "dispatch" for x in a.actions)
+    assert any(v.startswith("np: карточка создана во время запуска планировщика без proposed_by") for v in a.violations)
+    _shift(monkeypatch, mod, 31)
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    assert [x["task_id"] for x in a.actions if x["type"] == "dispatch"] == ["np"]
+
+
+def test_planner_over_limit_on_real_board_holds_excess_and_pauses_unmarked(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        h.edit_toml("max_returns = 2", "max_returns = 2\nidle_minutes = 0.001\nplan_after_minutes = 0.001\nplan_grace_minutes = 0")
+        h.edit_toml("[news]\nenabled = true", "[news]\nenabled = true\n[planner]\nenabled = true\nmax_cards = 2")
+        h.set_scenario(plan_cards=3, plan_unmarked=1, executor="silent", sleep=0)
+        h.post("task", "wait", {"title": "Ждёт", "status": "hold", "blocker": "x", "blocker_owner": "Инженер",
+                                "due": "2030-01-01T10:00:00+01:00"}, 0)
+        out = h.tick()
+        if not any(x.startswith("сделано · plan: ") for x in out["actions"]):
+            time.sleep(0.2)
+            out = h.tick()
+        assert any(x.startswith("сделано · plan: ") for x in out["actions"]), out
+        h.wait_workers()
+        out = h.tick()
+        run = next(r for r in h.state()["runs"].values() if r["role"] == "planner")
+        assert run["effect"] == ("предложено 3 карточек: plan-card-1, plan-card-2, plan-card-3 · сверх лимита 2: plan-card-3"
+                                 " — ждут решения владельца · без proposed_by: plan-card-3"), run["effect"]
+        held = h.task("plan-card-3")
+        assert held["status"] == "hold" and held["blocker_owner"] == "владелец", held
+        assert not any("dispatch plan-card-3" in x for x in out["actions"]), out
+        assert any(x.startswith("сделано · dispatch plan-card-1") for x in out["actions"]), out
+        rows = json.loads(h.line("agents", "--json").stdout)
+        assert any(r["kind"] == "finished" and r["role"] == "planner" and r["status_text"] == "нарушил правила планировщика" for r in rows), rows
+        h.wait_workers()
+    finally:
+        h.close()
+
+
+def test_reap_hands_the_fresh_read_to_the_rest_of_the_tick(tmp_path):
+    mod, cfg, state = _planner_cfg(tmp_path, limits="plan_grace_minutes = 0")
+    cfg.enforce = True
+    r = _planner_snapshot(tmp_path, "planner-4", {"wait": 1})
+    r.update({"status": "running", "pid": 2 ** 22 + 12345, "account": "a", "expect": "no-such-worker"})
+    state.data["runs"]["planner-4"] = r
+    hold = _hold_only(mod)["tasks"][0] | {"id": "wait"}
+    late = [{"id": f"late{i}", "version": 1, "actor": "lean-planner", "proposed_by": "lean-planner", "status": "open",
+             "title": "Т", "criterion": "крит", "updated_at": f"2026-01-01T10:0{i}:00+00:00"} for i in (1, 2, 3)]
+
+    class Fresh(_Writes):
+        def read(self):
+            return {"tasks": [dict(hold), *[dict(t) for t in late]], "entries": []}
+    stale = {"tasks": [dict(hold)], "entries": []}  # the tick's read, taken before the run posted its cards
+    data = mod.reap(cfg, state, Fresh(), stale)
+    assert [t["id"] for t in data["tasks"]] == ["wait", "late1", "late2", "late3"]
+    assert next(t for t in data["tasks"] if t["id"] == "late3")["status"] == "hold"  # the conveyor's own hold is seen
+    a = mod.assess(data, cfg, state)
+    assert set(state.data["planner_cards"]) == {"late1", "late2", "late3"}  # not pruned as unknown ids
+    assert [x["task_id"] for x in a.actions if x["type"] == "dispatch"] == ["late1"]
