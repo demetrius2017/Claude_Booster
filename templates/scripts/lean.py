@@ -469,6 +469,7 @@ NEWS_PUBLISH_TIMEOUT = 120        # seconds for one news.publish_cmd call (the t
 NEWS_VERIFY_TIMEOUT = 20          # seconds to fetch news.verify_url
 NEWS_BACKOFF_MINUTES = (1, 5, 15)  # pause before the 2nd, 3rd, later publish/verify attempt
 NEWS_TITLE_CHARS, NEWS_TEXT_CHARS, NEWS_SKIP_CHARS = 120, 600, 200
+RELEASE_SKIP_CHARS = 200  # release_skip: why a closed card has nothing to ship
 
 
 def load_news(value: Any, release: dict | None = None) -> dict:
@@ -1089,6 +1090,16 @@ def news_text_card(cfg: Config, t: dict) -> bool:
     return bool(str(t.get("news_for") or "").strip()) and news_on(cfg) and cfg.news.get("mode") == "after_release"
 
 
+def release_skipped(t: dict) -> bool:
+    """A card closed without a release: status "done" with release_skip (why there is nothing to ship — a verification,
+    a rehearsal, a document, a data check, or a change outside what the release ships). Not a release anywhere: no
+    production version, no probe gate, no news, no pace, no «на сайте»; release runs count it as a success. A card
+    carrying a release proof (released_at, release_evidence, release_receipt) was really released: a stale release_skip
+    from an earlier stint (reopened by a person, reworked, released, accepted) never hides that release."""
+    return isinstance(t, dict) and t.get("status") == "done" and bool(str(t.get("release_skip") or "").strip()) \
+        and not any(str(t.get(k) or "").strip() for k in ("released_at", *RELEASE_PROOF_FIELDS))
+
+
 def news_catchup_fields(cfg: Config, t: dict) -> dict:
     """Fields of the catch-up card for released card ``t`` (news_catchup): an ordinary open P1 card the line works,
     probes and releases; news_for links it to ``t`` (no catch-up of its own, its news is copied back)."""
@@ -1142,7 +1153,7 @@ def production_base(cfg: Config, tasks: list, state: State | None = None, bad: s
     best: tuple | None = None
     for t in tasks:
         if not isinstance(t, dict) or t.get("status") not in {"released", "done"} or t.get("id") in fake or t.get("id") in (bad or set()) \
-                or news_text_card(cfg, t):
+                or news_text_card(cfg, t) or release_skipped(t):
             continue
         at = parse_ts(str(t.get("released_at") or "").strip())
         if at is None or at > now_ + timedelta(minutes=5):
@@ -1731,6 +1742,37 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         if t["status"] == "released" and t["id"] in fake_released:
             violations.append(f"{t['id']}: released поставлен агентом решений без выпуска — новость и темп не считаю, нужен владелец")
             continue
+        if release_skipped(t):
+            # Closed without a release (nothing to ship): production did not change, so no probe gate and no news.
+            # A closing with no receipt at all (no PASS probes, no result, no evidence) is not checkable: reported, never
+            # reopened by the line.
+            evid = t.get("evidence")
+            has_evidence = any(str(x).strip() for x in evid) if isinstance(evid, list) else bool(str(evid or "").strip())
+            closed_here = seen.get(t["id"], {}).get("prev_status") in OPEN_STATUSES or t["id"] in state.data["dispatched"]
+            have = probes_by_task.get(t["id"], {}).get(str(t.get("candidate") or "").strip(), {})
+            probed = bool(required) and all(have.get(k, {}).get("verdict") == "PASS" for k in required)  # closed by a release run
+            visible = [k for k in ("news_title", "news_for") if str(t.get(k) or "").strip()]
+            cand_s = str(t.get("candidate") or "").strip()
+            failed = sorted({k for v in probes_by_task.get(t["id"], {}).values() for k, a in v.items()
+                             if k in required and str(a.get("verdict") or "").upper() == "FAIL"}) if not cand_s else []
+            unproven = [k for k in required if have.get(k, {}).get("verdict") != "PASS"] if cand_s else []
+            if cand_s and unproven:
+                # A card with a version in the line closes without a release only after its probes passed on it (the
+                # release agent's skip); otherwise a FAIL or an unchecked version would be buried as a success.
+                fails = [k for k in unproven if have.get(k, {}).get("verdict") == "FAIL"]
+                violations.append(f"{t['id']}: закрыто без выпуска на версии {cand_s} без PASS проб ({', '.join(unproven)})"
+                                  + (f", FAIL: {', '.join(fails)}" if fails else "")
+                                  + " — проверку не считаю успехом, статус не меняю, нужен владелец")
+            elif failed:
+                violations.append(f"{t['id']}: закрыто без выпуска после FAIL проб ({', '.join(failed)}) — "
+                                  "проверку не считаю успехом, статус не меняю, нужен владелец")
+            if visible:  # the card itself declares a user-visible change (or is a news text): it must ship, not close
+                violations.append(f"{t['id']}: закрыто без выпуска («{clip(t.get('release_skip'), 80)}»), а у карточки {', '.join(visible)} — "
+                                  "изменение для пользователей так не закрывают: выпустить или hold, нужен владелец")
+            elif closed_here and not probed and not has_evidence and not str(t.get("result") or "").strip():
+                violations.append(f"{t['id']}: закрыто без выпуска («{clip(t.get('release_skip'), 80)}»), но без result и evidence — "
+                                  "проверьте, что выпускать действительно нечего")
+            continue
         cand = str(t.get("candidate") or "").strip()
         # A card a release train shipped is judged on the version it shipped (release_candidate): PASS of every required
         # probe there, or the conveyor's recorded train cover (release_cover). Any other card keeps the one-card rule:
@@ -1941,12 +1983,18 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     # The hourly pace (throughput andon) counts only a real release time: the card's released_at, else the moment the
     # technologist saw the card become released (an observed transition) — never updated_at, which a later news write moves.
     released_24h = released_7d = released_unparsed = released_1h = 0
+    closed_no_release: list = []
     for t in tasks:
         if t["status"] not in {"released", "done"} or (t["status"] == "released" and t["id"] in fake_released):
             continue
         raw_at = str(t.get("released_at") or "").strip()
         if news_text_card(cfg, t) or (not raw_at and str(t.get("news_for") or "").strip()):
             continue  # a catch-up news text (no code shipped): not a release in throughput or pace
+        if release_skipped(t):  # closed without a release: shown apart, never a release in throughput or pace
+            closed_at = parse_ts(t.get("updated_at"))
+            if closed_at is not None and now_ - closed_at <= timedelta(hours=24):
+                closed_no_release.append(t["id"])
+            continue
         at = parse_ts(raw_at) if raw_at else parse_ts(t.get("updated_at"))
         if at is None or at > now_ + timedelta(hours=1):
             released_unparsed += 1
@@ -2086,6 +2134,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         "andon_release": andon_release, "awaiting_probes_decision": probe_waits, "proposed": len(proposed),
         "planner": planner_why or "запуск",
         "released_1h": released_1h, "target": target, "andon_pace": andon_pace,
+        "closed_no_release_24h": len(closed_no_release), "closed_no_release_ids": closed_no_release[:10],
         "owner_asks": owner_asks, "escalated": escalated_n, "decider": decider_why or "запуск",
         "release_mode": release_mode,
         "news_mode": cfg.news.get("mode") if cfg.news.get("enabled") else "выключены",
@@ -2265,6 +2314,7 @@ def brief_executor(cfg: Config, t: dict, actor: str, base: dict | None = None) -
 3. Проверь сам затронутый сценарий на точной версии и сохрани квитанцию с кодом выхода в outputs/lean/{t['id']}/.
 {news_step(cfg, t)}{precheck_step(cfg, t)}4. Запиши на доску: status "ready", candidate, base,{" precheck_candidate," if cfg.release.get("precheck_cmd") else ""} result (что сделано и как проверено), evidence (пути квитанций), next (что проверить пробам). Независимые пробы UI и бэкенда запустит конвейер, не ты.
 5. Если части работы не хватает факта или решения человека — сначала выпусти то, что можно сделать и проверить без него (ready с candidate), а недостающее опиши в next и blocker как следующий шаг. hold только если без человека нельзя сделать ничего полезного: blocker (чего не хватает), blocker_owner (кто снимает), due (срок). Не придумывай обходную работу и не выдавай догадку за факт.
+5a. Нечего выпускать: если результат карточки — проверка без изменения для выпуска (репетиция на копии, проверка данных, документ вне выпускаемого артефакта) и её критерий не виден пользователям, после своей проверки закрой карточку сам: status "done", release_skip (до {RELEASE_SKIP_CHARS} знаков: почему выпускать нечего), result (что проверено и итог), evidence (квитанции с кодом выхода); candidate не нужен, пробы и выпуск для такой карточки не запускаются. Если критерий виден пользователю (страница, ответ API, расчёт, отчёт для клиента) или изменение должно дойти до пользователей (у карточки есть news_title или news_for) — только ready: пробы, затем выпуск.
 {release_line(cfg)}
 {authorizations_block(cfg)}
 {api_block(cfg, t['id'], actor)}
@@ -2419,6 +2469,19 @@ def release_news_step(cfg: Config, n: str) -> str:
             f"проекта (стандарт), проверь, что она видна, и запиши {done}. Не вышло — причина в lean_note, поля news_* не пиши.\n")
 
 
+def release_skip_step(n: str, train: bool = False) -> str:
+    """Release brief step: a card whose candidate carries no change for the shipped artefact is closed, not deployed."""
+    who = "Карточке пачки" if train else "Карточке"
+    rest = (" Остальные карточки пачки выпускай как обычно; если выпускать нечего ни одной — рабочую среду не трогай и завершись."
+            if train else " Рабочую среду не переключай, дымовую проверку не запускай, завершись.")
+    return (f"{n}. Нечего выпускать: если в candidate нет изменения выпускаемого артефакта относительно рабочей версии (работа — "
+            "проверка, репетиция на копии, документ, проверка данных, или изменение вне того, что выпускает процедура проекта), "
+            f"не выкатывай её. {who} запиши status \"done\" и release_skip (до {RELEASE_SKIP_CHARS} знаков: почему выпускать "
+            "нечего, чем это видно — например, журнал от рабочей версии до candidate пуст по выпускаемым путям); candidate, result и "
+            "evidence не трогай; released_at, release_candidate и release_evidence не пиши. Изменение, которое должно дойти до "
+            "пользователей (у карточки news_title или news_for — тоже), так не закрывай: его выпускают или удерживают (hold) с причиной." + rest + "\n")
+
+
 def brief_release(cfg: Config, t: dict, candidate: str, actor: str, base: dict | None = None) -> str:
     """Brief for a one-off release run (release.mode = "executor"): window first, then switch, smoke, rollback."""
     tid = t["id"]
@@ -2438,7 +2501,7 @@ def brief_release(cfg: Config, t: dict, candidate: str, actor: str, base: dict |
 ## Что сделать
 1. Найди процедуру выпуска проекта (стандарт, AGENTS.md, README, скрипты выпуска) и постоянные решения ниже.
 2. Сначала окно: если выпуск сейчас не разрешён, запиши в карточку release_not_before (ISO 8601 с зоной, ближайшее разрешённое время) и lean_note с причиной, статус не меняй и завершись.
-{preflight_step(base, "2a", cfg=cfg)}3. Иначе подготовь откат (как вернуть текущую рабочую версию), переключи рабочую среду на {candidate} по процедуре выпуска проекта и выполни стандартную дымовую проверку (раздел «Дымовая проверка»). Квитанции с кодом выхода — в outputs/lean/{tid}/release/.
+{release_skip_step("2a")}{preflight_step(base, "2b", cfg=cfg)}3. Иначе подготовь откат (как вернуть текущую рабочую версию), переключи рабочую среду на {candidate} по процедуре выпуска проекта и выполни стандартную дымовую проверку (раздел «Дымовая проверка»). Квитанции с кодом выхода — в outputs/lean/{tid}/release/.
 4. Стандартная дымовая проверка прошла: status "released", released_at (ISO сейчас, с зоной), release_candidate "{candidate}", release_evidence (путь квитанции). Поле candidate не меняй.
 {release_news_step(cfg, "4a")}5. Стандартная проверка не прошла: откати на прежнюю версию, убедись, что откат работает, и переведи карточку в hold: blocker (какая проверка не прошла, что откатано, путь квитанции), rollback_check (точное имя проверки), lean_note «Откат: не прошла проверка <имя>», blocker_owner "владелец", due (ISO, через сутки). Поля released_at и release_evidence не пиши: они означают успешный выпуск.
 6. Выпуск требует того, что решает только владелец ({"; ".join(ESCALATE_ONLY)}) — не выпускай: hold с blocker_owner "владелец" и blocker с причиной.
@@ -2487,7 +2550,7 @@ def brief_release_batch(cfg: Config, cards: list, probes: dict, actor: str, base
 ## Что сделать
 1. Найди процедуру выпуска проекта (стандарт, AGENTS.md, README, скрипты выпуска) и постоянные решения ниже.
 2. Сначала окно: если выпуск сейчас не разрешён, запиши в каждую карточку пачки release_not_before (ISO 8601 с зоной, ближайшее разрешённое время) и lean_note с причиной, статусы не меняй и завершись.
-3. Выбери версию выпуска V и карточки, которые она выпускает:
+{release_skip_step("2a", train=True)}3. Выбери версию выпуска V и карточки, которые она выпускает:
    а) версии — коммиты одной истории, и самая новая содержит остальные (они её предки): посмотри журнал между версией в рабочей среде (последний выпуск) и самой новой. Там только изменения карточек пачки — V = самая новая, выпускаются все;
    б) в этом журнале есть изменения карточек вне пачки без PASS проб или изменения без карточки: выпусти только карточки, чьи изменения входят чисто (V — самая новая из их версий без постороннего), или одну карточку на её версии; остальным — короткий lean_note с причиной, статус и поля не трогай;
    в) версии независимы (разные ветки, образы, артефакты): собери V по стандарту проекта (слияние или сборка) из версий выпускаемых карточек. Конфликт в ленте новостей — механический: сохрани записи всех карточек по приоритету; hold только при конфликте в коде продукта.
@@ -3061,6 +3124,8 @@ def finished_status(r: dict) -> tuple[str, str]:
     if r.get("role") == "release" and len(release_cards(r)) > 1 and r.get("status") == "exited":
         return ("⚠" if r.get("violation") else "✓"), "пачка · " + clip(effect, 160)
     if r.get("role") == "release":
+        if effect.startswith("нечего выпускать"):
+            return "✓", "закрыто без выпуска · " + clip(effect, 140)
         if effect.startswith("выпущено на другой"):
             return "⚠", "выпущено не на той версии"
         if effect.startswith("пересобрано"):
@@ -3382,6 +3447,8 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
         effect = ""
         if r["role"] == "executor":
             effect = f"статус {task.get('status')}" if task else "карточка не найдена"
+            if task and release_skipped(task):
+                effect += f" · закрыто без выпуска: {clip(task.get('release_skip'), 120)}"
             if task and task.get("status") == "in_progress":
                 silent = r.get("version_at") is not None and task.get("version") == r.get("version_at")
                 effect += " · на доску ничего не записано" if silent else " · карточка не закрыта (ни ready, ни hold)"
@@ -3519,7 +3586,8 @@ def rollback_effect(t: dict, seen: Any = None) -> str:
 
 def release_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, data: dict, out: str) -> str:
     """Judge a finished release run by the fresh board. Executor mode: "выпущено" / "отложено до HH:MM" /
-    "откат, удержание" / "ничего не записано" (the last two are failures: r["violation"]; repeated nothing-written
+    "откат, удержание" / "нечего выпускать: <reason>" (done + release_skip: a success without a release, no retry) /
+    "ничего не записано" (the last two are failures: r["violation"]; repeated nothing-written
     past limits.executor_retries puts the card on hold to the owner). Cmd mode: exit code 0 -> the conveyor writes
     released, released_at, release_evidence (the run log); otherwise hold to the owner with the log tail."""
     if len(release_cards(r)) > 1:
@@ -3605,6 +3673,11 @@ def release_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
             f"Конвейер: команда выпуска {cand} завершилась, код {code}. Хвост журнала: {out[-300:]}", "release-cmd-hold")
     status, now_ = t.get("status"), now()
     nb = parse_ts(str(t.get("release_not_before") or "").strip())
+    if release_skipped(t):
+        # Nothing to ship (a verification, a document, a change outside the shipped artefact): a success without a
+        # release — production untouched, no retry, no hold; the card is closed.
+        rel["release_skip"] = iso()
+        return f"нечего выпускать: {clip(t.get('release_skip'), RELEASE_SKIP_CHARS)}"
     if status in {"released", "done"}:
         if str(t.get("candidate") or "").strip() != cand:
             r["violation"] = f"{tid}: выпуск запускался на {cand}, а выпущено {t.get('candidate')}"
@@ -3667,7 +3740,8 @@ def release_effect_batch(cfg: Config, state: State, board: Any, run_id: str, r: 
     the card has PASS probes for, or its train's batch-mate candidate that passed: recorded as the card's cover), "возвращено
     на перепроверку (V)" (ready on a new combined candidate: not a failure, bounded by RELEASE_RECOMBINE_LIMIT), "отложено
     до HH:MM", "откат, удержание", "не выпущено" (the run shipped or returned others and left this one: bounded by
-    limits.executor_retries), "ничего не записано" (the whole run wrote nothing: counted per card as for one card).
+    limits.executor_retries), "нечего выпускать: <reason>" (done + release_skip: closed without a release, a success),
+    "ничего не записано" (the whole run wrote nothing: counted per card as for one card).
     A card released on a version without its PASS is a violation (the gate in assess() returns it). Returns
     "выпущено K из N: <per card>"; per-card violations are joined into r["violation"]."""
     cards = release_cards(r)
@@ -3701,6 +3775,10 @@ def release_effect_batch(cfg: Config, state: State, board: Any, run_id: str, r: 
             continue
         status, cur = t.get("status"), str(t.get("candidate") or "").strip()
         nb = parse_ts(str(t.get("release_not_before") or "").strip())
+        if release_skipped(t):  # nothing to ship for this card: closed, a success without a release (not counted as shipped)
+            rel["release_skip"] = iso()
+            outcomes[tid] = f"нечего выпускать: {clip(t.get('release_skip'), 120)}"
+            continue
         if status in {"released", "done"}:
             rc = str(t.get("release_candidate") or t.get("released_candidate") or "").strip() or cur
             mate = None
@@ -3975,7 +4053,7 @@ def planner_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
 STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate", "fix_precheck",
                   "fix_news", "news_catchup"}
 RELEASE_FIELDS = ("released_at", "release_evidence", "release_receipt", "release_not_before", "release_candidate", "released_candidate",
-                  "rollback_check")
+                  "rollback_check", "release_skip")
 
 
 def stale_release_fields(t: dict) -> dict:
@@ -4440,6 +4518,9 @@ def standing_lines(cfg: Config, a: Assessment, state: State | None = None) -> li
             return f"ждёт слота с {x['since_hm']}" if x.get("slot") else f"проверено с {x['since_hm']}"
         out.append(f"Выпуск конвейером ({'исполнитель' if cfg.release['mode'] == 'executor' else 'команда'}): "
                    + "; ".join(f"{x['task_id']} ({x['candidate']}) {where(x)}" for x in a.awaiting))
+    if a.metrics.get("closed_no_release_24h"):
+        out.append(f"Закрыто без выпуска за 24 ч (нечего выпускать): {a.metrics['closed_no_release_24h']} — "
+                   + ", ".join(a.metrics.get("closed_no_release_ids") or []))
     if cfg.decider.get("enabled"):
         out.append(f"Решения владельца: {a.metrics.get('decider')} · вопросов владельцу {a.metrics.get('owner_asks', 0)}"
                    + (f", эскалировано {a.metrics.get('escalated')}" if a.metrics.get("escalated") else ""))

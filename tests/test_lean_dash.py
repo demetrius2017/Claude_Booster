@@ -305,3 +305,16 @@ def test_takt_without_target(dash, lean, project):
     project.limits["target_releases_per_hour"] = 2
     snap = dash.build_snapshot(lean, project, dash.read_state(lean, project), fixture_board(now_), [], now_)
     assert snap["takt"]["target"] == 2.0
+
+
+def test_closed_without_release_is_not_on_site(dash, lean, project):
+    """done + release_skip (nothing to ship) is never a release token «на сайте» or a takt count."""
+    now_ = lean.now()
+    board = fixture_board(now_)
+    base = dash.build_snapshot(lean, project, dash.read_state(lean, project), board, [], now_)
+    board["tasks"].append({"id": "skip1", "version": 1, "title": "Репетиция", "status": "done", "candidate": "v9",
+                           "release_skip": "проверка на копии, выпускать нечего", "updated_at": iso(now_)})
+    snap = dash.build_snapshot(lean, project, dash.read_state(lean, project), board, [], now_)
+    site = next(s for s in snap["stations"] if s["id"] == "site")["tokens"]
+    assert "skip1" not in {t.get("id") for t in site}
+    assert snap["takt"]["released_24h"] == base["takt"]["released_24h"]

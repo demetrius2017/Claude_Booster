@@ -85,6 +85,8 @@ if "исполнитель" in first:
         print("You've hit your usage limit. Try again later."); sys.exit(1)
     task = get("/api/workspace?task=" + tid)["task"]
     fields = {"status": "ready", "candidate": scenario.get("candidate", "v1"), "result": "сделано", "evidence": ["outputs/lean/x/receipt.json"]} if mode == "ready" \
+        else {"status": "done", "release_skip": "репетиция восстановления на копии: изменения для выпуска нет", "result": "проверено",
+              "evidence": ["outputs/lean/x/rehearsal.json"]} if mode == "skip" \
         else {"status": "hold", "blocker": "нужен ответ инженера", "blocker_owner": "инженер", "due": "2026-12-01T10:00:00+01:00"}
     if mode == "ready":
         fields.update(scenario.get("news") or {})  # news_title / news_path / news_text or news_skip
@@ -108,6 +110,8 @@ elif "· выпуск · пачка из" in first:
                       "release_candidate": plan["released"][cid], "release_evidence": f"outputs/lean/{ids[0]}/release/receipt.json"}
         elif cid in plan.get("recombine", {}):
             fields = {"candidate": plan["recombine"][cid], "release_candidate": plan["recombine"][cid], "lean_note": "собрана общая версия"}
+        elif cid in plan.get("skip", {}):
+            fields = {"status": "done", "release_skip": plan["skip"][cid]}
         elif cid in plan.get("rollback", []):
             fields = {"status": "hold", "blocker": "дымовая проверка пачки упала, откатано", "blocker_owner": "владелец",
                       "rollback_check": "scripts/smoke.sh",
@@ -130,6 +134,8 @@ elif "· выпуск ·" in first:
         if scenario.get("release_news") and "news_published_at" in brief and task.get("news_title"):
             fields.update({"news_published_at": stamp.isoformat(timespec="seconds"), "news_url": "https://example.test/news",
                            "news": "published " + stamp.isoformat(timespec="minutes")})
+    elif mode == "skip":
+        fields = {"status": "done", "release_skip": "проверка на изолированной копии: в кандидате нет изменения для рабочей среды"}
     elif mode == "rebuild":
         base = re.search(r'base "([^"]+)"', brief)
         new = scenario.get("rebuild", "v1r")
@@ -3991,3 +3997,142 @@ def test_release_precheck_and_smoke_config_validation(tmp_path, toml, needle):
     assert needle in str(err.value)
     mod, cfg, _ = _offline(tmp_path / "ok", extra_toml='[release]\nprecheck_cmd = "  a.sh  "\nsmoke_cmd = "b.sh"')
     assert cfg.release["precheck_cmd"] == "a.sh" and cfg.release["smoke_cmd"] == "b.sh"
+
+
+# ───────────── nothing to ship: done + release_skip ─────────────
+
+def test_release_nothing_to_ship_closes_the_card_without_retry(tmp_path):
+    h = _release_harness(tmp_path, 'mode = "executor"')
+    try:
+        _checked_card(h)
+        h.set_scenario(release="skip")
+        h.tick()
+        brief = (Path(_run_of(h, "release")[0]["dir"]) / "brief.md").read_text(encoding="utf-8")
+        assert "2a. Нечего выпускать" in brief and "release_skip" in brief and len(brief) < 9500
+        h.wait_workers()
+        out = h.tick()
+        run = _run_of(h, "release")[0]
+        assert run["effect"].startswith("нечего выпускать: проверка на изолированной копии") and not run.get("violation"), run
+        t = h.task("r1")
+        assert t["status"] == "done" and t["candidate"] == "v1" and not t.get("released_at") and not t.get("release_candidate"), t
+        assert not [v for v in out["violations"] if v.startswith("r1")], out["violations"]
+        rel = h.state()["releases"]["r1:v1"]
+        assert rel.get("release_skip") and not rel.get("failures") and not rel.get("exhausted"), rel
+        for _ in range(2):  # no retry loop, no gate, no hold
+            out = h.tick()
+            assert not any("release r1" in a or "gate" in a for a in out["actions"]), out
+            assert not [v for v in out["violations"] if v.startswith("r1")], out["violations"]
+        assert len(_run_of(h, "release")) == 1 and h.task("r1")["status"] == "done"
+        assert out["metrics"]["released_1h"] == 0 and out["metrics"]["released_24h"] == 0, out["metrics"]
+        assert out["metrics"]["closed_no_release_24h"] == 1, out["metrics"]
+        rows = json.loads(h.line("agents", "--json").stdout)
+        assert any(r["kind"] == "finished" and r["role"] == "release" and r["mark"] == "✓"
+                   and r["status_text"].startswith("закрыто без выпуска · нечего выпускать") for r in rows), rows
+        assert "Закрыто без выпуска за 24 ч (нечего выпускать): 1 — r1" in h.line("status").stdout
+    finally:
+        h.close()
+
+
+def test_release_train_ships_one_card_and_closes_the_one_with_nothing_to_ship(tmp_path):
+    h = _train_harness(tmp_path)
+    try:
+        _checked_card(h, "a", "v1", priority="P1")
+        _checked_card(h, "b", "v2", priority="P2")
+        h.set_scenario(train={"released": {"a": "v1"}, "skip": {"b": "репетиция восстановления на копии, кода для выпуска нет"}})
+        h.tick()
+        brief = (Path(_train_runs(h)[0]["dir"]) / "brief.md").read_text(encoding="utf-8")
+        assert "2a. Нечего выпускать" in brief and len(brief) < 13000
+        h.wait_workers()
+        out = h.tick()
+        run = _train_runs(h)[0]
+        assert run["effect"] == "выпущено 1 из 2: a выпущено; b нечего выпускать: репетиция восстановления на копии, кода для выпуска нет", run
+        assert not run.get("violation"), run
+        assert h.task("a")["status"] == "released" and h.task("b")["status"] == "done" and not h.task("b").get("released_at")
+        rel = h.state()["releases"]["b:v2"]
+        assert not rel.get("skipped") and not rel.get("failures"), rel
+        for _ in range(2):
+            out = h.tick()
+            assert not any(a.startswith("сделано · release") or "gate" in a for a in out["actions"]), out
+        assert len(_train_runs(h)) == 1
+        assert not [v for v in out["violations"] if v.startswith("b")], out["violations"]
+        assert out["metrics"]["released_24h"] == 1 and out["metrics"]["closed_no_release_24h"] == 1, out["metrics"]
+        rows = json.loads(h.line("agents", "--json").stdout)
+        assert any(r["kind"] == "finished" and r["mark"] == "✓" and "b нечего выпускать" in r["status_text"] for r in rows), rows
+    finally:
+        h.close()
+
+
+def test_executor_closes_a_verification_card_without_release_or_probes(tmp_path):
+    h = _release_harness(tmp_path, 'mode = "executor"')
+    try:
+        h.post("task", "v1c", {"title": "Репетиция восстановления", "status": "open", "priority": "P1", "criterion": "репетиция на копии"}, 0)
+        h.set_scenario(executor="skip")
+        h.tick()
+        brief = (Path(_run_of(h, "executor")[0]["dir"]) / "brief.md").read_text(encoding="utf-8")
+        assert "5a. Нечего выпускать" in brief and "критерий виден пользователю" in brief
+        h.wait_workers()
+        out = h.tick()
+        run = _run_of(h, "executor")[0]
+        assert run["effect"].startswith("статус done · закрыто без выпуска: репетиция"), run
+        assert not _run_of(h, "probe-ui") and not _run_of(h, "release")
+        assert not any("gate" in a for a in out["actions"]) and not [v for v in out["violations"] if v.startswith("v1c")], out
+        assert h.task("v1c")["status"] == "done"
+    finally:
+        h.close()
+
+
+def test_nothing_to_ship_is_neutral_for_gate_news_pace_and_base(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml=NEWS_IN_RELEASE)
+    cfg.enforce = True
+    card = {"id": "s1", "version": 1, "title": "Репетиция", "criterion": "к", "result": "проверено",
+            "evidence": ["outputs/lean/s1/r.json"]}  # an executor self-close: no candidate, no probes
+    mod.assess({"tasks": [dict(card, status="in_progress")], "entries": []}, cfg, state)
+    state.data["dispatched"]["s1"] = {"retries": 0}
+    closed = dict(card, status="done", version=2, release_skip="проверка без изменения для выпуска", updated_at=mod.iso())
+    a = mod.assess({"tasks": [closed], "entries": []}, cfg, state)  # no probes at all
+    assert not [x for x in a.actions if x["type"] in {"gate", "news_catchup"}], a.actions
+    assert not [v for v in a.violations if v.startswith("s1")], a.violations
+    assert a.metrics["released_24h"] == a.metrics["released_1h"] == 0 and a.metrics["closed_no_release_24h"] == 1
+    assert a.metrics["closed_no_release_ids"] == ["s1"] and "s1" not in a.bad_releases
+    assert mod.production_base(cfg, [closed], state) == {}
+    # A stale release_skip on a card that was really released later (released_at): still a release and the base.
+    real = dict(closed, candidate="v9", released_at=_at(mod, -1), release_candidate="v10", updated_at=mod.iso())
+    assert not mod.release_skipped(real) and mod.production_base(cfg, [real], state)["version"] == "v10"
+    m = mod.assess({"tasks": [real], "entries": _probe_audits("s1", "v9")}, cfg, state).metrics
+    assert m["released_24h"] == 1 and m["closed_no_release_24h"] == 0
+    # A card declaring a user-visible change (news_title / news_for) cannot be closed as nothing to ship.
+    loud = dict(closed, news_title="Новый экспорт")
+    a = mod.assess({"tasks": [loud], "entries": []}, cfg, state)
+    assert any(v.startswith("s1: закрыто без выпуска") and "news_title" in v for v in a.violations), a.violations
+    # A closing without result and evidence is reported (not reopened); a plain done without release_skip still owes PASS.
+    bare = {k: v for k, v in closed.items() if k not in {"result", "evidence"}}
+    a = mod.assess({"tasks": [bare], "entries": []}, cfg, state)
+    assert any(v.startswith("s1: закрыто без выпуска") for v in a.violations) and not [x for x in a.actions if x["type"] == "gate"]
+    assert not mod.release_skipped(dict(closed, status="released")) and not mod.release_skipped(dict(closed, release_skip=" "))
+
+
+def test_nothing_to_ship_after_probe_fail_or_unchecked_candidate_is_reported(tmp_path):
+    # release_skip must not bury a probe FAIL or an unchecked version as a success: reported to the owner, never reopened.
+    mod, cfg, state = _offline(tmp_path, extra_toml=NEWS_IN_RELEASE)
+    cfg.enforce = True
+    card = {"id": "s1", "version": 1, "title": "Экспорт в PDF", "candidate": "v9", "criterion": "кнопка экспорта на странице",
+            "result": "проверено", "evidence": ["outputs/lean/s1/r.json"]}
+    fails = _probe_audits("s1", "v9", "FAIL")
+    mod.assess({"tasks": [dict(card, status="ready")], "entries": fails}, cfg, state)
+    mod.assess({"tasks": [dict(card, status="in_progress", version=2)], "entries": fails}, cfg, state)
+    state.data["dispatched"]["s1"] = {"retries": 0}
+    closed = dict(card, status="done", version=3, release_skip="нечего выпускать", updated_at=mod.iso())
+    a = mod.assess({"tasks": [closed], "entries": fails}, cfg, state)
+    assert any(v.startswith("s1: закрыто без выпуска на версии v9 без PASS проб") and "FAIL" in v for v in a.violations), a.violations
+    assert not [x for x in a.actions if x.get("task_id") == "s1"], a.actions
+    # Candidate dropped after the FAIL: the FAIL on the earlier version is still reported.
+    nocand = {k: v for k, v in closed.items() if k != "candidate"}
+    a = mod.assess({"tasks": [nocand], "entries": fails}, cfg, state)
+    assert any(v.startswith("s1: закрыто без выпуска после FAIL проб") for v in a.violations), a.violations
+    # A candidate never probed: reported too.
+    a = mod.assess({"tasks": [closed], "entries": []}, cfg, state)
+    assert any(v.startswith("s1: закрыто без выпуска на версии v9 без PASS проб") for v in a.violations), a.violations
+    # The release agent's skip (all PASS on the candidate) stays a clean success.
+    a = mod.assess({"tasks": [closed], "entries": _probe_audits("s1", "v9")}, cfg, state)
+    assert not [v for v in a.violations if v.startswith("s1")], a.violations
+    assert a.metrics["closed_no_release_24h"] == 1
