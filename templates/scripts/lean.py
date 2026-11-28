@@ -1030,11 +1030,17 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     release_budget = max(0, int(cfg.limits["release_slots"]) - len(running_release))
     for t in sorted(ready, key=prio_key):
         cand = str(t.get("candidate") or "").strip()
-        if not cand:
-            violations.append(f"{t['id']}: готово к проверке без поля candidate (точная версия)")
-            continue
-        if re.search(r"\s", cand):
-            violations.append(f"{t['id']}: candidate должен быть одним идентификатором (коммит/образ), сейчас проза: {cand[:40]}")
+        bad_cand = "" if cand and not re.search(r"\s", cand) else (
+            "без поля candidate (точная версия)" if not cand else f"candidate — проза, а не идентификатор: {cand[:40]}")
+        if bad_cand:
+            # A ready card without a usable version cannot be probed and blocks the check column: back to work once
+            # per card version (the executor fixes the field), then it is a violation for a human.
+            key = f"bad-candidate:{t['id']}:{t.get('version')}"
+            if key not in state.data["returns"]:
+                actions.append({"type": "fix_candidate", "task_id": t["id"], "key": key,
+                                "why": f"готово {bad_cand} — возврат исполнителю: записать версию одним идентификатором (коммит, образ или «коммит/образ»)"})
+            else:
+                violations.append(f"{t['id']}: готово {bad_cand}")
             continue
         have = probes_by_task.get(t["id"], {}).get(cand, {})
         pending = [k for k in required if k not in have]
@@ -2900,7 +2906,7 @@ def planner_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
 
 # ───────────────────────────── actions ───────────────────────────────
 
-STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release"}
+STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate"}
 RELEASE_FIELDS = ("released_at", "release_evidence", "release_receipt", "release_not_before", "release_candidate", "released_candidate")
 
 
@@ -2944,7 +2950,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
             continue
         enforce = cfg.enforced({"dispatch": "dispatch", "redispatch": "dispatch", "probe": "probe", "return": "return",
                                 "gate": "gate", "park": "park", "unpark": "park", "news": "news", "kill": "dispatch",
-                                "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "plan": "plan",
+                                "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "fix_candidate": "return", "plan": "plan",
                                 "release": "release", "adopt_release": "release", "decide": "decide"}.get(kind, kind))
         if not enforce:
             done.append("наблюдение · " + label)
@@ -3017,6 +3023,10 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
             elif kind == "probe_blocked" and t:
                 board.write("task", tid, {"status": "hold", "blocker": clip("Конвейер: " + act["why"] + ". Нужно решение: уточнить команду пробы, версию или снять карточку.", 500),
                                           "blocker_owner": "владелец", "due": iso(now() + timedelta(days=1)), "hold_resolution": "mixed"}, t["version"])
+                state.data["returns"][act["key"]] = iso()
+            elif kind == "fix_candidate" and t:
+                board.write("task", tid, {"status": "open", "lean_note": "Конвейер: в поле candidate нужна точная версия одним идентификатором (коммит, образ или «коммит/образ»), без подписей. Исправь поле и верни карточку в ready; повторная сборка не нужна, если версия уже есть.",
+                                          **stale_release_fields(t)}, t["version"])
                 state.data["returns"][act["key"]] = iso()
             elif kind == "reopen" and t:
                 board.write("task", tid, {"status": "open", "hold_resolution": "", "lean_note": "Конвейер: удержание на исполнителе возвращено в очередь как незавершённая работа.",

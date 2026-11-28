@@ -2757,3 +2757,21 @@ def test_candidate_pair_commit_slash_image_is_one_identifier():
     assert m.norm_candidate("  abc123  ") == "abc123"
     assert m.norm_candidate("abc + def") == "abc+def"
     assert m.norm_candidate("готово на abc") == "готово на abc"
+
+
+def test_ready_without_usable_candidate_goes_back_to_work_once(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    data = {"tasks": [
+        {"id": "p1", "version": 3, "status": "ready", "candidate": "ETIM 4224004"},
+        {"id": "p2", "version": 1, "status": "ready", "candidate": ""},
+        {"id": "ok", "version": 1, "status": "ready", "candidate": "abc123/sha256:def"},
+    ], "entries": []}
+    a = mod.assess(data, cfg, state)
+    fixes = {x["task_id"] for x in a.actions if x["type"] == "fix_candidate"}
+    assert fixes == {"p1", "p2"}
+    for x in a.actions:
+        if x["type"] == "fix_candidate":
+            state.data["returns"][x["key"]] = "done"
+    a2 = mod.assess(data, cfg, state)
+    assert not [x for x in a2.actions if x["type"] == "fix_candidate"]
+    assert any(v.startswith("p1: готово candidate — проза") for v in a2.violations), a2.violations
