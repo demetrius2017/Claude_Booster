@@ -90,6 +90,7 @@ if "исполнитель" in first:
         else {"status": "hold", "blocker": "нужен ответ инженера", "blocker_owner": "инженер", "due": "2026-12-01T10:00:00+01:00"}
     if mode == "ready":
         fields.update(scenario.get("news") or {})  # news_title / news_path / news_text or news_skip
+        fields.update(scenario.get("exec_extra") or {})  # e.g. the kind of work the executor decided on
         m = re.search(r"Рабочая версия \(в рабочей среде\): (\S+)", brief)
         if m:
             fields["base"] = m.group(1)
@@ -153,7 +154,7 @@ elif "· выпуск ·" in first:
         sys.exit(0)
     post({"kind": "task", "id": tid, "actor": "fake-release", "version": task["version"], "fields": fields})
 elif "проба" in first:
-    kind = "ui" if "UI" in first else "api"
+    kind = "ui" if "UI" in first else "result" if "результата" in first else "api"
     audit_id = re.search(r'"id":"(probe-[^"]+)"', brief).group(1)
     cand = re.search(r'версия (\S+)', first).group(1)
     verdict = scenario.get("probe", {}).get(kind, "PASS")
@@ -4150,3 +4151,306 @@ def test_exhausted_release_becomes_an_owner_question_once(tmp_path):
     state.data["returns"][ex[0]["key"]] = "done"
     a2 = mod.assess({"tasks": [card], "entries": _probe_audits("x1", "abc1234")}, cfg, state)
     assert not [x for x in a2.actions if x["type"] == "release_exhausted"]
+
+
+# ───────────── kinds of work: change | check | doc | ops ─────────────
+
+def _result_audit(tid, cand, verdict="PASS"):
+    return [{"id": f"probe-result-{tid}-v{cand}", "kind": "audit", "task_id": tid, "candidate": cand, "verdict": verdict,
+             "probe": "result"}]
+
+
+def test_work_kind_aliases_absent_is_change_and_unknown_is_reported(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    assert mod.kind_field(cfg) == "work_kind"
+    cases = {None: "change", "": "change", "change": "change", "Изменение": "change", "check": "check", " ПРОВЕРКА ": "check",
+             "doc": "doc", "документ": "doc", "ops": "ops", "Операция": "ops", "непонятно": "change", 7: "change"}
+    for raw, want in cases.items():
+        t = {"id": "k", "status": "open"} if raw is None else {"id": "k", "status": "open", "work_kind": raw}
+        assert mod.work_kind(cfg, t) == want, raw
+    assert mod.work_kind_raw(cfg, {"work_kind": "непонятно"}) == ("change", "непонятно")
+    assert mod.required_for(cfg, {"work_kind": "doc"}) == ["result"]
+    assert mod.required_for(cfg, {}) == list(cfg.probes["required"])
+    a = mod.assess({"tasks": [{"id": "u1", "version": 1, "status": "open", "criterion": "к", "work_kind": "непонятно"}],
+                    "entries": []}, cfg, state)
+    assert any(v.startswith("u1: неизвестный вид работы «непонятно» в поле work_kind") for v in a.violations), a.violations
+    assert [x["task_id"] for x in a.actions if x["type"] == "dispatch"] == ["u1"]  # still worked, as a change
+
+
+def test_kind_field_is_configurable_and_validated(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_board='kind_field = "vid"')
+    assert mod.kind_field(cfg) == "vid" and mod.work_kind(cfg, {"vid": "операция"}) == "ops"
+    assert mod.work_kind(cfg, {"work_kind": "check"}) == "change"  # only the configured field counts
+    brief = mod.brief_executor(cfg, {"id": "c1", "version": 1, "status": "in_progress", "title": "Т", "criterion": "к", "vid": "check"},
+                               "lean-executor")
+    assert 'vid = "check"' in brief and '"vid": "check"' in brief
+    for bad in ('kind_field = ""', 'kind_field = "status"', 'kind_field = "a b"', 'kind_field = 3', 'kind_field = "criterion"'):
+        with pytest.raises(Exception) as err:  # each _offline loads its own module copy: match the class by name
+            _offline(tmp_path / bad.replace(" ", "_").replace('"', ""), extra_board=bad)
+        assert type(err.value).__name__ == "LeanError" and err.value.code == 2 and "kind_field" in str(err.value)
+
+
+def test_result_kinds_route_to_one_result_probe_and_close_without_release(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml=NEWS_IN_RELEASE + '[release]\nmode = "executor"\nprecheck_cmd = "true"\n')
+    cfg.enforce = True
+    for kind in ("check", "документ", "ops"):
+        tid = f"k-{len(kind)}"
+        card = {"id": tid, "version": 2, "status": "ready", "candidate": "r1", "criterion": "к", "work_kind": kind}
+        a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+        probes = [x for x in a.actions if x.get("task_id") == tid]
+        # one verification of the result: no UI/API probes, no news return, no precheck return
+        assert [(x["type"], x.get("probe")) for x in probes] == [("probe", "result")], probes
+        a = mod.assess({"tasks": [card], "entries": _result_audit(tid, "r1")}, cfg, state)
+        mine = [x for x in a.actions if x.get("task_id") == tid]
+        assert [x["type"] for x in mine] == ["close_kind"] and mine[0]["audit_id"] == f"probe-result-{tid}-vr1", mine
+        assert not a.awaiting and not [x for x in a.actions if x["type"] in {"release", "release_ok"}]
+
+
+def test_result_probe_fail_returns_like_any_probe(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    cfg.enforce = True
+    card = {"id": "c1", "version": 2, "status": "ready", "candidate": "r1", "criterion": "к", "work_kind": "check"}
+    mod.assess({"tasks": [dict(card, version=1, status="in_progress")], "entries": []}, cfg, state)
+    a = mod.assess({"tasks": [card], "entries": _result_audit("c1", "r1", "FAIL")}, cfg, state)
+    ret = [x for x in a.actions if x["type"] == "return"]
+    assert len(ret) == 1 and ret[0]["audit_id"] == "probe-result-c1-vr1", a.actions
+    assert not [x for x in a.actions if x["type"] == "close_kind"]
+    # Back in ready on the same result id after the FAIL: the owner decides (same rule as a change's same candidate).
+    state.data["returns"][ret[0]["key"]] = "x"
+    a = mod.assess({"tasks": [card], "entries": _result_audit("c1", "r1", "FAIL")}, cfg, state)
+    assert [x["type"] for x in a.actions if x.get("task_id") == "c1"] == ["probe_blocked"], a.actions
+    # The result probe ran but wrote no verdict: stuck -> the owner, judged on ["result"] only.
+    state2 = mod.State(tmp_path / "s2")
+    state2.data["probes"]["c1:r2"] = ["result"]
+    a = mod.assess({"tasks": [dict(card, candidate="r2")], "entries": []}, cfg, state2)
+    assert any(x["type"] == "probe_blocked" and "result НЕ ПРОВЕРЕНО" in x["why"] for x in a.actions), a.actions
+
+
+def test_result_kind_done_is_neutral_for_gate_news_pace_and_base(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml=NEWS_IN_RELEASE)
+    cfg.enforce = True
+    card = {"id": "d1", "version": 1, "title": "Спецификация", "criterion": "к", "candidate": "r1", "work_kind": "doc",
+            "result": "написано", "evidence": ["docs/spec.md"]}
+    mod.assess({"tasks": [dict(card, status="ready")], "entries": _result_audit("d1", "r1")}, cfg, state)
+    state.data["dispatched"]["d1"] = {"retries": 0}
+    done = dict(card, status="done", version=2, updated_at=mod.iso(), released_at="")
+    a = mod.assess({"tasks": [done], "entries": _result_audit("d1", "r1")}, cfg, state)
+    assert not [x for x in a.actions if x["type"] in {"gate", "news_catchup", "news"}], a.actions
+    assert not [v for v in a.violations if "d1" in v], a.violations
+    m = a.metrics
+    assert m["released_24h"] == m["released_1h"] == 0 and m["closed_no_release_24h"] == 0
+    assert m["closed_by_kind_24h"] == 1 and m["closed_by_kind_ids"] == ["d1"] and m["closed_by_kind_24h_by"] == {"doc": 1}
+    assert "d1" not in a.bad_releases and mod.production_base(cfg, [dict(done, released_at=_at(mod, -1))], state) == {}
+    assert "Готово без выпуска по виду работы за 24 ч: 1 (документ 1) — d1" in "\n".join(mod.standing_lines(cfg, a, state))
+    # Closed without a PASS of the result probe: reported, never reopened.
+    a = mod.assess({"tasks": [done], "entries": _result_audit("d1", "r1", "FAIL")}, cfg, state)
+    assert any(v.startswith("d1: документ закрыта без PASS независимой проверки результата на r1") for v in a.violations)
+    assert not [x for x in a.actions if x.get("task_id") == "d1"]
+    # A check card someone set released: a violation, no gate, not a release in the pace.
+    rel = dict(done, status="released")
+    a = mod.assess({"tasks": [rel], "entries": []}, cfg, state)
+    assert any(v.startswith("d1: вид работы «документ» не выпускают") for v in a.violations)
+    assert not [x for x in a.actions if x.get("task_id") == "d1"] and a.metrics["released_24h"] == 0
+
+
+def test_release_skip_on_a_change_card_hints_the_kind_for_next_time(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    card = {"id": "rs", "version": 1, "title": "Репетиция восстановления", "criterion": "к", "candidate": "v1",
+            "result": "проверено", "evidence": ["x"]}
+    mod.assess({"tasks": [dict(card, status="ready")], "entries": _probe_audits("rs", "v1")}, cfg, state)
+    closed = dict(card, status="done", version=2, release_skip="репетиция на копии: выпускать нечего", updated_at=mod.iso())
+    a = mod.assess({"tasks": [closed], "entries": _probe_audits("rs", "v1")}, cfg, state)
+    hint = [v for v in a.violations if v.startswith("Подсказка по виду работы: rs")]
+    assert len(hint) == 1 and 'work_kind = "check"' in hint[0], a.violations
+    assert not [v for v in a.violations if v.startswith("rs")] and a.metrics["closed_no_release_24h"] == 1
+    old = dict(closed, updated_at=_at(mod, -30))  # history: no hint past 24 h
+    assert not [v for v in mod.assess({"tasks": [old], "entries": _probe_audits("rs", "v1")}, cfg, state).violations
+                if v.startswith("Подсказка")]
+    assert mod.suggest_kind({"title": "Спецификация API"}) == "doc" and mod.suggest_kind({"title": "Экспорт"}) == ""
+
+
+def test_kind_briefs_executor_probe_planner_decider(tmp_path):
+    mod, cfg, state = _planner_cfg(tmp_path, planner='enabled = true\nsources = ["roadmap.md"]')
+    cfg.authorizations = ["перезапуск сервиса без простоя"]
+    t = {"id": "o1", "version": 1, "status": "in_progress", "title": "Ротация ключей", "criterion": "ключи заменены", "work_kind": "ops"}
+    ex = mod.brief_executor(cfg, t, "lean-executor")
+    assert '## Вид работы: операция (work_kind = "ops")' in ex and "строго по процедуре проекта" in ex and "квитанцию" in ex
+    assert "перезапуск сервиса без простоя" in ex and "3a. Новость" not in ex and "пробы UI и бэкенда" not in ex
+    assert len(ex) < 6000, len(ex)
+    plain = mod.brief_executor(cfg, dict(t, work_kind=""), "lean-executor")
+    assert "1a. Вид работы — поле work_kind" in plain and "вид не задан — это изменение" in plain and len(plain) < 6000
+    pr = mod.brief_probe(cfg, dict(t, status="ready"), "result", "r9", mod.probe_audit_id("result", "o1", "r9"), "lean-probe")
+    assert pr.splitlines()[0] == "# Задание конвейера · независимая проба результата · карточка o1 · версия r9"
+    assert "Это не проба интерфейса или API продукта" in pr and '"id":"probe-result-o1-vr9"' in pr and '"probe":"result"' in pr
+    assert "сверь квитанцию операции с процедурой проекта" in pr
+    data = {"tasks": [], "entries": []}
+    pl = mod.brief_planner(cfg, data, mod.assess(data, cfg, state), "lean-planner")
+    assert '"work_kind":"change|check|doc|ops"' in pl and "Не всё идёт к выпуску" in pl and '"proposed_by":"lean-planner"' in pl
+    de = mod.brief_decider(cfg, [{"id": "h1", "version": 2, "status": "hold", "title": "В"}], {"h1": {"to": "владелец", "need": "решить"}}, "lean-decider")
+    assert "3a. Переводя карточку в open или переписывая её критерий, задай вид работы" in de and "check" in de
+
+
+def test_check_card_through_the_line_fail_return_pass_done_without_release(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        h.edit_toml("[news]\nenabled = true", NEWS_IN_RELEASE.strip() + '\n[release]\nmode = "executor"')
+        h.post("task", "rh", {"title": "Репетиция восстановления", "status": "open", "priority": "P1",
+                              "criterion": "копия восстановлена из бэкапа, сверка 100%", "work_kind": "проверка"}, 0)
+        h.set_scenario(executor="ready", candidate="rcpt1", probe={"result": "FAIL"})
+        h.tick()
+        brief = (Path(_run_of(h, "executor")[0]["dir"]) / "brief.md").read_text(encoding="utf-8")
+        assert '## Вид работы: проверка (work_kind = "check")' in brief and "3a. Новость" not in brief
+        h.wait_workers()
+        out = h.tick()  # one result probe, nothing else
+        assert [a for a in out["actions"] if "probe rh" in a] and len(_run_of(h, "probe-result")) == 1, out
+        assert not _run_of(h, "probe-ui") and not _run_of(h, "probe-api")
+        assert not any("fix_news" in a for a in out["actions"]), out
+        pbrief = (Path(_run_of(h, "probe-result")[0]["dir"]) / "brief.md").read_text(encoding="utf-8")
+        assert "независимая проба результата" in pbrief
+        h.wait_workers()
+        out = h.tick()  # FAIL -> back to work
+        assert any(a.startswith("сделано · return rh") for a in out["actions"]), out
+        assert h.task("rh")["status"] == "in_progress"
+        h.set_scenario(executor="ready", candidate="rcpt2", probe={"result": "PASS"})
+        h.tick()  # redispatch
+        h.wait_workers()
+        h.tick()  # result probe on the new result id
+        h.wait_workers()
+        out = h.tick()  # PASS -> done
+        assert any(a.startswith("сделано · close_kind rh") for a in out["actions"]), out
+        t = h.task("rh")
+        assert t["status"] == "done" and t["result_verified_by"] == "probe-result-rh-vrcpt2" and not t.get("released_at"), t
+        out = h.tick()
+        assert not _run_of(h, "release") and not _run_of(h, "news") and len(_run_of(h, "probe-result")) == 2
+        assert not any(a.split(" · ")[1].startswith(("release", "gate", "news")) for a in out["actions"] if " · " in a), out
+        m = out["metrics"]
+        assert m["released_24h"] == 0 and m["released_1h"] == 0 and m["closed_by_kind_24h"] == 1, m
+        assert not [v for v in out["violations"] if "rh" in v], out["violations"]
+        rows = json.loads(h.line("agents", "--json").stdout)
+        assert any(r["kind"] == "finished" and r["role"] == "probe-result" for r in rows), rows
+        events = next((h.state_home / "claude-booster" / "lean").glob("*/events.jsonl")).read_text(encoding="utf-8")
+        assert not [e for e in map(json.loads, events.splitlines()) if e.get("kind") == "error" or e.get("what") == "agents"], events[-800:]
+    finally:
+        h.close()
+
+
+def test_executor_may_set_the_kind_midway_and_lean_follows(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        h.line("task", "Спецификация выгрузки", "--criterion", "к", "--id", "sp1", "--kind", "Документ")
+        assert h.task("sp1")["work_kind"] == "doc"
+        assert h.line("task", "Т", "--criterion", "к", "--id", "sp2", "--kind", "прочее", check=False).returncode == 2
+        h.post("task", "sp1", {"deferred": "yes"}, h.task("sp1")["version"])  # out of this line's way
+        h.post("task", "mw", {"title": "Сверка данных", "status": "open", "priority": "P1", "criterion": "крит"}, 0)
+        h.set_scenario(executor="ready", candidate="rc1", exec_extra={"work_kind": "check"}, probe={"result": "PASS"})
+        h.tick()
+        h.wait_workers()
+        h.tick()
+        assert len(_run_of(h, "probe-result")) == 1 and not _run_of(h, "probe-ui")
+        h.wait_workers()
+        out = h.tick()
+        assert any(a.startswith("сделано · close_kind mw") for a in out["actions"]) and h.task("mw")["status"] == "done", out
+    finally:
+        h.close()
+
+
+def test_long_result_ids_get_distinct_audit_ids_and_a_second_fail_returns_again(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    cfg.enforce = True
+    r1, r2 = "restore-rehearsal-20261128-1", "restore-rehearsal-20261128-2"
+    a1, a2 = (mod.probe_audit_id("result", "c1", r) for r in (r1, r2))
+    assert a1 != a2 and len(a1) <= 96 and a1.startswith("probe-result-c1-v")
+    assert mod.probe_audit_id("ui", "c1", r1) == "probe-ui-c1-vrestore-rehearsal-202611"  # ui/api ids unchanged
+    assert mod.probe_audit_id("result", "c1", "rcpt1") == "probe-result-c1-vrcpt1"
+    assert len(mod.probe_audit_id("result", "x" * 90, "квитанция №1")) <= 96
+    card = {"id": "c1", "version": 2, "status": "ready", "criterion": "к", "work_kind": "check"}
+    mod.assess({"tasks": [dict(card, version=1, status="in_progress")], "entries": []}, cfg, state)
+    for n, (rid, aid) in enumerate(((r1, a1), (r2, a2))):
+        fail = [{"id": aid, "kind": "audit", "task_id": "c1", "candidate": rid, "verdict": "FAIL", "probe": "result"}]
+        a = mod.assess({"tasks": [dict(card, candidate=rid, version=3 + n)], "entries": fail}, cfg, state)
+        ret = [x for x in a.actions if x["type"] == "return"]
+        assert len(ret) == 1 and ret[0]["audit_id"] == aid, (n, a.actions)
+        state.data["returns"][ret[0]["key"]] = "x"
+        state.data["dispatched"].setdefault("c1", {"returns": 0})["returns"] = n + 1
+
+
+def test_user_visible_card_marked_by_kind_is_held_not_closed(tmp_path):
+    # D1: a card with news_title marked check/doc/ops is a contradiction: never closed by kind, the owner decides.
+    mod, cfg, state = _offline(tmp_path, extra_toml=NEWS_IN_RELEASE)
+    cfg.enforce = True
+    card = {"id": "s1", "version": 2, "status": "ready", "candidate": "abc123", "criterion": "кнопка экспорта видна",
+            "work_kind": "check", "news_title": "Новая кнопка экспорта"}
+    mod.assess({"tasks": [dict(card, version=1, status="in_progress", work_kind="")], "entries": []}, cfg, state)
+    a = mod.assess({"tasks": [card], "entries": _result_audit("s1", "abc123")}, cfg, state)
+    mine = [x for x in a.actions if x.get("task_id") == "s1"]
+    assert [x["type"] for x in mine] == ["probe_blocked"] and "news_title" in mine[0]["blocker"], mine
+    assert any(v.startswith("s1: вид работы «проверка», но у карточки news_title") for v in a.violations), a.violations
+    state.data["returns"][mine[0]["key"]] = "x"
+    a = mod.assess({"tasks": [card], "entries": _result_audit("s1", "abc123")}, cfg, state)
+    assert not [x for x in a.actions if x.get("task_id") == "s1"]  # held once, not a loop
+    # Closed as done anyway: reported.
+    done = dict(card, status="done", version=3, updated_at=mod.iso())
+    a = mod.assess({"tasks": [done], "entries": _result_audit("s1", "abc123")}, cfg, state)
+    assert any(v.startswith("s1: вид работы «проверка», а у карточки news_title") for v in a.violations), a.violations
+
+
+def test_news_card_ignores_the_kind_field(tmp_path):
+    # D1: a catch-up news card (news_for) is always a change: no result probe, no close by kind.
+    mod, cfg, state = _offline(tmp_path, extra_toml=NEWS_IN_RELEASE)
+    cfg.enforce = True
+    nc = {"id": "news-o1", "version": 2, "status": "ready", "candidate": "t1", "criterion": "к", "news_for": "o1", "work_kind": "doc"}
+    assert not mod.result_kind(cfg, nc) and mod.required_for(cfg, nc) == list(cfg.probes["required"])
+    orig = {"id": "o1", "version": 3, "status": "released", "released_at": mod.iso(), "candidate": "v9", "criterion": "к"}
+    a = mod.assess({"tasks": [orig, nc], "entries": _probe_audits("o1", "v9") + _result_audit("news-o1", "t1")}, cfg, state)
+    assert not [x for x in a.actions if x["type"] == "close_kind"], a.actions
+    assert not [x for x in a.actions if x.get("probe") == "result"], a.actions
+
+
+def test_switching_to_a_result_kind_after_product_probes_is_held(tmp_path):
+    # D2: UI/API FAIL on version abc, card back in ready on abc as a check: no result probe, no close — owner decides.
+    mod, cfg, state = _offline(tmp_path)
+    cfg.enforce = True
+    c = {"id": "f1", "version": 2, "status": "ready", "candidate": "abc", "criterion": "к"}
+    ents = _probe_audits("f1", "abc", "FAIL")
+    mod.assess({"tasks": [dict(c, version=1, status="in_progress")], "entries": []}, cfg, state)
+    a = mod.assess({"tasks": [c], "entries": ents}, cfg, state)
+    for r in [x for x in a.actions if x["type"] == "return"]:
+        state.data["returns"][r["key"]] = "x"
+    c2 = dict(c, version=4, work_kind="check")
+    for want, entries in ((["probe_blocked"], ents), ([], ents + _result_audit("f1", "abc"))):
+        a = mod.assess({"tasks": [c2], "entries": entries}, cfg, state)
+        mine = [x for x in a.actions if x.get("task_id") == "f1"]
+        assert [x["type"] for x in mine] == want, mine
+        assert not [x for x in mine if x["type"] in {"close_kind", "probe"}], mine
+        assert any("уже были пробы продукта" in v for v in a.violations if v.startswith("f1:")), a.violations
+        for x in mine:
+            state.data["returns"][x["key"]] = "x"
+    # PASS product probes on the same version, then a switch to doc: still not a way around the release.
+    st2 = mod.State(tmp_path / "s2")
+    c3 = {"id": "f2", "version": 2, "status": "ready", "candidate": "v1", "criterion": "к", "work_kind": "doc"}
+    a = mod.assess({"tasks": [c3], "entries": _probe_audits("f2", "v1") + _result_audit("f2", "v1")}, cfg, st2)
+    assert [x["type"] for x in a.actions if x.get("task_id") == "f2"] == ["probe_blocked"], a.actions
+    # A new result id after the rework: the result route as usual.
+    a = mod.assess({"tasks": [dict(c2, candidate="rcpt2", version=5)], "entries": ents}, cfg, state)
+    assert [(x["type"], x.get("probe")) for x in a.actions if x.get("task_id") == "f1"] == [("probe", "result")], a.actions
+
+
+def test_fresh_fail_on_a_result_kind_card_only_returns(tmp_path):
+    # D2 (related): a card going back to work this tick gets no probe and no hold in the same tick.
+    mod, cfg, state = _offline(tmp_path)
+    cfg.enforce = True
+    c = {"id": "f3", "version": 2, "status": "ready", "candidate": "abc", "criterion": "к", "work_kind": "check"}
+    mod.assess({"tasks": [dict(c, version=1, status="in_progress")], "entries": []}, cfg, state)
+    a = mod.assess({"tasks": [c], "entries": _probe_audits("f3", "abc", "FAIL")}, cfg, state)
+    assert {x["type"] for x in a.actions if x.get("task_id") == "f3"} == {"return"}, a.actions
+
+
+def test_result_probe_brief_fails_a_hidden_change(tmp_path):
+    # D3: the independent check verifies the work is not a change; the executor follows such a FAIL back to change.
+    mod, cfg, state = _offline(tmp_path)
+    t = {"id": "c1", "version": 2, "status": "ready", "title": "Сверка", "criterion": "к", "work_kind": "ops"}
+    brief = mod.brief_probe(cfg, t, "result", "r1", "probe-result-c1-vr1", "lean-probe")
+    assert "1a. Сначала проверь, что это действительно не изменение" in brief and "«это изменение (work_kind=change)»" in brief
+    assert "news_title" in brief and "git diff" in brief
+    ex = mod.brief_executor(cfg, dict(t, status="in_progress"), "lean-executor")
+    assert "FAIL «это изменение» — поставь work_kind = change" in ex

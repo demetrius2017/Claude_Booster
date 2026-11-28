@@ -92,6 +92,7 @@ header.top h1 span { color: var(--muted); font-weight: 400; }
 .tok text.sub { font-size: 11px; fill: var(--muted); }
 .tok text.sub.bad { fill: #FF8197; }
 .tok .pri { font: 600 10px var(--display); fill: var(--muted); }
+.tok .kindmark { font: 600 9px var(--display); fill: #FFB547; letter-spacing: .04em; }
 .tok rect.body { fill: var(--capsule); stroke: var(--capsule-line); stroke-width: 1; }
 .tok.proposed rect.body { stroke-dasharray: 4 3; }
 .tok.releasing rect.body { stroke: var(--flow); filter: url(#glow-soft); }
@@ -262,7 +263,8 @@ const BAND_COLORS = { site: "#5CE1FF", release: "#46BEDF", check: "#3796BC", wor
 const OUTCOME_COLORS = { ok: "#3BE39A", warn: "#FFB547", fail: "#FF4D6A", run: "#5CE1FF", unknown: "#5A6288" };
 const OUTCOME_LABEL = { ok: "успешно", warn: "с замечанием", fail: "снят", run: "работает", unknown: "нет данных" };
 const LEVEL_WORD = { green: "активен", yellow: "тихо", red: "молчит", waiting: "ждёт человека", dead: "не найден", nodata: "нет данных" };
-const STATION_WORD = { queue: "очередь", work: "работа", check: "проверка", release: "выпуск", site: "на сайте", people: "у людей" };
+const STATION_WORD = { queue: "очередь", work: "работа", check: "проверка", release: "выпуск", site: "на сайте", done: "готово", people: "у людей" };
+const KIND_SHORT = { check: "ПРОВ", doc: "ДОК", ops: "ОПЕР" };   // kind of work: not going to the release
 const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 const POLL_MS = 5000;
 const VERTICAL_BELOW = 960;   // below this the line runs top-down at 1:1 scale
@@ -363,8 +365,10 @@ function lineLayout(width, stations, siding) {
   const ids = stations.map(s => s.id);
   const thOf = id => (id === "check" ? 42 : 26);
   if (!vertical) {
-    const W = 1200, trackY = 300, gap = 6, tw = 210;
-    const xs = { queue: 118, work: 362, check: 606, release: 850, site: 1088 };
+    const six = ids.includes("done");   // «Готово» after «На сайте»: check / doc / ops cards finish there
+    const W = 1200, trackY = 300, gap = 6, tw = six ? 176 : 210;
+    const xs = six ? { queue: 100, work: 300, check: 500, release: 700, site: 900, done: 1100 }
+                   : { queue: 118, work: 362, check: 606, release: 850, site: 1088 };
     const pos = {};
     const mainAgents = ids.some(id => agentsAt(id).length);
     for (const id of ids) {
@@ -390,7 +394,7 @@ function lineLayout(width, stations, siding) {
       more: () => ({ x: tokX0 + visibleSide * step, y: sy - 11 }),
       agent: (i) => ({ x: agentX0 + 40 + i * 92, y: sy }),
     };
-    return { vertical, W, H: sy + (nPeople ? 86 : 30), trackY, xs, pos, gap, sidingY: sy };
+    return { vertical, W, H: sy + (nPeople ? 86 : 30), trackY, xs, pos, gap, sidingY: sy, laneDx: six ? 94 : 132 };
   }
   // Vertical: the track runs down the left edge; stations are blocks below each other.
   const W = Math.max(300, Math.round(width)), gap = 6, visible = 3, tw = W - 96;
@@ -463,8 +467,8 @@ function buildStatic() {
       el("path", { class: "rail", d: `M${x0},${y - 4} L${a},${y - 4} C${a + 40},${y - 4} ${a + 50},${y - d} ${a + 90},${y - d} L${b - 90},${y - d} C${b - 50},${y - d} ${b - 40},${y - 4} ${b},${y - 4} L${x1},${y - 4}` }, rails);
       el("path", { class: "rail", d: `M${x0},${y + 4} L${a},${y + 4} C${a + 40},${y + 4} ${a + 50},${y + d} ${a + 90},${y + d} L${b - 90},${y + d} C${b - 50},${y + d} ${b - 40},${y + 4} ${b},${y + 4} L${x1},${y + 4}` }, rails);
       // Lane names sit right of the cards (the bottom card covers the upper rail at the station).
-      txt("text", { x: cx + 132, y: y - 12, "text-anchor": "start", class: "lane-label" }, lanes[0].toUpperCase(), stat);
-      txt("text", { x: cx + 132, y: y + 22, "text-anchor": "start", class: "lane-label" }, lanes[1].toUpperCase(), stat);
+      txt("text", { x: cx + (L.laneDx || 132), y: y - 12, "text-anchor": "start", class: "lane-label" }, lanes[0].toUpperCase(), stat);
+      txt("text", { x: cx + (L.laneDx || 132), y: y + 22, "text-anchor": "start", class: "lane-label" }, lanes[1].toUpperCase(), stat);
     } else {
       el("path", { class: "rail", d: `M${x0},${y - 4} L${x1},${y - 4}` }, rails);
       el("path", { class: "rail", d: `M${x0},${y + 4} L${x1},${y + 4}` }, rails);
@@ -577,6 +581,7 @@ function renderLabels() {
 function shortLanes(t) {
   const ks = Object.keys(t.lanes || {});
   if (!ks.length) return "";
+  if (ks.length === 1 && ks[0] === "result") return "пробы: проверка результата " + (LANE_WORD[t.lanes.result] || t.lanes.result);
   return "пробы: " + ks.map(k => `${k.toUpperCase()} ${LANE_WORD[t.lanes[k]] || t.lanes[k]}`).join(", ");
 }
 
@@ -585,12 +590,15 @@ function tokenRows(t) {
     ["", t.title],
     ["Карточка", `${t.id}${t.priority ? ", " + t.priority : ""}`],
     ["Станция", STATION_WORD[t.station] || t.station],
+    ["Вид работы", t.kind_label ? `${t.kind_label} — без выпуска, одна проверка результата` : ""],
     ["Стоит", t.blocked || "", true],
     ["Критерий", clipText(t.criterion, 260)],
     ["Версия", t.candidate],
     ["Пробы", t.blocked ? "не начаты" : shortLanes(t).replace(/^пробы: /, "")],
     ["На станции", t.age_minutes !== null && t.age_minutes !== undefined ? `${fmtMin(t.age_minutes)} (с ${hm(t.since)})` : ""],
     ["Выпущено", t.released_at ? hm(t.released_at) : ""],
+    ["Закрыто", t.closed_at ? hm(t.closed_at) : ""],
+    ["Без выпуска", t.skip || ""],
     ["Новость", t.station === "site" ? (t.news ? "есть" : "нет — новость о выпуске не опубликована") : ""],
     ["Последнее", clipText(t.message, 220) + (t.message_age ? ` — ${t.message_age}` : "")],
     ["", t.proposed ? "Предложена планировщиком, ждёт паузы владельца" : ""],
@@ -605,7 +613,10 @@ function tokenNode(t, w, th) {
   const right = hasLanes ? 14 + 12 * Object.keys(t.lanes).length : 12;
   const baseY = two ? 17 : th / 2 + 4;
   const pri = t.priority ? txt("text", { class: "pri", x: 12, y: baseY }, t.priority, g) : null;
-  const tx = pri ? 36 : 14;
+  let tx = pri ? 36 : 14;
+  const mark = KIND_SHORT[t.kind] || "";
+  if (mark) { txt("text", { class: "kindmark", x: tx, y: baseY }, mark, g); tx += 8 + mark.length * 6.4; }
+  g._kind = t.kind || "";
   const chars = Math.max(6, Math.floor((w - tx - right) / 6.6));
   g._name = txt("text", { x: tx, y: baseY, class: "name" }, clipText(t.title, chars), g);
   g._sub = two ? txt("text", { x: 14, y: 33, class: "sub" }, "", g) : null;
@@ -674,7 +685,7 @@ function renderTokens() {
       seen.add(t.id);
       const to = p.slot(i);
       let g = tokenNodes.get(t.id);
-      const fresh = !g || g._w !== p.tokenW || g._th !== p.th;
+      const fresh = !g || g._w !== p.tokenW || g._th !== p.th || g._kind !== (t.kind || "");
       if (fresh) {
         if (g) g.remove();
         g = tokenNode(t, p.tokenW, p.th);

@@ -21,7 +21,11 @@ inside the released version and the probes check it; ``after_release`` — a new
 by the release run or ``news.publish_cmd`` with retries and an andon; ``draft`` — the legacy draft file only). A
 card released through the line without news gets a violation and one catch-up card ``news-<id>``. Executors start
 from the production version (``[release] base_cmd``, else the newest released card); a release run whose candidate
-lacks it rebuilds on top and returns the card for probes (bounded per base) instead of holding. Each executor
+lacks it rebuilds on top and returns the card for probes (bounded per base) instead of holding. The kind of work is
+decided up front (card field ``board.kind_field``, default ``work_kind``): ``change`` (absent = change) takes the route
+above; ``check`` / ``doc`` / ``ops`` (Russian aliases проверка / документ / операция) go work → one independent
+verification of the result (probe ``result``, audit ``probe-result-<id>-v<result id>``) → done, never released, no
+news, not in the pace (metric ``closed_by_kind_24h``); a FAIL returns them like any probe. Each executor
 starts with a small brief generated from the card, so no long-lived context
 accumulates.
 
@@ -51,8 +55,8 @@ CLI
     lean.py status [--json]             board address, slots, runs, violations, asks, agent health
     lean.py agents [--json]             agent health table: indicator, last activity, last message
     lean.py run    [--once]             technologist loop in the foreground (used by the LaunchAgent)
-    lean.py task   TITLE --criterion TEXT [--id ID] [--priority P1] [--due ISO]
-    lean.py brief  TASK_ID [--role executor|ui|api|news|release]   print the brief that would be sent
+    lean.py task   TITLE --criterion TEXT [--id ID] [--priority P1] [--due ISO] [--kind change|check|doc|ops]
+    lean.py brief  TASK_ID [--role executor|ui|api|result|news|release]   print the brief that would be sent
     lean.py doctor                      check board, codex, accounts, config
     lean.py news-backfill --since ISO   catch-up news cards for cards released since ISO without news
 
@@ -343,6 +347,14 @@ def load_config(path: Path) -> Config:
     fields = cfg_raw["board"].get("criterion_fields", ["criterion"])
     cfg_raw["board"]["criterion_fields"] = list(fields) if isinstance(fields, list) else [str(fields)]
     cfg_raw["board"]["executor_aliases"] = [x.strip() for x in aliases]
+    kind_name = board.get("kind_field", KIND_FIELD_DEFAULT)
+    if not isinstance(kind_name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", kind_name.strip()):
+        raise LeanError(f"board.kind_field должен быть именем поля карточки (латиница, цифры, _), сейчас {kind_name!r}", 2)
+    kind_name = kind_name.strip()
+    if kind_name in KIND_FIELD_RESERVED or kind_name in cfg_raw["board"]["criterion_fields"]:
+        raise LeanError(f"board.kind_field = «{kind_name}» совпадает со служебным полем карточки; выберите другое имя "
+                        f"(по умолчанию {KIND_FIELD_DEFAULT})", 2)
+    cfg_raw["board"]["kind_field"] = kind_name
     cfg_raw["people"] = load_people(raw.get("people"))
     dash = raw.get("dash") or {}
     if not isinstance(dash, dict) or set(dash) - {"port"}:
@@ -927,7 +939,7 @@ def probes_index(entries: list) -> dict:
         kind = aid.split("-", 2)[1]
         tid = a.get("task_id") or ""
         cand = str(a.get("candidate") or "").strip()
-        if kind in {"ui", "api"} and tid:
+        if kind in PROBE_KINDS and tid:
             out.setdefault(tid, {}).setdefault(cand, {})[kind] = a
     return out
 
@@ -1100,6 +1112,87 @@ def release_skipped(t: dict) -> bool:
         and not any(str(t.get(k) or "").strip() for k in ("released_at", *RELEASE_PROOF_FIELDS))
 
 
+# ───────────────────────────── kinds of work ─────────────────────────
+# A card's kind decides its route up front. change (the default when the field is absent): work → probes → release →
+# news. check (verification, rehearsal, measurement), doc (document, research, spec), ops (an operation on
+# infrastructure or data done by the project's procedure): work → one independent verification of the result
+# (probe "result") → done with result + evidence; never released, no news, not a release in the pace.
+KIND_FIELD_DEFAULT = "work_kind"
+KIND_FIELD_RESERVED = {"id", "title", "status", "priority", "version", "candidate", "result", "evidence", "next", "blocker",
+                       "blocker_owner", "owner", "due", "lead", "actor", "updated_at", "release_skip", "kind"}
+WORK_KINDS = ("change", "check", "doc", "ops")
+WORK_KIND_ALIASES = {"change": "change", "изменение": "change", "check": "check", "проверка": "check",
+                     "doc": "doc", "документ": "doc", "ops": "ops", "операция": "ops"}
+WORK_KIND_LABEL = {"change": "изменение", "check": "проверка", "doc": "документ", "ops": "операция"}
+RESULT_PROBE = "result"
+PROBE_KINDS = ("ui", "api", RESULT_PROBE)
+
+
+def kind_field(cfg: Config) -> str:
+    return str((cfg.raw.get("board") or {}).get("kind_field") or KIND_FIELD_DEFAULT)
+
+
+def work_kind_raw(cfg: Config, t: dict) -> tuple[str, str]:
+    """(normalised kind, unknown raw value). Absent / empty = "change"; an unknown value is "change" too (no guessing),
+    returned as the second item so the line can report it. Never raises."""
+    value = t.get(kind_field(cfg)) if isinstance(t, dict) else None
+    text = collapse(value).strip().casefold() if value not in (None, "", []) else ""
+    if not text:
+        return "change", ""
+    kind = WORK_KIND_ALIASES.get(text)
+    return (kind, "") if kind else ("change", clip(collapse(value), 40))
+
+
+def work_kind(cfg: Config, t: dict) -> str:
+    return work_kind_raw(cfg, t)[0]
+
+
+def result_kind(cfg: Config, t: dict) -> bool:
+    """A check / doc / ops card: closed by one independent verification of its result, never released. A news card
+    (news_for) always delivers news to users, so it is a change whatever its kind field says."""
+    return isinstance(t, dict) and work_kind(cfg, t) != "change" and not str(t.get("news_for") or "").strip()
+
+
+def kind_conflict(t: dict, have: dict) -> str:
+    """Why a check / doc / ops card on this result id cannot be closed by its kind ("" = no conflict): it declares a
+    user-visible change (news_title), or the UI/API product probes already ran on this same version (it went the
+    change route: switching the kind after them would bypass their FAIL or the release)."""
+    reasons = []
+    if str(t.get("news_title") or "").strip():
+        reasons.append("у карточки news_title — это изменение для пользователей")
+    product = sorted(k for k in (have or {}) if k != RESULT_PROBE)
+    if product:
+        verdicts = ", ".join(f"{k} {str((have[k] or {}).get('verdict') or '?')}" for k in product)
+        reasons.append(f"на этой версии уже были пробы продукта ({verdicts})")
+    return "; ".join(reasons)
+
+
+def required_for(cfg: Config, t: dict) -> list:
+    """Probes that confirm a card: ["result"] for check/doc/ops, probes.required for a change."""
+    return [RESULT_PROBE] if result_kind(cfg, t) else list(cfg.probes.get("required") or [])
+
+
+def closed_by_kind(cfg: Config, t: dict) -> bool:
+    """A check/doc/ops card closed as done (its result verified): not a release anywhere. A card carrying a release
+    proof was really released and stays a release."""
+    return isinstance(t, dict) and t.get("status") == "done" and result_kind(cfg, t) \
+        and not any(str(t.get(k) or "").strip() for k in ("released_at", *RELEASE_PROOF_FIELDS))
+
+
+KIND_HINT_WORDS = (("check", r"репетиц|проверк|замер|измер|сверк|verify|rehears|measure"),
+                   ("doc", r"документ|исследован|спецификац|отч[её]т|описан|research|spec\b|\bdoc"),
+                   ("ops", r"восстановл|резервн|бэкап|backup|restore|операци|переключ|ротаци|миграци\w* данн"))
+
+
+def suggest_kind(t: dict) -> str:
+    """A hint only (never routing): the kind a card closed as "nothing to ship" most likely had, from its words."""
+    text = " ".join(collapse(t.get(k)) for k in ("release_skip", "title", "criterion", "result")).casefold()
+    for kind, pattern in KIND_HINT_WORDS:
+        if re.search(pattern, text):
+            return kind
+    return ""
+
+
 def news_catchup_fields(cfg: Config, t: dict) -> dict:
     """Fields of the catch-up card for released card ``t`` (news_catchup): an ordinary open P1 card the line works,
     probes and releases; news_for links it to ``t`` (no catch-up of its own, its news is copied back)."""
@@ -1153,7 +1246,7 @@ def production_base(cfg: Config, tasks: list, state: State | None = None, bad: s
     best: tuple | None = None
     for t in tasks:
         if not isinstance(t, dict) or t.get("status") not in {"released", "done"} or t.get("id") in fake or t.get("id") in (bad or set()) \
-                or news_text_card(cfg, t) or release_skipped(t):
+                or news_text_card(cfg, t) or release_skipped(t) or result_kind(cfg, t):
             continue
         at = parse_ts(str(t.get("released_at") or "").strip())
         if at is None or at > now_ + timedelta(minutes=5):
@@ -1366,6 +1459,11 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         violations.append(f"В работе {len(in_progress)} карточек при лимите {lim_ip}: " + ", ".join(t["id"] for t in in_progress))
     if len(ready) > lim_ready:
         violations.append(f"Ждут проверки {len(ready)} карточек при лимите {lim_ready}: " + ", ".join(t["id"] for t in ready))
+    for t in tasks:
+        unknown_kind = work_kind_raw(cfg, t)[1] if t.get("status") in OPEN_STATUSES else ""
+        if unknown_kind:
+            violations.append(f"{t['id']}: неизвестный вид работы «{unknown_kind}» в поле {kind_field(cfg)} — веду как изменение; "
+                              "допустимо: change, check, doc, ops (изменение, проверка, документ, операция)")
 
     # Holds: park those naming neither a human nor a date; collect asks for the rest.
     for t in holds_unparked:
@@ -1478,6 +1576,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     news_counts = {"missing": 0, "publishing": 0, "skips": 0}
     for t in sorted(ready, key=prio_key):
         cand = str(t.get("candidate") or "").strip()
+        by_result = result_kind(cfg, t)  # check / doc / ops: one verification of the result, then done; never released
+        req = required_for(cfg, t)
         bad_cand = "" if cand and not re.search(r"\s", cand) else (
             "без поля candidate (точная версия)" if not cand else f"candidate — проза, а не идентификатор: {cand[:40]}")
         if bad_cand:
@@ -1491,12 +1591,30 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                 violations.append(f"{t['id']}: готово {bad_cand}")
             continue
         have = probes_by_task.get(t["id"], {}).get(cand, {})
+        if by_result:
+            if t["id"] in {x["id"] for x, _ in fails}:
+                continue  # going back to work this tick: no result probe and no close on a card being returned
+            conflict = kind_conflict(t, have)
+            if conflict:
+                # The kind says "no release", the card says otherwise: never closed by kind, the owner decides.
+                owner_wait[t["id"]] = "probes"
+                key = f"kind-conflict:{t['id']}:{cand}"
+                label = WORK_KIND_LABEL[work_kind(cfg, t)]
+                violations.append(f"{t['id']}: вид работы «{label}», но {conflict} — по виду не закрываю, нужен владелец")
+                if key not in state.data["returns"]:
+                    actions.append({"type": "probe_blocked", "task_id": t["id"], "key": key, "candidate": cand,
+                                    "why": f"вид работы «{label}» противоречит карточке: {conflict}",
+                                    "blocker": clip(f"Конвейер: карточка на {cand} помечена {kind_field(cfg)} = \"{work_kind(cfg, t)}\" "
+                                                    f"(не выпускается), но {conflict}. Решить: это изменение — поставить {kind_field(cfg)} = change "
+                                                    "и вести через пробы и выпуск; или подтвердить вид, убрать news_title и дать новый "
+                                                    "идентификатор результата.", 500)})
+                continue
         # No news gate for a card already in production (an executor deployed it: adopt_release keeps the release
         # proof, and the released-without-news gate raises the catch-up) or already all-PASS on this version (probed
         # before news became part of done: no probe cycle left to save; the catch-up covers the news).
         news_bypass = bool(release_proof(t, now_, seen.get(t["id"], {}).get("release_mark"))) \
             or bool(required and all(have.get(k, {}).get("verdict") == "PASS" for k in required))
-        if not news_on(cfg) or news_declared(t) or t["id"] in releasing or news_bypass:
+        if not news_on(cfg) or by_result or news_declared(t) or t["id"] in releasing or news_bypass:
             pass
         elif cfg.enforced("probe") and not cfg.enforced("news"):  # observe mode stays a report of fix_news
             violations.append(f"{t['id']}: готово без новости (нет news_title и news_skip) — [enforce] news выключен, пробы идут")
@@ -1517,7 +1635,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                                     "blocker": "Конвейер: карточка повторно готова без новости (нет news_title и news_skip). "
                                                "Решить: какая новость нужна этому изменению или почему она не нужна."})
             continue
-        if precheck_missing(cfg, t, cand) and not (news_bypass or t["id"] in releasing or news_text_card(cfg, t)):
+        if precheck_missing(cfg, t, cand) and not (by_result or news_bypass or t["id"] in releasing or news_text_card(cfg, t)):
             if cfg.enforced("probe") and not cfg.enforced("return"):  # observe the return: a report, the probes run
                 violations.append(f"{t['id']}: готово без допуска выпуска на {cand} (precheck_candidate) — [enforce] return выключен, пробы идут")
             else:
@@ -1539,10 +1657,10 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                                                         f"(проверка допуска проекта: {cfg.release['precheck_cmd']}; поле precheck_candidate "
                                                         "не равно candidate). Решить: что мешает допуску и меняется ли процедура выпуска.", 500)})
                 continue
-        pending = [k for k in required if k not in have]
+        pending = [k for k in req if k not in have]
         running = [r for r in running_probes if r.get("task_id") == t["id"] and r.get("candidate") == cand]
         attempted = state.data["probes"].get(f"{t['id']}:{cand}", [])
-        if any(have.get(k, {}).get("verdict") == "FAIL" for k in required) and f"{t['id']}:{have[next(k for k in required if have.get(k, {}).get('verdict') == 'FAIL')]['id']}" in state.data["returns"]:
+        if any(have.get(k, {}).get("verdict") == "FAIL" for k in req) and f"{t['id']}:{have[next(k for k in req if have.get(k, {}).get('verdict') == 'FAIL')]['id']}" in state.data["returns"]:
             key = f"same-candidate:{t['id']}:{cand}"
             owner_wait[t["id"]] = "probes"
             if key not in state.data["returns"]:
@@ -1557,7 +1675,18 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                 continue
             probe_budget -= 1
             actions.append({"type": "probe", "task_id": t["id"], "candidate": cand, "probe": k,
-                            "why": f"карточка готова на {cand}, проба {k} не проводилась"})
+                            "why": (f"{WORK_KIND_LABEL[work_kind(cfg, t)]}: результат {cand} готов, независимая проверка результата не проводилась"
+                                    if by_result else f"карточка готова на {cand}, проба {k} не проводилась")})
+        if by_result:
+            # check / doc / ops: the verified result closes the card (done + result + evidence); no release, no news,
+            # no release slot, not «на сайте». A FAIL returns it to work above, like any probe FAIL.
+            if all(have.get(k, {}).get("verdict") == "PASS" for k in req):
+                audit = have[RESULT_PROBE]
+                actions.append({"type": "close_kind", "task_id": t["id"], "candidate": cand, "kind": work_kind(cfg, t),
+                                "audit_id": str(audit.get("id") or ""),
+                                "why": f"{WORK_KIND_LABEL[work_kind(cfg, t)]}: независимая проверка результата {cand} PASS — "
+                                       "закрываю как готово, выпуск не нужен"})
+            continue
         if required and all(have.get(k, {}).get("verdict") == "PASS" for k in required):
             # Released-awaiting: remembered per task:candidate; release_ok is an action only when first observed.
             key = f"{t['id']}:{cand}"
@@ -1747,6 +1876,24 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         if t["status"] == "released" and t["id"] in fake_released:
             violations.append(f"{t['id']}: released поставлен агентом решений без выпуска — новость и темп не считаю, нужен владелец")
             continue
+        if result_kind(cfg, t) and not any(str(t.get(k) or "").strip() for k in ("released_at", *RELEASE_PROOF_FIELDS)):
+            # check / doc / ops: never a release — no release gate, no news. Closed without a PASS of the independent
+            # verification of its result (on its result id) is reported, never reopened.
+            label = WORK_KIND_LABEL[work_kind(cfg, t)]
+            closed_here = seen.get(t["id"], {}).get("prev_status") in OPEN_STATUSES or t["id"] in state.data["dispatched"]
+            cand_s = str(t.get("candidate") or "").strip()
+            verdict = str(probes_by_task.get(t["id"], {}).get(cand_s, {}).get(RESULT_PROBE, {}).get("verdict") or "") if cand_s else ""
+            if str(t.get("news_title") or "").strip():
+                violations.append(f"{t['id']}: вид работы «{label}», а у карточки news_title — изменение для пользователей "
+                                  f"так не закрывают: выпустить ({kind_field(cfg)} = change) или hold, нужен владелец")
+            if t["status"] == "released":
+                violations.append(f"{t['id']}: вид работы «{label}» не выпускают, а карточка в released — закройте её как done "
+                                  f"(или смените {kind_field(cfg)} на change, если изменение действительно выпущено)")
+            elif closed_here and verdict != "PASS":
+                violations.append(f"{t['id']}: {label} закрыта без PASS независимой проверки результата"
+                                  + (f" на {cand_s}" if cand_s else " (нет candidate — идентификатора результата)")
+                                  + " — итог не считаю проверенным, статус не меняю, нужен владелец")
+            continue
         if release_skipped(t):
             # Closed without a release (nothing to ship): production did not change, so no probe gate and no news.
             # A closing with no receipt at all (no PASS probes, no result, no evidence) is not checkable: reported, never
@@ -1764,9 +1911,9 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             if cand_s and unproven:
                 # A card with a version in the line closes without a release only after its probes passed on it (the
                 # release agent's skip); otherwise a FAIL or an unchecked version would be buried as a success.
-                fails = [k for k in unproven if have.get(k, {}).get("verdict") == "FAIL"]
+                failed_now = [k for k in unproven if have.get(k, {}).get("verdict") == "FAIL"]
                 violations.append(f"{t['id']}: закрыто без выпуска на версии {cand_s} без PASS проб ({', '.join(unproven)})"
-                                  + (f", FAIL: {', '.join(fails)}" if fails else "")
+                                  + (f", FAIL: {', '.join(failed_now)}" if failed_now else "")
                                   + " — проверку не считаю успехом, статус не меняю, нужен владелец")
             elif failed:
                 violations.append(f"{t['id']}: закрыто без выпуска после FAIL проб ({', '.join(failed)}) — "
@@ -1777,6 +1924,15 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             elif closed_here and not probed and not has_evidence and not str(t.get("result") or "").strip():
                 violations.append(f"{t['id']}: закрыто без выпуска («{clip(t.get('release_skip'), 80)}»), но без result и evidence — "
                                   "проверьте, что выпускать действительно нечего")
+            closed_at = parse_ts(t.get("updated_at"))
+            if closed_here and closed_at is not None and now_ - closed_at <= timedelta(hours=24):
+                # The kind of work was not decided up front: the card went the change route (probes, release slot) only
+                # to find nothing to ship. A hint for the next card like it, never a re-route of this one.
+                hint = suggest_kind(t)
+                violations.append(f"Подсказка по виду работы: {t['id']} шла как изменение и закрыта «нечего выпускать» — "
+                                  + (f"похоже на {kind_field(cfg)} = \"{hint}\" ({WORK_KIND_LABEL[hint]})" if hint
+                                     else f"для такой работы ставьте {kind_field(cfg)} = check, doc или ops")
+                                  + " при постановке: тогда одна проверка результата и готово, без проб продукта и выпуска")
             continue
         cand = str(t.get("candidate") or "").strip()
         # A card a release train shipped is judged on the version it shipped (release_candidate): PASS of every required
@@ -1842,9 +1998,10 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             continue
         have = probes_by_task.get(t["id"], {}).get(cand, {})
         attempted = set(state.data["probes"].get(f"{t['id']}:{cand}", []))
-        if required and attempted >= set(required) and not all(have.get(k, {}).get("verdict") == "PASS" for k in required) \
-                and not any(have.get(k, {}).get("verdict") == "FAIL" for k in required):
-            unverified = [k for k in required if have.get(k, {}).get("verdict") != "PASS"]
+        req = required_for(cfg, t)
+        if req and attempted >= set(req) and not all(have.get(k, {}).get("verdict") == "PASS" for k in req) \
+                and not any(have.get(k, {}).get("verdict") == "FAIL" for k in req):
+            unverified = [k for k in req if have.get(k, {}).get("verdict") != "PASS"]
             key = f"probe-blocked:{t['id']}:{cand}"
             owner_wait[t["id"]] = "probes"
             if key not in state.data["returns"]:
@@ -1989,12 +2146,22 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     # technologist saw the card become released (an observed transition) — never updated_at, which a later news write moves.
     released_24h = released_7d = released_unparsed = released_1h = 0
     closed_no_release: list = []
+    closed_by_kind_ids: list = []
+    closed_by_kind_by: dict = {}
     for t in tasks:
         if t["status"] not in {"released", "done"} or (t["status"] == "released" and t["id"] in fake_released):
             continue
         raw_at = str(t.get("released_at") or "").strip()
         if news_text_card(cfg, t) or (not raw_at and str(t.get("news_for") or "").strip()):
             continue  # a catch-up news text (no code shipped): not a release in throughput or pace
+        if result_kind(cfg, t) and not any(str(t.get(k) or "").strip() for k in ("released_at", *RELEASE_PROOF_FIELDS)):
+            # check / doc / ops: done by its verified result, never a release in throughput, pace or «на сайте»
+            closed_at = parse_ts(t.get("updated_at"))
+            if t["status"] == "done" and closed_at is not None and now_ - closed_at <= timedelta(hours=24):
+                closed_by_kind_ids.append(t["id"])
+                kind_n = work_kind(cfg, t)
+                closed_by_kind_by[kind_n] = closed_by_kind_by.get(kind_n, 0) + 1
+            continue
         if release_skipped(t):  # closed without a release: shown apart, never a release in throughput or pace
             closed_at = parse_ts(t.get("updated_at"))
             if closed_at is not None and now_ - closed_at <= timedelta(hours=24):
@@ -2143,6 +2310,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         "planner": planner_why or "запуск",
         "released_1h": released_1h, "target": target, "andon_pace": andon_pace,
         "closed_no_release_24h": len(closed_no_release), "closed_no_release_ids": closed_no_release[:10],
+        "closed_by_kind_24h": len(closed_by_kind_ids), "closed_by_kind_ids": closed_by_kind_ids[:10],
+        "closed_by_kind_24h_by": closed_by_kind_by,
         "owner_asks": owner_asks, "escalated": escalated_n, "decider": decider_why or "запуск",
         "release_mode": release_mode,
         "news_mode": cfg.news.get("mode") if cfg.news.get("enabled") else "выключены",
@@ -2216,9 +2385,9 @@ def decider_gate(cfg: Config, state: State, now_: datetime, decide_ids: list, ac
 
 # ───────────────────────────── briefs ────────────────────────────────
 
-def card_block(t: dict) -> str:
-    keep = ("id", "title", "status", "priority", "workstream", "criterion", "tags", "owner", "due", "candidate", "result",
-            "blocker", "blocker_owner", "hold_resolution", "hold_verdict", "next", "evidence", "version",
+def card_block(t: dict, kind_name: str = KIND_FIELD_DEFAULT) -> str:
+    keep = ("id", "title", "status", "priority", "workstream", "criterion", kind_name, "tags", "owner", "due", "candidate",
+            "result", "blocker", "blocker_owner", "hold_resolution", "hold_verdict", "next", "evidence", "version",
             "base", "precheck_candidate", "news_title", "news_path", "news_text", "news_skip", "news_for")
     slim = {}
     for k in keep:
@@ -2303,12 +2472,60 @@ def news_step(cfg: Config, t: dict) -> str:
 """
 
 
+KIND_WORK_STEP = {
+    "check": "Проведи проверку, репетицию или замер на артефакте из критерия (копия, стенд, выгрузка), не меняя продукт. "
+             "Сохрани квитанцию: команда, вывод, код выхода, итог против критерия.",
+    "doc": "Напиши документ, исследование или спецификацию в репозитории проекта (или outputs/lean/{id}/) по стандарту "
+           "проекта; каждое утверждение — со ссылкой на источник (файл, строка, квитанция). Закоммить документ.",
+    "ops": "Выполни операцию строго по процедуре проекта (runbook, README, AGENTS.md): только её шаги, только в пределах "
+           "постоянных решений владельца. Запиши квитанцию в outputs/lean/{id}/receipt.*: процедура, команды, вывод, код "
+           "выхода, что изменилось, как откатить. Нет процедуры или шаг вне разрешений — hold владельцу, не импровизируй.",
+}
+
+
+def kind_route_line(cfg: Config) -> str:
+    """One line every card-writing brief shares: the kinds of work and their routes."""
+    f = kind_field(cfg)
+    return (f"Вид работы — поле {f}: change (изменение, по умолчанию) — работа, пробы UI/API, выпуск, новость; check "
+            "(проверка, репетиция, замер), doc (документ, исследование, спецификация), ops (операция над инфраструктурой "
+            "или данными по процедуре проекта) — работа и одна независимая проверка результата, затем готово; без выпуска и "
+            "новости.")
+
+
+def executor_steps(cfg: Config, t: dict) -> str:
+    """The executor's "Что сделать" for the card's kind: the change route (code → probes → release) or the result
+    route of check / doc / ops (result → one verification → done)."""
+    tid, f = t["id"], kind_field(cfg)
+    kind = work_kind(cfg, t)
+    if kind != "change":
+        label = WORK_KIND_LABEL[kind]
+        return f"""## Вид работы: {label} ({f} = "{kind}")
+Маршрут: результат → одна независимая проверка результата → готово. Выпуска, проб UI/API и новости нет; конвейер закроет карточку сам после PASS проверки.
+
+## Что сделать
+1. Прочитай критерий карточки и её доказательства (только их). Сформулируй в одном абзаце, какой результат нужен и как его проверить на конкретном артефакте.
+2. {KIND_WORK_STEP[kind].format(id=tid)} Квитанции — в outputs/lean/{tid}/.
+3. candidate — один идентификатор результата без пробелов: коммит документа, id квитанции или sha256 файла квитанции. После каждой переделки — новый.
+4. Запиши на доску: status "ready", candidate, {f} "{kind}", result (итог против критерия), evidence (пути квитанций), next (что сверить проверяющему). Продукт не меняй: если для критерия нужно изменение, которое надо выпустить, — это карточка {f} = change; опиши её в next. Проверка результата вернула FAIL «это изменение» — поставь {f} = change и веди карточку по маршруту изменения: пробы, выпуск, новость.
+5. Не хватает факта или решения человека — hold: blocker, blocker_owner, due. Не выдавай догадку за факт.
+"""
+    return f"""## Что сделать
+1. Прочитай критерий карточки и её доказательства (только их). Сформулируй в одном абзаце, что изменится для пользователя и как это проверить на конкретном примере.
+1a. {kind_route_line(cfg)} У карточки {"вид не задан — это изменение" if not str(t.get(f) or "").strip() else "вид change"}. Если работа оказалась проверкой, документом или операцией без изменения для выпуска — запиши {f} (check, doc или ops) и иди по маршруту этого вида: ready с candidate = идентификатор результата (квитанция или коммит документа), result и evidence; конвейер запустит одну проверку результата вместо проб и выпуска.
+2. Сделай изменение в коде/данных проекта по правилам репозитория (AGENTS.md проекта). Собери точную версию: коммит, образ или сборку. Это поле candidate.
+3. Проверь сам затронутый сценарий на точной версии и сохрани квитанцию с кодом выхода в outputs/lean/{tid}/.
+{news_step(cfg, t)}{precheck_step(cfg, t)}4. Запиши на доску: status "ready", candidate, base,{" precheck_candidate," if cfg.release.get("precheck_cmd") else ""} result (что сделано и как проверено), evidence (пути квитанций), next (что проверить пробам). Независимые пробы UI и бэкенда запустит конвейер, не ты.
+5. Если части работы не хватает факта или решения человека — сначала выпусти то, что можно сделать и проверить без него (ready с candidate), а недостающее опиши в next и blocker как следующий шаг. hold только если без человека нельзя сделать ничего полезного: blocker (чего не хватает), blocker_owner (кто снимает), due (срок). Не придумывай обходную работу и не выдавай догадку за факт.
+5a. Нечего выпускать: правильный путь — {f} (шаг 1a). Прежний путь тоже принимается: status "done", release_skip (до {RELEASE_SKIP_CHARS} знаков: почему выпускать нечего), result, evidence (квитанции с кодом выхода) — но без независимой проверки. Если критерий виден пользователю (страница, ответ API, расчёт, отчёт для клиента) или изменение должно дойти до пользователей (у карточки есть news_title или news_for) — только ready: пробы, затем выпуск.
+{release_line(cfg)}"""
+
+
 def brief_executor(cfg: Config, t: dict, actor: str, base: dict | None = None) -> str:
     return f"""# Задание конвейера · исполнитель · карточка {t['id']}
 Проект {cfg.name}, корень {cfg.root}. Ты одноразовый исполнитель одной карточки. Когда карточка переведена в ready или hold, работа закончена: завершись.
 
 ## Карточка
-{card_block(t)}
+{card_block(t, kind_field(cfg))}
 
 ## Основа
 {base_line(base)} Начинай от неё: ветка, сборка или образ поверх рабочей версии. Начал от другой точки — запиши причину в lean_note. Версию, от которой начал, запиши в поле base карточки.
@@ -2316,14 +2533,7 @@ def brief_executor(cfg: Config, t: dict, actor: str, base: dict | None = None) -
 ## Время
 Лимит запуска {cfg.limits['max_minutes']} мин. Если {cfg.limits['stall_minutes']} мин нет ни записи на доску, ни вывода, запуск снимается. Записывай промежуточный итог в поле timing карточки при долгих шагах.
 
-## Что сделать
-1. Прочитай критерий карточки и её доказательства (только их). Сформулируй в одном абзаце, что изменится для пользователя и как это проверить на конкретном примере.
-2. Сделай изменение в коде/данных проекта по правилам репозитория (AGENTS.md проекта). Собери точную версию: коммит, образ или сборку. Это поле candidate.
-3. Проверь сам затронутый сценарий на точной версии и сохрани квитанцию с кодом выхода в outputs/lean/{t['id']}/.
-{news_step(cfg, t)}{precheck_step(cfg, t)}4. Запиши на доску: status "ready", candidate, base,{" precheck_candidate," if cfg.release.get("precheck_cmd") else ""} result (что сделано и как проверено), evidence (пути квитанций), next (что проверить пробам). Независимые пробы UI и бэкенда запустит конвейер, не ты.
-5. Если части работы не хватает факта или решения человека — сначала выпусти то, что можно сделать и проверить без него (ready с candidate), а недостающее опиши в next и blocker как следующий шаг. hold только если без человека нельзя сделать ничего полезного: blocker (чего не хватает), blocker_owner (кто снимает), due (срок). Не придумывай обходную работу и не выдавай догадку за факт.
-5a. Нечего выпускать: если результат карточки — проверка без изменения для выпуска (репетиция на копии, проверка данных, документ вне выпускаемого артефакта) и её критерий не виден пользователям, после своей проверки закрой карточку сам: status "done", release_skip (до {RELEASE_SKIP_CHARS} знаков: почему выпускать нечего), result (что проверено и итог), evidence (квитанции с кодом выхода); candidate не нужен, пробы и выпуск для такой карточки не запускаются. Если критерий виден пользователю (страница, ответ API, расчёт, отчёт для клиента) или изменение должно дойти до пользователей (у карточки есть news_title или news_for) — только ready: пробы, затем выпуск.
-{release_line(cfg)}
+{executor_steps(cfg, t)}
 {authorizations_block(cfg)}
 {api_block(cfg, t['id'], actor)}
 
@@ -2333,7 +2543,13 @@ def brief_executor(cfg: Config, t: dict, actor: str, base: dict | None = None) -
 
 
 def probe_audit_id(kind: str, task_id: str, candidate: str) -> str:
-    suffix = re.sub(r"[^0-9a-zA-Z._-]", "", candidate)[:24] or "x"
+    clean = re.sub(r"[^0-9a-zA-Z._-]", "", candidate)
+    suffix = clean[:24] or "x"
+    if kind == RESULT_PROBE and (clean != candidate or len(clean) > 24):
+        # result ids are free-form (receipt names): two long or non-latin ids must never share one audit id, or a second
+        # FAIL would look already returned. ui/api ids keep their historic form.
+        tail = "-" + sha(candidate)[:8]
+        return f"probe-{kind}-{task_id[:96 - 13 - 2 - 16 - len(tail)]}-v{clean[:16]}{tail}"
     return f"probe-{kind}-{task_id}-v{suffix}"[:96]
 
 
@@ -2360,7 +2576,40 @@ def probe_news_section(cfg: Config, t: dict, kind: str, candidate: str) -> str:
             "утверждений. Нет текста или он врёт — вердикт FAIL по новости.\n")
 
 
+RESULT_CHECK_HOW = {
+    "check": "повтори проверку, репетицию или замер сам по квитанции (или независимо воспроизведи ключевой шаг) и сверь итог "
+             "с критерием: те же входы дают тот же итог, код выхода и цифры совпадают с result",
+    "doc": "прочитай документ на этой версии и сверь: он отвечает на критерий, а не на соседний вопрос; выбери не меньше двух "
+           "утверждений и проверь их по указанным источникам; выдуманный факт или ссылка в никуда — FAIL",
+    "ops": "сверь квитанцию операции с процедурой проекта (те же шаги, нет шагов вне разрешений владельца) и проверь "
+           "наблюдаемый эффект операции на системе или данных; есть ли путь отката",
+}
+
+
+def brief_probe_result(cfg: Config, t: dict, candidate: str, audit_id: str, actor: str) -> str:
+    """The one independent verification of a check / doc / ops card: the result and its evidence against the criterion
+    on the stated artefact — not a UI/API product probe."""
+    kind = work_kind(cfg, t)
+    label = WORK_KIND_LABEL[kind]
+    return f"""# Задание конвейера · независимая проба результата · карточка {t['id']} · версия {candidate}
+Проект {cfg.name}, корень {cfg.root}. Ты независимый проверяющий. Вид работы карточки — {label} ({kind_field(cfg)} = "{kind}"): её не выпускают, результат закрывает карточку. Исполнитель заявил результат {candidate}; твоя задача опровергнуть его. Это не проба интерфейса или API продукта: проверяй результат и доказательства против критерия на указанном артефакте. Не чини, не переделывай и не меняй карточку.
+
+## Карточка
+{card_block(t, kind_field(cfg))}
+
+## Что сделать
+1. Найди результат {candidate} (квитанция, коммит документа, файл из evidence). Нет его или идентификатор не тот — вердикт "НЕ ПРОВЕРЕНО" с точным условием.
+1a. Сначала проверь, что это действительно не изменение. Вердикт FAIL с текстом «это изменение ({kind_field(cfg)}=change)» в result и next, если: ради результата изменён код продукта или файлы, которые выкатывает выпуск (документы, квитанции и outputs/ не в счёт; операция над инфраструктурой или данными по процедуре проекта — тоже нет); или критерий проверяется на том, что видит пользователь продукта (экран, ответ API, расчёт, отчёт клиенту); или у карточки есть news_title. Сверь по git diff между base карточки (или последним выпуском) и тем, что описано в result и evidence.
+2. Как проверить: {RESULT_CHECK_HOW.get(kind, RESULT_CHECK_HOW['check'])}. Квитанцию своей проверки (вывод, код выхода) сохрани в outputs/lean/{t['id']}/probe-result/.
+3. Запиши ровно одну запись аудита: POST {cfg.url}/api/workspace с JSON
+   {{"kind":"audit","id":"{audit_id}","actor":"{actor}","fields":{{"title":"Проверка результата · {clip(t.get('title',''),60)}","task_id":"{t['id']}","probe":"{RESULT_PROBE}","candidate":"{candidate}","criterion":"<критерий, до 320>","verdict":"PASS|FAIL|НЕ ПРОВЕРЕНО","timing":"<когда, до 160>","result":"<факт, до 600>","body":"<что сверено, до 1200>","next":"<что исправить, до 320>","evidence":["outputs/lean/{t['id']}/probe-result/..."]}}}}
+   FAIL только с конкретным расхождением: что заявлено, что найдено. PASS только с квитанцией своей проверки.
+"""
+
+
 def brief_probe(cfg: Config, t: dict, kind: str, candidate: str, audit_id: str, actor: str) -> str:
+    if kind == RESULT_PROBE:
+        return brief_probe_result(cfg, t, candidate, audit_id, actor)
     command = cfg.probes.get(kind) or ""
     what = {"ui": "пользовательский интерфейс: открой реальный экран на точной версии и пройди сценарий критерия как пользователь, с сохранением и повторным открытием, где применимо",
             "api": "бэкенд: вызови реальные точки входа, проверь данные, коды ответов и побочные эффекты на точной версии"}[kind]
@@ -2372,7 +2621,7 @@ def brief_probe(cfg: Config, t: dict, kind: str, candidate: str, audit_id: str, 
 Проект {cfg.name}, корень {cfg.root}. Ты независимый аудитор. Исполнитель заявил готовность; твоя задача опровергнуть её. Проверяй {what}. Не чини код и не меняй карточку.
 {cmd}
 ## Карточка
-{card_block(t)}
+{card_block(t, kind_field(cfg))}
 {probe_news_section(cfg, t, kind, candidate)}
 ## Что сделать
 1. Убедись, что проверяешь именно версию {candidate}. Если версия не та или недоступна, вердикт "НЕ ПРОВЕРЕНО" с точным условием.
@@ -2600,7 +2849,7 @@ def brief_decider(cfg: Config, cards: list, asks_by_id: dict, actor: str) -> str
         q = asks_by_id.get(t["id"]) or {}
         items.append(f"### {t['id']} · {clip(collapse(t.get('title')), 100)} · version {t.get('version')}\n"
                      f"Вопрос ({q.get('to') or 'владелец'}, срок {q.get('due') or '—'}): {q.get('need') or '—'}\n"
-                     f"{clip(card_block(t), DECIDE_CARD_CHARS)}")
+                     f"{clip(card_block(t, kind_field(cfg)), DECIDE_CARD_CHARS)}")
     rules = authorizations_block(cfg) or "## Постоянные решения владельца\n- не заданы: решай только очевидно обратимое и проверяемое, остальное эскалируй\n"
     return f"""# Задание конвейера · решения владельца · пакет {len(cards)}
 Проект {cfg.name}, корень {cfg.root}. Владелец поручил тебе вопросы, адресованные ему: реши их в пределах его постоянных решений или эскалируй. Работай только с карточками пакета ниже, другие карточки не меняй. Код и рабочую среду не меняй.
@@ -2612,6 +2861,7 @@ def brief_decider(cfg: Config, cards: list, asks_by_id: dict, actor: str) -> str
 1. Обратимое и проверяемое в пределах постоянных решений — решай сам.
 2. Спорное или дорогое при ошибке — консилиум, если среда его даёт (например, /consilium или 2-3 независимых мнения разных моделей); решение по большинству, с доводами.
 3. Решение пиши в карточку: decision (до 600: что решено и почему), decided_by "{actor}", decided_at (ISO сейчас, с зоной), и переведи карточку в статус, который следует из решения: open — работа исполнителю (обнови criterion/next, blocker опиши как снятый); ready — только повтор выпуска той же версии после сбоя выпуска, когда причина сбоя устранена (не больше одного раза на версию, иначе эскалируй); done — задача больше не нужна и выпускать нечего. Статус released не ставь никогда и поля выпуска (released_at, release_evidence, release_receipt, release_candidate) не пиши: выпуск делает только шаг выпуска конвейера, released без выпуска — ложь на доске. Вопрос о критерии — заполни criterion.
+3a. Переводя карточку в open или переписывая её критерий, задай вид работы. {kind_route_line(cfg)} Проверку, документ или операцию не отправляй на выпуск: для них ready и done без выпуска — штатный путь.
 4. Эскалация владельцу — только: {"; ".join(ESCALATE_ONLY)}; или не уверен, а консилиума нет. Запиши escalated_to_owner "yes" и escalation_reason (до 320), статус не меняй.
 5. Каждая карточка пакета получает либо решение, либо эскалацию. Не придумывай фактов: нет данных — эскалируй.
 
@@ -2668,9 +2918,10 @@ def brief_planner(cfg: Config, data: dict, a: Assessment, actor: str, low: bool 
 Всего {len(a.asks)}: {asks}
 
 ## Правила
-1. Каждая карточка — POST {cfg.url}/api/workspace с JSON {{"kind":"task","id":"<новый латинский id>","actor":"{actor}","version":0,"fields":{{"title":"<ясное название>","status":"open","priority":"P1|P2|P3","workstream":"<если очевидно>","criterion":"<до 320: что изменится для пользователя и как проверить>","tags":["{tag}"],"proposed_by":"{actor}","proposed_at":"{stamp}"}}}}. proposed_at — ровно эта строка; version 0 — только создание; занятый id возьми другой.
+1. Каждая карточка — POST {cfg.url}/api/workspace с JSON {{"kind":"task","id":"<новый латинский id>","actor":"{actor}","version":0,"fields":{{"title":"<ясное название>","status":"open","priority":"P1|P2|P3","workstream":"<если очевидно>","criterion":"<до 320: что изменится для пользователя и как проверить>","{kind_field(cfg)}":"change|check|doc|ops","tags":["{tag}"],"proposed_by":"{actor}","proposed_at":"{stamp}"}}}}. proposed_at — ровно эта строка; version 0 — только создание; занятый id возьми другой.
 2. Не больше {pl.get('max_cards', 2)} карточек: лишние конвейер не выдаст и отдаст владельцу. Не дублируй смысл существующих карточек и не меняй другие карточки.
-3. Предлагай только выпускаемые шаги: исполнитель доводит карточку до выпуска сам, примерно за 45 минут, без внешних данных, ответов людей, денег владельца и реальных заявок. Большую или зависимую от людей работу режь: возьми часть, которую можно выпустить сейчас и которая видна пользователю; остаток не предлагай. Работа, которой нужны люди или деньги, — вопрос в заметке lean-plan, не карточка.
+2a. Не всё идёт к выпуску: задай {kind_field(cfg)} каждой карточке — change (изменение к выпуску), check (проверка, репетиция, замер), doc (документ, исследование), ops (операция по процедуре проекта); check/doc/ops закрывает одна проверка результата, без выпуска.
+3. Предлагай шаги, которые исполнитель доводит до результата сам (изменение — до выпуска), примерно за 45 минут, без внешних данных, ответов людей, денег владельца и реальных заявок. Большую или зависимую от людей работу режь: возьми часть, которую можно выпустить сейчас и которая видна пользователю; остаток не предлагай. Работа, которой нужны люди или деньги, — вопрос в заметке lean-plan, не карточка.
 4. Нечего предлагать — запиши заметку журнала: POST {{"kind":"journal","id":"lean-plan","actor":"{actor}","fields":{{"title":"Планировщик · {stamp[:16]}","timing":"{stamp[:16]}","result":"<почему нечего предложить, до 600>","next":"<вопрос владельцу, до 320>"}}}} (без version).
 5. Карточка уйдёт исполнителю не раньше чем через {cfg.limits['plan_grace_minutes']:g} мин после proposed_at; владелец отменяет её полем deferred = "yes" (уходит в «Отложено» и не выдаётся).
 
@@ -3487,7 +3738,7 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
             if not exists and cfg.enforced("probe") and task:
                 try:
                     board.write("audit", audit_id, version=0, fields={
-                        "title": f"Проба {kind.upper()} · {clip(task.get('title',''),60)}", "task_id": tid, "probe": kind,
+                        "title": f"{'Проверка результата' if kind == RESULT_PROBE else 'Проба ' + kind.upper()} · {clip(task.get('title',''),60)}", "task_id": tid, "probe": kind,
                         "candidate": r.get("candidate", ""), "verdict": "НЕ ПРОВЕРЕНО",
                         "criterion": clip(task.get("criterion") or task.get("next") or task.get("title"), 320),
                         "timing": f"{r['started_at'][:16]} – {r['ended_at'][:16]}",
@@ -4059,7 +4310,7 @@ def planner_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
 # ───────────────────────────── actions ───────────────────────────────
 
 STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate", "release_exhausted", "fix_precheck",
-                  "fix_news", "news_catchup"}
+                  "fix_news", "news_catchup", "close_kind"}
 RELEASE_FIELDS = ("released_at", "release_evidence", "release_receipt", "release_not_before", "release_candidate", "released_candidate",
                   "rollback_check", "release_skip")
 
@@ -4107,7 +4358,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                                 "gate": "gate", "park": "park", "unpark": "park", "news": "news", "kill": "dispatch",
                                 "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "fix_candidate": "return", "release_exhausted": "release", "fix_precheck": "return", "plan": "plan",
                                 "release": "release", "adopt_release": "release", "decide": "decide",
-                                "fix_news": "news", "news_catchup": "news", "news_link": "news"}.get(kind, kind))
+                                "fix_news": "news", "news_catchup": "news", "news_link": "news", "close_kind": "close"}.get(kind, kind))
         if not enforce:
             done.append("наблюдение · " + label)
             continue
@@ -4187,7 +4438,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                                           "lean_note": "Конвейер: выпуск не удался по лимиту попыток — вопрос владельцу."}, t["version"])
                 state.data["returns"][act["key"]] = iso()
             elif kind == "fix_candidate" and t:
-                board.write("task", tid, {"status": "open", "lean_note": "Конвейер: в поле candidate нужна точная версия одним идентификатором (коммит, образ или «коммит/образ»), без подписей. Исправь поле и верни карточку в ready; повторная сборка не нужна, если версия уже есть.",
+                board.write("task", tid, {"status": "open", "lean_note": "Конвейер: в поле candidate нужен один идентификатор результата (хеш или id квитанции, коммит документа) без подписей. Исправь поле и верни карточку в ready." if result_kind(cfg, t) else "Конвейер: в поле candidate нужна точная версия одним идентификатором (коммит, образ или «коммит/образ»), без подписей. Исправь поле и верни карточку в ready; повторная сборка не нужна, если версия уже есть.",
                                           **stale_release_fields(t)}, t["version"])
                 state.data["returns"][act["key"]] = iso()
             elif kind == "fix_precheck" and t:
@@ -4247,6 +4498,13 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 state.save()
             elif kind == "release_ok":
                 pass
+            elif kind == "close_kind" and t:
+                kind_label = WORK_KIND_LABEL.get(act.get("kind"), "проверка")
+                board.write("task", tid, {"status": "done", "result_verified_by": act.get("audit_id") or "",
+                                          "result_verified_at": iso(), "lean_note": clip(
+                                              f"Конвейер: {kind_label} — независимая проверка результата {act['candidate']} PASS "
+                                              f"({act.get('audit_id') or 'аудит'}); карточка закрыта как готово, выпуск и новость "
+                                              "не нужны.", 320)}, t["version"])
             elif kind == "release" and t and act.get("cards"):
                 # A release train: one run for every card of the batch, keyed by the first; each card's record counts.
                 cards = [c for c in act["cards"] if c["task_id"] in by_id]
@@ -4532,6 +4790,11 @@ def standing_lines(cfg: Config, a: Assessment, state: State | None = None) -> li
             return f"ждёт слота с {x['since_hm']}" if x.get("slot") else f"проверено с {x['since_hm']}"
         out.append(f"Выпуск конвейером ({'исполнитель' if cfg.release['mode'] == 'executor' else 'команда'}): "
                    + "; ".join(f"{x['task_id']} ({x['candidate']}) {where(x)}" for x in a.awaiting))
+    if a.metrics.get("closed_by_kind_24h"):
+        by = a.metrics.get("closed_by_kind_24h_by") or {}
+        out.append(f"Готово без выпуска по виду работы за 24 ч: {a.metrics['closed_by_kind_24h']} ("
+                   + ", ".join(f"{WORK_KIND_LABEL.get(k, k)} {n}" for k, n in sorted(by.items())) + ") — "
+                   + ", ".join(a.metrics.get("closed_by_kind_ids") or []))
     if a.metrics.get("closed_no_release_24h"):
         out.append(f"Закрыто без выпуска за 24 ч (нечего выпускать): {a.metrics['closed_no_release_24h']} — "
                    + ", ".join(a.metrics.get("closed_no_release_ids") or []))
@@ -4902,10 +5165,11 @@ port = {port if adapter == "builtin" else 0}
 actor = "lean"
 executor_aliases = []            # дополнительные имена исполнителя: удержание на них — незавершённая работа, а не вопрос людям
 criterion_fields = ["criterion"]  # поля карточки, хотя бы одно из которых должно задавать критерий приёмки (иначе карточка — вопрос автору)
+kind_field = "work_kind"         # поле вида работы: change (по умолчанию, к выпуску) | check | doc | ops (одна проверка результата и готово, без выпуска)
 enforce = {"true" if args.enforce else "false"}            # false = наблюдение: только заметки lean-status и lean-asks; true = действует
 poll_seconds = 30
 
-[enforce]                        # точечные переопределения режима: dispatch, probe, return, gate, park, news, notes, plan, release, decide
+[enforce]                        # точечные переопределения режима: dispatch, probe, return, gate, park, news, notes, plan, release, decide, close
 notes = true
 
 [limits]
@@ -5042,6 +5306,11 @@ def add_task(cfg: Config, args) -> int:
         fields["due"] = args.due
     if args.tags:
         fields["tags"] = args.tags
+    if getattr(args, "kind", None):
+        kind = WORK_KIND_ALIASES.get(str(args.kind).strip().casefold())
+        if kind is None:
+            raise LeanError(f"--kind: допустимо change, check, doc, ops (изменение, проверка, документ, операция), сейчас {args.kind!r}", 2)
+        fields[kind_field(cfg)] = kind
     rec = board.write("task", tid, fields, 0)
     print(json.dumps({"task": rec.get("record", rec).get("id", tid), "board": f"{cfg.url}/#task-{tid}"}, ensure_ascii=False))
     return 0
@@ -5065,7 +5334,7 @@ def show_brief(cfg: Config, task_id: str, role: str) -> int:
     elif role == "release":
         cand = str(t.get("candidate") or "<candidate>")
         print(brief_release_cmd(cfg, t, cand, base) if cfg.release["mode"] == "cmd" else brief_release(cfg, t, cand, cfg.actor + "-release", base))
-    elif role in {"ui", "api"}:
+    elif role in PROBE_KINDS:
         cand = str(t.get("candidate") or "<candidate>")
         print(brief_probe(cfg, t, role, cand, probe_audit_id(role, task_id, cand), cfg.actor + "-probe"))
     else:
@@ -5214,10 +5483,11 @@ def main(argv=None) -> int:
     p.add_argument("--priority")
     p.add_argument("--due")
     p.add_argument("--tags", nargs="*")
+    p.add_argument("--kind", help="вид работы: change (по умолчанию) | check | doc | ops")
     p.add_argument("--actor")
     p = sub.add_parser("brief")
     p.add_argument("task_id")
-    p.add_argument("--role", default="executor", choices=["executor", "ui", "api", "news", "release"])
+    p.add_argument("--role", default="executor", choices=["executor", "ui", "api", "result", "news", "release"])
     sub.add_parser("doctor")
     p = sub.add_parser("news-backfill")
     p.add_argument("--since", required=True, help="ISO 8601: catch-up news cards for releases since then")

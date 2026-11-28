@@ -120,7 +120,7 @@ def test_snapshot_from_fixture(dash, lean, project):
     assert check["id"] == "r1" and check["lanes"] == {"ui": "pass", "api": "wait"} and check["candidate"] == "abc123"
     assert [t["id"] for t in st["site"]["tokens"]] == ["s1"]  # s2 is older than 24 h
     assert {t["id"] for t in snap["siding"]["tokens"]} == {"h1", "n1"}
-    assert snap["counts"] == {"queue": 1, "work": 1, "check": 1, "release": 0, "site": 1, "people": 2}
+    assert snap["counts"] == {"queue": 1, "work": 1, "check": 1, "release": 0, "site": 1, "done": 0, "people": 2}
 
     # Agents: the live executor docks at "Работа"; the technologist is the andon's own row.
     exe = next(a for a in snap["agents"] if a["role"] == "executor")
@@ -318,3 +318,41 @@ def test_closed_without_release_is_not_on_site(dash, lean, project):
     site = next(s for s in snap["stations"] if s["id"] == "site")["tokens"]
     assert "skip1" not in {t.get("id") for t in site}
     assert snap["takt"]["released_24h"] == base["takt"]["released_24h"]
+
+
+def test_result_kinds_finish_at_done_station_with_a_kind_marker(dash, lean, project):
+    """check / doc / ops cards carry a kind marker, are checked on the single result lane and finish at «Готово»,
+    never «на сайте» or the takt."""
+    now_ = lean.now()
+    board = fixture_board(now_)
+    base = dash.build_snapshot(lean, project, dash.read_state(lean, project), board, [], now_)
+    board["tasks"] += [
+        {"id": "c1", "version": 1, "title": "Репетиция восстановления", "status": "ready", "candidate": "rcpt1",
+         "criterion": "копия восстановлена", "work_kind": "проверка", "updated_at": iso(now_)},
+        {"id": "d1", "version": 2, "title": "Спецификация", "status": "done", "candidate": "r2", "work_kind": "doc",
+         "result": "написано", "updated_at": iso(now_ - timedelta(minutes=5))},
+        {"id": "o1", "version": 2, "title": "Старая операция", "status": "done", "work_kind": "ops",
+         "updated_at": iso(now_ - timedelta(hours=30))},
+    ]
+    board["entries"].append({"id": "probe-result-c1-vrcpt1", "kind": "audit", "task_id": "c1", "candidate": "rcpt1",
+                             "verdict": "PASS", "probe": "result"})
+    snap = dash.build_snapshot(lean, project, dash.read_state(lean, project), board, [], now_)
+    st = {s["id"]: s for s in snap["stations"]}
+    assert [s["id"] for s in snap["stations"]] == ["queue", "work", "check", "release", "site", "done"]
+    assert st["done"]["label"] == "Готово"
+    check = next(t for t in st["check"]["tokens"] if t["id"] == "c1")
+    assert check["kind"] == "check" and check["kind_label"] == "проверка" and check["lanes"] == {"result": "pass"}
+    assert "kind" not in next(t for t in st["check"]["tokens"] if t["id"] == "r1")  # a change has no marker
+    done = st["done"]["tokens"]
+    assert [t["id"] for t in done] == ["d1"] and done[0]["kind_label"] == "документ"  # o1 is older than 24 h
+    assert "d1" not in {t["id"] for t in st["site"]["tokens"]} and snap["counts"]["done"] == 1
+    assert snap["takt"]["released_24h"] == base["takt"]["released_24h"]
+    assert snap["metrics"]["closed_by_kind_24h"] == 1
+    # A change closed as "nothing to ship" also finishes at «Готово», with its reason.
+    board["tasks"].append({"id": "skip1", "version": 1, "title": "Нечего выпускать", "status": "done", "candidate": "v9",
+                           "release_skip": "проверка на копии", "updated_at": iso(now_)})
+    snap = dash.build_snapshot(lean, project, dash.read_state(lean, project), board, [], now_)
+    done = next(s for s in snap["stations"] if s["id"] == "done")["tokens"]
+    assert {t["id"] for t in done} == {"d1", "skip1"} and next(t for t in done if t["id"] == "skip1")["skip"] == "проверка на копии"
+    page = (Path(dash.__file__).parent / "lean_dash.html").read_text(encoding="utf-8")
+    assert 'done: "готово"' in page and "KIND_SHORT" in page and "done: 1100" in page

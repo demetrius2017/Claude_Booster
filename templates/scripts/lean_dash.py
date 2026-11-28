@@ -84,6 +84,7 @@ STATIONS = [
     ("check", "Проверка"),
     ("release", "Выпуск"),
     ("site", "На сайте"),
+    ("done", "Готово"),   # check / doc / ops cards (and "nothing to ship") finish here, never «на сайте»
 ]
 SIDING = ("people", "У людей")
 CFD_BANDS = [
@@ -98,12 +99,13 @@ SWIM_ROLES = [
     ("executor", "Исполнитель"),
     ("probe-ui", "Проба UI"),
     ("probe-api", "Проба API"),
+    ("probe-result", "Проверка результата"),
     ("release", "Выпуск"),
     ("news", "Новость"),
     ("planner", "Планировщик"),
     ("decider", "Решения"),
 ]
-ROLE_STATION = {"executor": "work", "probe-ui": "check", "probe-api": "check", "release": "release",
+ROLE_STATION = {"executor": "work", "probe-ui": "check", "probe-api": "check", "probe-result": "check", "release": "release",
                 "news": "site", "planner": "queue", "decider": "people"}
 ROLE_LABEL = dict(SWIM_ROLES)
 RESOLUTION_LABEL = {"criterion": "нет критерия", "not_verified": "подтвердить", "self-repeat": "повтор удержания",
@@ -262,6 +264,9 @@ def build_snapshot(lean, cfg, state, data: dict | None, history: list[dict], now
                "age_minutes": _minutes(since, now_), "updated_at": t.get("updated_at"),
                "message": lean.clip(run["last_message"], 240) if run else lean.clip(lean.collapse(t.get("next") or t.get("lean_note") or ""), 240),
                "message_age": run["age"] if run else ""}
+        kind = kind_of(lean, cfg, t)
+        if kind in KIND_MARK:  # a small marker on the token: this card is not going to the release
+            tok["kind"], tok["kind_label"] = kind, KIND_MARK[kind]
         tok.update(extra)
         return tok
 
@@ -282,7 +287,8 @@ def build_snapshot(lean, cfg, state, data: dict | None, history: list[dict], now
         cand = str(t.get("candidate") or "").strip()
         have = a.probes_by_task.get(t["id"], {}).get(cand, {}) if cand else {}
         lanes = {}
-        for k in required:
+        by_result = kind_of(lean, cfg, t) in KIND_MARK
+        for k in (["result"] if by_result else required):
             verdict = str(have.get(k, {}).get("verdict") or "").upper()
             live = any(r.get("role") == f"probe-{k}" for r in running_by_task.get(t["id"], []))
             lanes[k] = "run" if live else "pass" if verdict == "PASS" else "fail" if verdict == "FAIL" else "wait"
@@ -299,6 +305,15 @@ def build_snapshot(lean, cfg, state, data: dict | None, history: list[dict], now
                 site.append((at, t))
     for at, t in sorted(site, key=lambda x: x[0], reverse=True):
         put("site", token(t, "site", released_at=_iso(at), status=t.get("status"), news=has_news(t)))
+    finished = []
+    for t in tasks:
+        if t.get("status") == "done" and closed_done(lean, cfg, t):
+            at = _ts(lean, t.get("updated_at"))
+            if at is not None and timedelta(0) <= now_ - at <= timedelta(hours=24):
+                finished.append((at, t))
+    for at, t in sorted(finished, key=lambda x: x[0], reverse=True):
+        put("done", token(t, "done", closed_at=_iso(at), status="done",
+                          skip=lean.clip(lean.collapse(t.get("release_skip")), 160) if str(t.get("release_skip") or "").strip() else ""))
     people_ids: list = []
     for t in [*a.holds, *[x for x in tasks if x.get("status") == "not_verified"], *a.deferred]:
         if t["id"] not in people_ids:
@@ -341,7 +356,8 @@ def build_snapshot(lean, cfg, state, data: dict | None, history: list[dict], now
         "agents": agents, "takt": takt, "cfd": cfd, "swimlanes": swim, "asks": asks,
         "counts": _counts(stations),
         "metrics": {k: a.metrics.get(k) for k in ("queue", "in_progress", "ready", "holds", "asks", "asks_overdue",
-                                                  "released_24h", "released_7d", "lead_hours_median", "idle_minutes")},
+                                                  "released_24h", "released_7d", "lead_hours_median", "idle_minutes",
+                                                  "closed_by_kind_24h", "closed_no_release_24h")},
         "last_tick": {"at": last_tick.get("at"), "actions": list(last_tick.get("actions") or [])[:8],
                       "violations": list(last_tick.get("violations") or [])[:12]},
         "violations": list(a.violations)[:20],
@@ -502,6 +518,32 @@ def is_release(lean, t: dict) -> bool:
     """A real release: status released with an explicit, readable released_at. "done" cards (closed meta or
     internal work) and releases without a time are not shown as «на сайте»."""
     return t.get("status") == "released" and _ts(lean, t.get("released_at")) is not None
+
+
+KIND_MARK = {"check": "проверка", "doc": "документ", "ops": "операция"}
+
+
+def kind_of(lean, cfg, t: dict) -> str:
+    """The card's kind of work as lean reads it ("change" with an older lean that has no kinds)."""
+    fn = getattr(lean, "work_kind", None)
+    by_result = getattr(lean, "result_kind", None)
+    try:
+        if by_result and not by_result(cfg, t):
+            return "change"  # e.g. a news card (news_for): a change whatever its kind field says
+        return fn(cfg, t) if fn else "change"
+    except Exception:  # noqa: BLE001 - a display never breaks on an odd card
+        return "change"
+
+
+def closed_done(lean, cfg, t: dict) -> bool:
+    """A card closed without a release that the panel shows at «Готово»: a check / doc / ops card done by its verified
+    result, or a change closed as "nothing to ship" (release_skip)."""
+    by_kind = getattr(lean, "closed_by_kind", None)
+    skipped = getattr(lean, "release_skipped", None)
+    try:
+        return bool((by_kind and by_kind(cfg, t)) or (skipped and skipped(t)))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def has_news(t: dict) -> bool:

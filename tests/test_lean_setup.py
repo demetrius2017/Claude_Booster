@@ -595,3 +595,17 @@ def test_release_function_shows_precheck_and_smoke_params(setup, cfg_path, lean)
     assert res["ok"] and res["written"], res
     cfg = lean.load_config(cfg_path)  # validated through lean as every other key
     assert cfg.release["precheck_cmd"] == "scripts/admit.py --dry-run" and cfg.release["smoke_cmd"] == "scripts/smoke.sh"
+
+
+def test_readiness_station_explains_kinds_of_work_and_shows_the_field(ls, setup):
+    f = ls.FUNC_BY_ID["work_kinds"]
+    assert f["station"] == "ready" and f["control"] == "always" and f["keys"] == ["board.kind_field"]
+    for word in ("change", "check", "doc", "ops", "одна независимая проверка результата", "без выпуска", "по умолчанию"):
+        assert word in f["explain"], word
+    assert f["params"][0]["readonly"] and "проверка" in f["params"][0]["hint"]
+    ids = [x["id"] for x in ls.FUNCTIONS]
+    assert ids.index("criterion") < ids.index("work_kinds") < ids.index("executors")
+    snap = setup.snapshot()
+    funcs = {x["id"]: x for s in snap["stations"] for x in s["functions"]}
+    assert funcs["work_kinds"]["on"] and funcs["work_kinds"]["values"]["board.kind_field"] == "work_kind"
+    assert snap["issues"] == []
