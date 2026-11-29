@@ -363,8 +363,13 @@ def load_config(path: Path) -> Config:
         raise LeanError(f"board.executor_aliases должен быть списком непустых строк, сейчас {aliases!r}", 2)
     executors = {"kind": "codex", "accounts": [], "model": "", "reasoning_effort": "",
                  "extra_args": ["--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check"],
-                 "custom_command": "", "cooldown_minutes": 120, "pass_env": []}
+                 "custom_command": "", "cooldown_minutes": 120, "pass_env": [], "weights": {}}
     executors.update(raw.get("executors", {}))
+    weights = executors.get("weights")
+    if not isinstance(weights, dict) or not all(isinstance(k, str) and k.strip() and type(v) in (int, float) and v > 0
+                                                for k, v in weights.items()):
+        raise LeanError(f"executors.weights должен быть таблицей «аккаунт = положительный вес», сейчас {weights!r}", 2)
+    executors["weights"] = {os.path.expanduser(k): float(v) for k, v in weights.items()}
     probes = {"ui": "", "api": "", "accounts": [], "kind": "", "custom_command": "", "required": ["ui", "api"],
               "extra_args": None, "model": "", "reasoning_effort": ""}
     probes.update(raw.get("probes", {}))
@@ -5612,10 +5617,18 @@ def pick_account(cfg: Config, state: State, role: str) -> str:
         busy = {str(r.get("account") or "") for r in state.data["runs"].values() if isinstance(r, dict)
                 and r.get("status") == "running" and r.get("role") != "rnd"}
         pool = [a for a in pool if a not in busy] or pool
+    # An idle account first (parallel runs land on different accounts), then the least loaded per unit of capacity
+    # (executors.weights, e.g. a x50 plan = 50, a x20 = 20; unlisted = 1): a bigger plan takes proportionally more.
+    # Ties go round-robin.
+    weights = cfg.executors.get("weights") or {}
+    load = {a: 0 for a in pool}
+    for r in state.data["runs"].values():
+        if isinstance(r, dict) and r.get("status") == "running" and r.get("account") in load:
+            load[r["account"]] += 1
     idx = state.data.setdefault("rr", {}).get("all", 0)
-    chosen = pool[idx % len(pool)]
     state.data["rr"]["all"] = idx + 1
-    return chosen
+    order = pool[idx % len(pool):] + pool[:idx % len(pool)]
+    return min(order, key=lambda a: (load[a] > 0, (load[a] + 1) / float(weights.get(a, 1.0))))  # idle accounts first
 
 
 def worker_argv(cfg: Config, role: str, brief_path: Path, last_path: Path, run_dir: Path) -> tuple[list[str], dict]:

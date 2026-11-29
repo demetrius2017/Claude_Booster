@@ -515,6 +515,21 @@ def test_stall_kill_and_retry_then_hold(tmp_path):
         h.close()
 
 
+def test_accounts_are_filled_by_weight_and_parallel_runs_spread(tmp_path):
+    # A x50 plan and two x20 plans: parallel runs go to different accounts, the big plan takes ~5/9 of the load.
+    mod, cfg, state = _enforced_offline(tmp_path)
+    big, a, b = str(tmp_path / "cx2"), str(tmp_path / "cx1"), str(tmp_path / "cx3")
+    cfg.executors["accounts"] = [big, a, b]
+    cfg.executors["weights"] = {big: 50.0, a: 20.0, b: 20.0}
+    picked = []
+    for i in range(9):
+        acc = mod.pick_account(cfg, state, "executor")
+        picked.append(acc)
+        state.data["runs"][f"r{i}"] = {"role": "executor", "status": "running", "account": acc}
+    assert len(set(picked[:3])) == 3, picked                      # the first three runs: three accounts
+    assert picked.count(big) >= 5 and picked.count(a) == picked.count(b) >= 2, picked  # 50:20:20 over 9 runs
+
+
 def test_quota_cooldown_rotates_account(h: Harness):
     h.post("task", "q", {"title": "Квота", "status": "open", "criterion": "крит"}, 0)
     h.set_scenario(executor="quota")

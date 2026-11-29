@@ -819,7 +819,28 @@ class Dash:
         self.last_sample = 0.0
         self.stop = threading.Event()
 
+    def reload_config(self) -> None:
+        """Re-read lean.toml when it changed on disk: limits and settings edited while the panel runs are shown at once
+        (a broken edit keeps the last good config; lean itself refuses it loudly)."""
+        path = Path(self.cfg.path)
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            return
+        if getattr(self, "cfg_mtime", None) is None:
+            self.cfg_mtime = mtime
+            return
+        if mtime == self.cfg_mtime:
+            return
+        try:
+            self.cfg = self.lean.load_config(path)
+            self.board = self.lean.Board(self.cfg.url, self.cfg.actor, timeout=self.board.timeout)
+        except Exception as e:  # noqa: BLE001
+            print(f"lean_dash: настройки не перечитаны ({e}); показываю прежние", file=sys.stderr, flush=True)
+        self.cfg_mtime = mtime
+
     def refresh(self) -> dict:
+        self.reload_config()
         lean = self.lean
         error = ""
         try:
