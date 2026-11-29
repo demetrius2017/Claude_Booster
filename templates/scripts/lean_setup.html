@@ -595,6 +595,8 @@ async function apply() {
     const restartText = !rs ? "" : rs.detached ? " Технолог перезапускается — панель вернётся через несколько секунд." : rs.ok ? " Технолог перезапущен." : " Перезапуск не удался: " + ((rs.steps || []).map((s) => s.cmd + " → " + s.rc).join(", "));
     req = {}; notes = {}; fnErrors = {}; keyErrors = {}; rawText = {}; cascaded = {};
     await load();
+    // a changed strategy.path / rnd.charter shows up at once; an open editor keeps its draft and base sha
+    if (!Object.values(docUi).some((x) => x.editing)) loadDocs();
     showResult({ok: true, diff: ""});
     setStatus(`Сохранено. Копия: ${out.backup || "—"}.${restartText}`, rs && !rs.ok ? "bad" : "ok");
   } catch (e) { setStatus("Не сохранено: " + e.message, "bad"); }
