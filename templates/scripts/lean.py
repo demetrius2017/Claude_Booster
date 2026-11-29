@@ -1250,11 +1250,106 @@ def news_text_card(cfg: Config, t: dict) -> bool:
 def release_skipped(t: dict) -> bool:
     """A card closed without a release: status "done" with release_skip (why there is nothing to ship — a verification,
     a rehearsal, a document, a data check, or a change outside what the release ships). Not a release anywhere: no
-    production version, no probe gate, no news, no pace, no «на сайте»; release runs count it as a success. A card
+    probe gate, no news, no pace, no «на сайте»; release runs count it as a success. A production version only when
+    lean stamped it as a base advance (base_advanced()). A card
     carrying a release proof (released_at, release_evidence, release_receipt) was really released: a stale release_skip
     from an earlier stint (reopened by a person, reworked, released, accepted) never hides that release."""
     return isinstance(t, dict) and t.get("status") == "done" and bool(str(t.get("release_skip") or "").strip()) \
         and not any(str(t.get(k) or "").strip() for k in ("released_at", *RELEASE_PROOF_FIELDS))
+
+
+# ───────────────────────────── base advance ──────────────────────────
+# A card closed "nothing to ship" may still carry work later executors must build on (release tooling, a config the
+# release worker proved byte-equal to production, a refactor with no shipped diff). Its release worker sets
+# base_advance = "yes" + base_advance_why; lean checks it (probes PASS on the candidate, not a news/result card, the
+# candidate descends from the current base and from the card's own base) and stamps base_advanced_at +
+# base_advanced_from once. production_base() then counts the card as the base at base_advanced_at. Not a release:
+# no pace, no news, no «на сайте».
+BASE_ADVANCE_FIELDS = ("base_advance", "base_advance_why", "base_advanced_at", "base_advanced_from")
+BASE_ADVANCE_WHY_CHARS = 200
+GIT_ANCESTRY_TIMEOUT = 10
+COMMIT_RE = re.compile(r"[0-9a-f]{7,40}")
+
+
+def base_advance_wanted(t: dict) -> bool:
+    return isinstance(t, dict) and str(t.get("base_advance") or "").strip().lower() in {"yes", "true", "1", "да"}
+
+
+def base_advance_refusal(cfg: Config, t: dict, required: list, have: dict) -> str:
+    """Why a release-skipped card asking for base_advance cannot move the base ("" = it may, pending ancestry).
+    ``have`` = probe verdicts on the card's candidate."""
+    if result_kind(cfg, t):
+        return f"вид работы «{WORK_KIND_LABEL.get(work_kind(cfg, t), work_kind(cfg, t))}» не меняет рабочую версию"
+    if news_text_card(cfg, t) or any(str(t.get(k) or "").strip() for k in ("news_title", "news_for")):
+        return "изменение для пользователей (news_title / news_for) основу без выпуска не двигает — его выпускают"
+    if strategy_rejected(t):
+        return "отклонено стратегом"
+    cand = norm_candidate(str(t.get("candidate") or ""))
+    if not cand or re.search(r"\s", cand):
+        return "нет candidate — точной версии, которая станет основой"
+    unproven = [k for k in required if (have.get(k) or {}).get("verdict") != "PASS"]
+    if unproven:
+        return f"нет PASS проб на {cand} ({', '.join(unproven)})"
+    if not str(t.get("base_advance_why") or "").strip():
+        return "нет base_advance_why — почему выпущенное равно рабочей среде"
+    return ""
+
+
+def git_descends(root: Path, ancestor: str, cand: str) -> bool | None:
+    """True / False: the commit part of ``cand`` contains / lacks the commit part of ``ancestor`` (git merge-base
+    --is-ancestor in ``root``). None: not checkable (not commit ids, no repository, unknown commit, git failed)."""
+    a = norm_candidate(ancestor).split("/")[0].lower()
+    c = norm_candidate(cand).split("/")[0].lower()
+    if not (COMMIT_RE.fullmatch(a) and COMMIT_RE.fullmatch(c)):
+        return None
+    if a == c or c.startswith(a) or a.startswith(c):
+        return True
+    try:
+        proc = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", a, c], capture_output=True,
+                              text=True, timeout=GIT_ANCESTRY_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return True if proc.returncode == 0 else False if proc.returncode == 1 else None
+
+
+def base_advance_check(root: Path, cand: str, bases: list) -> tuple[bool, str]:
+    """(may stamp, record): the candidate must descend from every known base (current production, the card's own).
+    A base git cannot judge is trusted and recorded as unchecked."""
+    notes, known, unchecked = [], [], False
+    for label, b in bases:
+        b = norm_candidate(str(b or ""))
+        if not b:
+            continue
+        verdict = git_descends(root, b, cand)
+        if verdict is False:
+            return False, f"{cand} не содержит {label} {b} (git merge-base --is-ancestor)"
+        unchecked = unchecked or verdict is None
+        known.append((label, b))
+        notes.append(f"{label} {b}: " + ("потомок (git)" if verdict else "не проверено git"))
+    if unchecked and len({same_version_key(b) for _, b in known}) > 1:
+        # Git cannot judge and the card started from another base than production now: trusting it could drop a
+        # change already released after the card's base.
+        (l1, b1), (l2, b2) = known[0], known[1]
+        return False, (f"{l2} {b2} не совпадает с {l1} {b1}, а git родство {cand} не проверил — "
+                       "карточка начата со старой основы, на доверии основу не двигаю")
+    return True, "; ".join(notes) or "основа неизвестна — не проверено"
+
+
+def same_version_key(v: str) -> str:
+    """Comparable form of a version: the commit part lowercased and cut to 7 signs when it is a commit id."""
+    v = norm_candidate(str(v or ""))
+    c = v.split("/")[0].lower()
+    return c[:7] + v[len(c):] if COMMIT_RE.fullmatch(c) else v
+
+
+def base_advanced(t: dict, state: "State | None" = None) -> bool:
+    """A release-skipped card lean stamped as the new base (base_advanced_at), on the candidate it stamped."""
+    if not (release_skipped(t) and base_advance_wanted(t) and str(t.get("base_advanced_at") or "").strip()):
+        return False
+    if state is None:
+        return True
+    rec = (state.data.get("base_advance") or {}).get(str(t.get("id")))
+    return isinstance(rec, dict) and rec.get("stamped") and rec.get("candidate") == str(t.get("candidate") or "").strip()
 
 
 # ───────────────────────────── strategy filter ───────────────────────
@@ -2384,28 +2479,77 @@ def resources_block(cfg: Config) -> str:
             "умершим запуском уберёт очистка ресурса).\n")
 
 
+def base_advance_assess(cfg: Config, state: State, t: dict, required: list, have: dict, cand: str, fake: dict,
+                        bad: set, actions: list, violations: list) -> None:
+    """assess() part for a release-skipped card with base_advance = yes: a refused card is never a base (``bad``) and
+    is reported; a qualifying unstamped one gets one base_advance action (apply checks git ancestry and stamps)."""
+    tid = t["id"]
+    recs = state.data.setdefault("base_advance", {})
+    rec = recs.get(tid) if isinstance(recs.get(tid), dict) else {}
+    why = base_advance_refusal(cfg, t, required, have) or ("закрыто агентом решений" if tid in fake else "")
+    if not why and rec.get("refused") and rec.get("candidate") == cand:
+        why = rec["refused"]
+    stamped = str(t.get("base_advanced_at") or "").strip()
+    if why:
+        bad.add(tid)
+        violations.append(f"{tid}: основу без выпуска не продвигаю — {why}; рабочая версия прежняя, нужен владелец")
+        return
+    if stamped:
+        if not (rec.get("stamped") and rec.get("candidate") == cand):
+            bad.add(tid)
+            violations.append(f"{tid}: base_advanced_at записан не конвейером (или для другой версии) — основой не считаю")
+        return
+    actions.append({"type": "base_advance", "task_id": tid, "candidate": cand,
+                    "why": f"закрыто без выпуска, выпущенное равно рабочей среде: {clip(t.get('base_advance_why'), 120)}"})
+
+
 def production_base(cfg: Config, tasks: list, state: State | None = None, bad: set | None = None) -> dict:
     """The production version as the board shows it: the version of the newest released card (by a real, not future
     released_at) among ``tasks``; version = release_candidate, else released_candidate, else candidate. Skipped:
     cards the owner-decision agent marked released without a release (state["decider_released"]), cards in ``bad``
-    (released without PASS: assess()), cards without a version. {} when none qualifies."""
+    (released without PASS: assess()), cards without a version. A card closed without a release counts only when lean
+    stamped it as a base advance (base_advanced(): base_advanced_at, mirrored in state); then its candidate is the base
+    from base_advanced_at, but only on top of the base it was stamped from (base_advanced_from = the newest real release,
+    or the previous advance of a chain); an advance from an older base never outranks a release it lacks. {} when none
+    qualifies."""
     now_ = now()
     fake = state.data.get("decider_released") if state is not None and isinstance(state.data.get("decider_released"), dict) else {}
     best: tuple | None = None
+    advances: list = []
     for t in tasks:
         if not isinstance(t, dict) or t.get("status") not in {"released", "done"} or t.get("id") in fake or t.get("id") in (bad or set()) \
-                or news_text_card(cfg, t) or release_skipped(t) or result_kind(cfg, t):
+                or news_text_card(cfg, t) or result_kind(cfg, t):
             continue
-        at = parse_ts(str(t.get("released_at") or "").strip())
+        advanced = release_skipped(t) and base_advanced(t, state)
+        if release_skipped(t) and not advanced:
+            continue
+        at = parse_ts(str(t.get("base_advanced_at" if advanced else "released_at") or "").strip())
         if at is None or at > now_ + timedelta(minutes=5):
             continue
-        version = next((norm_candidate(str(t.get(k) or "")) for k in ("release_candidate", "released_candidate", "candidate")
-                        if str(t.get(k) or "").strip()), "")
-        if not version or re.search(r"\s", version) or (best is not None and at <= best[0]):
+        keys = ("candidate",) if advanced else ("release_candidate", "released_candidate", "candidate")
+        version = next((norm_candidate(str(t.get(k) or "")) for k in keys if str(t.get(k) or "").strip()), "")
+        if not version or re.search(r"\s", version):
             continue
-        best = (at, version, str(t.get("id")))
+        if advanced:
+            advances.append((at, version, str(t.get("id")), True, norm_candidate(str(t.get("base_advanced_from") or ""))))
+        elif best is None or at > best[0]:
+            best = (at, version, str(t.get("id")), False, "")
+    # An advance counts only on top of the base it was stamped from: the newest real release, or the previous advance
+    # of a chain. One stamped from an older base (a release finished after the stamp with an earlier released_at)
+    # lacks that release and is dropped — the release stays the base.
+    used: set = set()
+    while True:
+        here = same_version_key(best[1]) if best else ""
+        nxt = [x for x in advances if x[2] not in used and same_version_key(x[4]) == here]
+        if not nxt:
+            break
+        best = max(nxt, key=lambda x: x[0])
+        used.add(best[2])
     if best is None:
         return {}
+    if best[3]:
+        return {"version": best[1], "source": f"продвинута без выпуска: {best[2]}", "task_id": best[2], "at": iso(best[0]),
+                "advanced": True, "from": best[4]}
     return {"version": best[1], "source": f"доска, выпуск {best[2]}", "task_id": best[2], "at": iso(best[0])}
 
 
@@ -2422,6 +2566,10 @@ def resolve_base(cfg: Config, state: State, data: dict, bad: set | None = None, 
     line = next((x.strip() for x in out.splitlines() if x.strip()), "") if rc == 0 else ""
     version = norm_candidate(line) if line else ""
     if version and not re.search(r"\s", version):
+        if base.get("advanced") and base.get("from") and norm_candidate(base["from"]) == version:
+            # base_cmd still reports the version the advance started from: the advance (equal to production by the
+            # release worker's proof) is the base later work must include.
+            return {**base, "at": iso(), "cmd": version}
         return {"version": clip(version, 120), "source": "release.base_cmd", "at": iso()}
     error = error or ("код 0, но вывод пуст" if not line else f"вывод не похож на версию: {clip(line, 60)}")
     state.event("error", what="base_cmd", error=error)
@@ -3136,6 +3284,9 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             # verification of its result (on its result id) is reported, never reopened.
             label = WORK_KIND_LABEL[work_kind(cfg, t)]
             closed_here = seen.get(t["id"], {}).get("prev_status") in OPEN_STATUSES or t["id"] in state.data["dispatched"]
+            if base_advance_wanted(t):
+                violations.append(f"{t['id']}: основу без выпуска не продвигаю — вид работы «{label}» не меняет рабочую версию "
+                                  "(base_advance только для изменения, закрытого «нечего выпускать»)")
             cand_s = str(t.get("candidate") or "").strip()
             verdict = str(probes_by_task.get(t["id"], {}).get(cand_s, {}).get(RESULT_PROBE, {}).get("verdict") or "") if cand_s else ""
             if str(t.get("news_title") or "").strip():
@@ -3179,6 +3330,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             elif closed_here and not probed and not has_evidence and not str(t.get("result") or "").strip():
                 violations.append(f"{t['id']}: закрыто без выпуска («{clip(t.get('release_skip'), 80)}»), но без result и evidence — "
                                   "проверьте, что выпускать действительно нечего")
+            if base_advance_wanted(t):
+                base_advance_assess(cfg, state, t, required, have, cand_s, fake_released, bad_releases, actions, violations)
             closed_at = parse_ts(t.get("updated_at"))
             if closed_here and closed_at is not None and now_ - closed_at <= timedelta(hours=24):
                 # The kind of work was not decided up front: the card went the change route (probes, release slot) only
@@ -4105,7 +4258,12 @@ def release_skip_step(n: str, train: bool = False) -> str:
             f"не выкатывай её. {who} запиши status \"done\" и release_skip (до {RELEASE_SKIP_CHARS} знаков: почему выпускать "
             "нечего, чем это видно — например, журнал от рабочей версии до candidate пуст по выпускаемым путям); candidate, result и "
             "evidence не трогай; released_at, release_candidate и release_evidence не пиши. Изменение, которое должно дойти до "
-            "пользователей (у карточки news_title или news_for — тоже), так не закрывай: его выпускают или удерживают (hold) с причиной." + rest + "\n")
+            "пользователей (у карточки news_title или news_for — тоже), так не закрывай: его выпускают или удерживают (hold) с причиной. "
+            "Основа без выпуска: если candidate — потомок рабочей версии, выпускаемое из него равно рабочей среде, но в нём есть работа, "
+            "которую должны включать следующие исполнители (инструменты выпуска, конфигурация, сверенная побайтно с рабочей средой, "
+            "рефакторинг без выпускаемой разницы), добавь base_advance \"yes\" и base_advance_why (до "
+            f"{BASE_ADVANCE_WHY_CHARS} знаков: чем доказано равенство). Выпускаемая разница не пуста — base_advance не ставь. "
+            "base_advanced_at пишет конвейер." + rest + "\n")
 
 
 def brief_release(cfg: Config, t: dict, candidate: str, actor: str, base: dict | None = None) -> str:
@@ -6156,7 +6314,7 @@ def planner_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
 STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate", "release_exhausted", "fix_precheck",
                   "fix_news", "news_catchup", "close_kind", "strategy_hold"}
 RELEASE_FIELDS = ("released_at", "release_evidence", "release_receipt", "release_not_before", "release_candidate", "released_candidate",
-                  "rollback_check", "release_skip", *RELEASE_OUTCOME_FIELDS)
+                  "rollback_check", "release_skip", *RELEASE_OUTCOME_FIELDS, *BASE_ADVANCE_FIELDS)
 
 
 def clear_release_outcome(state: State, board: Any, t: dict) -> None:
@@ -6201,6 +6359,34 @@ def note_failed_start(state: State, failures_key: str) -> None:
     state.save()
 
 
+def apply_base_advance(cfg: Config, state: State, board: Any, data: dict, a: Assessment, t: dict, act: dict,
+                       base: dict) -> dict:
+    """The base_advance action: the candidate must descend from the current base and from the card's own base (git in
+    cfg.root; what git cannot judge is trusted and recorded). Refused: recorded in state (no git re-run each tick),
+    LeanError for the tick's report. Accepted: base_advanced_at + base_advanced_from written once, mirrored in state,
+    and the board base of this tick moves (later dispatches in the same tick get it). Returns the base to use."""
+    tid, cand = t["id"], act["candidate"]
+    recs = state.data.setdefault("base_advance", {})
+    cur = str((base or {}).get("version") or "")
+    ok, note = base_advance_check(cfg.root, cand, [("рабочую версию", cur), ("основу карточки", t.get("base"))])
+    if not ok:
+        recs[tid] = {"candidate": cand, "refused": note, "at": iso()}
+        state.event("base_advance", task_id=tid, candidate=cand, refused=note)
+        state.save()
+        raise LeanError(f"основу не продвигаю: {note}")
+    stamp = iso()
+    fields = {"base_advanced_at": stamp, "base_advanced_from": cur}
+    board.write("task", tid, fields, t["version"])
+    t.update(fields)
+    recs[tid] = {"candidate": cand, "stamped": stamp, "from": cur, "check": note}
+    state.event("base_advance", task_id=tid, candidate=cand, base_from=cur, check=note)
+    state.save()
+    if not str(cfg.release.get("base_cmd") or "").strip():
+        state.data["base"] = resolve_base(cfg, state, data, a.bad_releases, run_cmd=False)
+        return state.data["base"]
+    return base
+
+
 def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) -> list[str]:
     done = []
     base = state.data.get("base") if isinstance(state.data.get("base"), dict) else {}
@@ -6219,7 +6405,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                                 "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "fix_candidate": "return", "release_exhausted": "release", "fix_precheck": "return", "plan": "plan",
                                 "release": "release", "adopt_release": "release", "decide": "decide",
                                 "fix_news": "news", "news_catchup": "news", "news_link": "news", "close_kind": "close",
-                                "strategize": "strategy", "strategy_hold": "strategy"}.get(kind, kind))
+                                "strategize": "strategy", "strategy_hold": "strategy", "base_advance": "release"}.get(kind, kind))
         if not enforce:
             done.append("наблюдение · " + label)
             continue
@@ -6333,6 +6519,8 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                     fields["news_title"] = clip(src["news_title"], NEWS_TITLE_CHARS)
                 board.write("task", tid, fields, t["version"])
                 state.data["news_catchup"].setdefault(tid, {"card": act["source"]})["linked"] = iso()
+            elif kind == "base_advance" and t:
+                base = apply_base_advance(cfg, state, board, data, a, t, act, base)
             elif kind == "reopen" and t:
                 board.write("task", tid, {"status": "open", "hold_resolution": "", "lean_note": "Конвейер: удержание на исполнителе возвращено в очередь как незавершённая работа.",
                                           **stale_release_fields(t)}, t["version"])
