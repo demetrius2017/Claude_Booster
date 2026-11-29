@@ -8,6 +8,7 @@ hold parking, asks inbox, observe mode, stall kill and quota cooldown.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import signal
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -3267,7 +3269,9 @@ def test_release_train_mate_failing_on_combined_version_blocks_the_other(tmp_pat
     a.update({"status": "in_progress", "version": 4})  # a FAILed on m12 and went back to work
     out = mod.assess(data, cfg, state)
     assert not any(x["type"] == "release" for x in out.actions), out.actions
-    assert any(v.startswith("b: общая версия m12 собрана и с a (in_progress)") for v in out.violations), out.violations
+    # a left m12 (back in work) with its change unverified there: m12 is never shipped as is — b rebuilds alone.
+    assert [(x["type"], x["task_id"], x["mates"]) for x in out.actions if x["type"] == "rebuild_alone"] == [("rebuild_alone", "b", ["a"])], out.actions
+    assert not state.data["releases"]["b:m12"].get("unshared")
     a.update({"status": "ready", "version": 5})
     data["entries"] += _probe_audits("a", "m12")  # both pass on m12: one train for both
     out = mod.assess(data, cfg, state)
@@ -3343,6 +3347,153 @@ def test_release_train_mates_on_one_combined_version_ship_in_one_run(tmp_path):
     runs = [[y["task_id"] for y in x.get("cards", [{"task_id": x["task_id"]}])] for x in res.actions if x["type"] == "release"]
     # m is deployed once, for exactly its mates; c and d form the second train.
     assert runs == [["a", "b"], ["c", "d"]]
+
+
+def _aging_board(mod, state, old_minutes):
+    """Card o (P2) checked old_minutes ago, card n (P1) checked just now; one release slot."""
+    o = {"id": "o", "version": 1, "status": "ready", "candidate": "vo", "priority": "P2"}
+    n = {"id": "n", "version": 1, "status": "ready", "candidate": "vn", "priority": "P1"}
+    state.data["awaiting_release"] = {
+        "o:vo": {"task_id": "o", "candidate": "vo", "since": mod.iso(mod.now() - timedelta(minutes=old_minutes))},
+        "n:vn": {"task_id": "n", "candidate": "vn", "since": mod.iso(mod.now() - timedelta(minutes=1))}}
+    return {"tasks": [o, n], "entries": _probe_audits("o", "vo") + _probe_audits("n", "vn")}
+
+
+def test_release_aging_beats_priority_after_release_wait_minutes(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "ready = 4\nrelease_slots = 1\nrelease_wait_minutes = 60", extra_toml='[release]\nmode = "executor"\n')
+    res = mod.assess(_aging_board(mod, state, 61), cfg, state)
+    assert [x["task_id"] for x in res.actions if x["type"] == "release"] == ["o"]  # older than the andon: before the P1
+    assert {x["task_id"]: x.get("slot") for x in res.awaiting}["n"] is True
+
+
+def test_release_no_aging_before_release_wait_minutes(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "ready = 4\nrelease_slots = 1\nrelease_wait_minutes = 60", extra_toml='[release]\nmode = "executor"\n')
+    res = mod.assess(_aging_board(mod, state, 59), cfg, state)
+    assert [x["task_id"] for x in res.actions if x["type"] == "release"] == ["n"]  # priority still decides
+
+
+def test_release_aged_cards_go_oldest_first(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "ready = 4\nrelease_slots = 1\nrelease_wait_minutes = 60", extra_toml='[release]\nmode = "executor"\n')
+    data = _aging_board(mod, state, 200)
+    state.data["awaiting_release"]["n:vn"]["since"] = mod.iso(mod.now() - timedelta(minutes=90))
+    res = mod.assess(data, cfg, state)
+    assert [x["task_id"] for x in res.actions if x["type"] == "release"] == ["o"]
+
+
+def _recombined_pair(mod, state):
+    state.data["releases"] = {"c:m": {"recombined": 1}, "p:m": {"recombined": 1}}
+    c = {"id": "c", "version": 3, "status": "ready", "candidate": "m", "release_candidate": "m", "priority": "P1"}
+    p = {"id": "p", "version": 3, "status": "ready", "candidate": "m", "release_candidate": "m", "priority": "P2"}
+    return c, p
+
+
+def test_stale_recombined_lock_released_when_mate_released_elsewhere(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "ready = 4\nrelease_slots = 1", extra_toml='[release]\nmode = "executor"\nbatch = 2\n')
+    c, p = _recombined_pair(mod, state)
+    p.update({"status": "released", "candidate": "p2", "release_candidate": "p2", "released_at": mod.iso(), "version": 4})
+    d = {"id": "d", "version": 1, "status": "ready", "candidate": "d1", "priority": "P3"}
+    ent = _probe_audits("c", "m") + _probe_audits("p", "m") + _probe_audits("p", "p2") + _probe_audits("d", "d1")
+    res = mod.assess({"tasks": [c, p, d], "entries": ent}, cfg, state)
+    rel = [x for x in res.actions if x["type"] == "release"]
+    # No longer shared: c is a normal card again (it may share a train with d); no owner violation about m.
+    assert [[y["task_id"] for y in x.get("cards", [{"task_id": x["task_id"]}])] for x in rel] == [["c", "d"]], rel
+    assert not any("общая версия m" in v for v in res.violations), res.violations
+    rec = state.data["releases"]["c:m"]
+    assert rec["recombined"] == 1 and "p (выпущена, p2)" in rec["unshared"]["why"]
+    assert not mod.shared_recombined(rec) and mod.release_stop_return_due(cfg, state, c, "m")
+    # The mark is decided afresh: p back on m (still probing there) restores the lock.
+    p.update({"status": "ready", "candidate": "m", "release_candidate": "m", "released_at": "", "version": 5})
+    res = mod.assess({"tasks": [c, p, d], "entries": _probe_audits("c", "m") + _probe_audits("d", "d1")}, cfg, state)
+    assert "unshared" not in state.data["releases"]["c:m"] and mod.shared_recombined(state.data["releases"]["c:m"])
+    assert {x["task_id"]: x.get("reprobe") for x in res.awaiting}["c"] == ["p"]
+
+
+def _stale_mate_rebuilds(mod, cfg, state, c, p, ent):
+    res = mod.assess({"tasks": [c, p], "entries": ent}, cfg, state)
+    assert not any(x["type"] == "release" for x in res.actions), res.actions
+    assert [(x["task_id"], x["mates"]) for x in res.actions if x["type"] == "rebuild_alone"] == [("c", ["p"])], res.actions
+    assert "unshared" not in state.data["releases"]["c:m"]
+
+
+def test_mate_released_elsewhere_without_pass_on_combined_version_forces_rebuild(tmp_path):
+    # p FAILed on m, was fixed and released on p2: m carries p's rejected copy — never shipped, c rebuilds alone.
+    mod, cfg, state = _offline(tmp_path, "ready = 4\nrelease_slots = 1", extra_toml='[release]\nmode = "executor"\n')
+    c, p = _recombined_pair(mod, state)
+    p.update({"status": "released", "candidate": "p2", "release_candidate": "p2", "released_at": mod.iso(), "version": 4})
+    fail = [{**e, "verdict": "FAIL"} for e in _probe_audits("p", "m")]
+    for ent in (_probe_audits("c", "m") + _probe_audits("p", "p2"), _probe_audits("c", "m") + fail + _probe_audits("p", "p2")):
+        state.data["returns"].clear()
+        _stale_mate_rebuilds(mod, cfg, state, c, p, ent)
+
+
+@pytest.mark.parametrize("fields", [
+    {"status": "done", "release_skip": "проверка без выпуска", "candidate": "p2"},
+    {"status": "done", "strategy_verdict": "reject", "candidate": ""},
+    {"status": "open", "candidate": "m"},  # back in work after PASS on m: its change there is being redone
+])
+def test_mate_left_without_a_release_is_never_shipped_from_the_combined_version(tmp_path, fields):
+    mod, cfg, state = _offline(tmp_path, "ready = 4\nrelease_slots = 1", extra_toml='[release]\nmode = "executor"\n')
+    c, p = _recombined_pair(mod, state)
+    p.update({"release_candidate": "", "version": 4, **fields})
+    _stale_mate_rebuilds(mod, cfg, state, c, p, _probe_audits("c", "m") + _probe_audits("p", "m"))
+
+
+def test_mate_ready_elsewhere_needs_its_output_gate_on_the_combined_version(tmp_path):
+    mod, cfg, state = _strategy(tmp_path, extra='[release]\nmode = "executor"')
+    c, p = _recombined_pair(mod, state)
+    for t in (c, p):
+        t.update({"title": t["id"], "criterion": "к", "news_title": f"{t['id']} сам"})
+    c.update({"strategy_release": "ok", "strategy_release_candidate": "m", "strategy_release_fp": mod.strategy_release_fp(cfg, c)})
+    p.update({"candidate": "p2", "release_candidate": "", "version": 4,
+              "strategy_release": "ok", "strategy_release_candidate": "p2", "strategy_release_fp": mod.strategy_release_fp(cfg, p)})
+    ent = _probe_audits("c", "m") + _probe_audits("p", "m") + _probe_audits("p", "p2")
+    _stale_mate_rebuilds(mod, cfg, state, c, p, ent)  # PASS on m, but the strategist let p out on p2 only
+    state.data["returns"].clear()
+    pb = {**p, "strategy_release": "block", "strategy_release_candidate": "m"}
+    pb["strategy_release_fp"] = mod.strategy_release_fp(cfg, pb)
+    _stale_mate_rebuilds(mod, cfg, state, c, pb, ent)  # stopped by the strategist on m
+
+
+def test_recombined_lock_held_while_mate_still_probed_on_the_combined_version(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "ready = 4\nrelease_slots = 1", extra_toml='[release]\nmode = "executor"\nbatch = 2\n')
+    c, p = _recombined_pair(mod, state)
+    d = {"id": "d", "version": 1, "status": "ready", "candidate": "d1", "priority": "P3"}
+    res = mod.assess({"tasks": [c, p, d], "entries": _probe_audits("c", "m") + _probe_audits("d", "d1")}, cfg, state)
+    assert {x["task_id"]: x.get("reprobe") for x in res.awaiting}["c"] == ["p"]
+    assert [x["task_id"] for x in res.actions if x["type"] == "release"] == ["d"]  # c never rides without p's check
+    assert not state.data["releases"]["c:m"].get("unshared")
+
+
+def test_combined_version_with_unverified_mate_change_is_never_shipped_as_is(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "ready = 4\nrelease_slots = 1", extra_toml='[release]\nmode = "executor"\nbatch = 2\n')
+    cfg.enforce = True
+    c, p = _recombined_pair(mod, state)
+    p.update({"status": "ready", "candidate": "p2", "version": 4})  # p moved to its own version, never verified on m
+    data = {"tasks": [c, p], "entries": _probe_audits("c", "m") + _probe_audits("p", "p2")}
+    res = mod.assess(data, cfg, state)
+    assert not any(x["type"] == "release" and "c" in [y["task_id"] for y in x.get("cards", [{"task_id": x["task_id"]}])]
+                   for x in res.actions), res.actions
+    rb = [x for x in res.actions if x["type"] == "rebuild_alone"]
+    assert [(x["task_id"], x["candidate"], x["mates"]) for x in rb] == [("c", "m", ["p"])]
+    assert not state.data["releases"]["c:m"].get("unshared")
+    board = _Writes()
+    state.data["base"] = {"version": "b7"}
+    done = mod.apply(cfg, state, board, data, dataclasses.replace(res, actions=rb))
+    assert any(d_.startswith("сделано · rebuild_alone c") for d_ in done), done
+    fields = next(w[2] for w in board.writes if w[1] == "c")
+    assert fields["status"] == "open" and "b7" in fields["lean_note"] and "p" in fields["lean_note"]
+    # Back in ready on m again (rebuild ignored): still never shipped, the owner decides.
+    res = mod.assess(data, cfg, state)
+    assert not any(x["type"] in {"release", "rebuild_alone"} and x["task_id"] == "c" for x in res.actions), res.actions
+    assert any(v.startswith("c: общая версия m снова готова") for v in res.violations), res.violations
+    q = [x for x in res.actions if x["type"] == "release_exhausted" and x["task_id"] == "c"]
+    assert len(q) == 1 and q[0]["key"] == "recombined-rebuild-ignored:c:m", res.actions  # a question to the owner, once
+    board = _Writes()
+    mod.apply(cfg, state, board, data, dataclasses.replace(res, actions=q))
+    fields = next(w[2] for w in board.writes if w[1] == "c")
+    assert fields["status"] == "hold" and "без пересборки" in fields["lean_note"]
+    res = mod.assess(data, cfg, state)
+    assert not any(x["type"] == "release_exhausted" and x["task_id"] == "c" for x in res.actions)
 
 
 # --- News is part of done; production base ---------------------------------------------------------------------

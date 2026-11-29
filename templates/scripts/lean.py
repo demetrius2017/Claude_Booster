@@ -1520,15 +1520,23 @@ def count_return(cfg: Config, state: State, t: dict, rec: dict) -> dict:
     return rec
 
 
+def shared_recombined(rel: Any) -> bool:
+    """A release record of a card a release train returned on a combined version (rel["recombined"]) that is still shared
+    with its mates. Once every mate has left that version (released or ready elsewhere, back in work) and none of their
+    changes on it is unverified and outside production, assess() marks it rel["unshared"] ({at, why}): the card is a
+    normal single card again. The recombined count stays (it bounds RELEASE_RECOMBINE_LIMIT and blocks adopt_release)."""
+    return isinstance(rel, dict) and bool(rel.get("recombined")) and not rel.get("unshared")
+
+
 def strategy_rework_due(cfg: Config, state: State, tid: str, cand: str = "", t: dict | None = None) -> bool:
     """A strategist block returns the card to work instead of the owner once per card and criterion version: no
     earlier rework under this criterion (state["returns"] strategy-rework:<id>:<candidate>, dispatched rework_crit)
     and returns left under this criterion (limits.max_returns, shared with probe FAILs) and across all criteria
     (returns_cap). Never for a card a release train returned on a combined version (releases[<id>:<cand>]["recombined"]):
     that version carries its mates' changes too, a rework would leave them waiting on a version nobody can ship — the
-    owner decides."""
+    owner decides (shared_recombined: a version no mate shares any more is a normal card's)."""
     rel = (state.data.get("releases") or {}).get(f"{tid}:{cand}") if cand else None
-    if isinstance(rel, dict) and rel.get("recombined"):
+    if shared_recombined(rel):
         return False
     d = state.data["dispatched"].get(tid) if isinstance(state.data["dispatched"].get(tid), dict) else {}
     reworked = any(str(k).startswith(f"strategy-rework:{tid}:") for k in state.data["returns"])
@@ -3163,13 +3171,24 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     # being probed there (not all PASS, no FAIL): the train ships them together, never the version half-checked.
     # Mates are the other cards a train returned on the same version (releases[mate:version]["recombined"]), wherever
     # they are now: released there or ready with all PASS there — fine; still being probed there — wait; anything else
-    # (FAIL, returned to work, hold, another candidate, probes ran without PASS) — the version is not checked for every
-    # change it carries: no automatic release, the owner decides.
-    def train_mates(t: dict, cand: str) -> tuple[list, list]:
-        mine = releases.get(f"{t['id']}:{cand}")
-        if not isinstance(mine, dict) or not mine.get("recombined"):
-            return [], []
-        waiting, blocked = [], []
+    # (FAIL, hold, probes ran without PASS, or another mate left the version while one is still on it) — the version is
+    # not checked for every change it carries: no automatic release, the owner decides.
+    # A stale lock: when EVERY mate has left the version (released or ready on another candidate, back in work), the
+    # version is no longer shared. If each mate's change on it is verified there — all PASS on the version, and the mate
+    # is really released elsewhere (not closed by release_skip or a strategist reject) or is ready/hold elsewhere with its
+    # output gate passed for this version — the card is marked unshared and goes on as a normal single card: its release
+    # run's preflight (cmd: exit 76) rebuilds it on the production base when the version lacks it. Otherwise (a mate's
+    # change there FAILed, was never checked there, was stopped by the strategist, or is being reworked) the version is
+    # never shipped as is: the card goes back to work to rebuild only its own change on the base, once per version; a
+    # card back on the same version after that is a question to the owner. The mark is decided afresh every tick: a mate
+    # back on the version restores the lock.
+    def train_mate_list(t: dict, cand: str) -> list:
+        """(mate id, mate card, where): "on" — still on the version (ready or hold on it, or released there),
+        "prod" — left it and released elsewhere (its change is in production), "off" — left it otherwise."""
+        own = releases.get(f"{t['id']}:{cand}")
+        if not (isinstance(own, dict) and own.get("recombined")):
+            return []
+        out = []
         for k, v in releases.items():
             mid = str(k)[: -len(cand) - 1] if str(k).endswith(f":{cand}") else ""
             if not mid or mid == t["id"] or not isinstance(v, dict) or not v.get("recombined"):
@@ -3178,10 +3197,39 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             if o is None:
                 continue  # left the board (or the line's view): nothing ships on its behalf
             ocand = str(o.get("candidate") or "").strip()
+            if o.get("status") in {"released", "done"} and not (release_skipped(o) or strategy_rejected(o)):
+                where = "on" if (str(o.get("release_candidate") or "").strip() or ocand) == cand else "prod"
+            else:
+                where = "on" if o.get("status") in {"ready", "hold"} and ocand == cand else "off"
+            out.append((mid, o, where))
+        return out
+
+    def passed_on(mid: str, cand: str) -> bool:
+        have = probes_by_task.get(mid, {}).get(cand, {})
+        return bool(required) and all(have.get(x, {}).get("verdict") == "PASS" for x in required)
+
+    def left_verified(mid: str, o: dict, where: str, cand: str) -> bool:
+        """A mate that left the version: is its change carried by the version verified there? All PASS on the version,
+        and either released elsewhere ("prod") or ready/hold elsewhere with its output gate passed for this version.
+        A mate in work, closed without a release or rejected: its change on the version is not to be shipped."""
+        if not passed_on(mid, cand):
+            return False
+        if where == "prod":
+            return True
+        if o.get("status") not in {"ready", "hold"}:
+            return False
+        if not strat_gate:
+            return True
+        return strategy_release_state(cfg, o, cand, seen.get(mid)) in {"pass", "exempt"}
+
+    def train_mates(t: dict, cand: str) -> tuple[list, list]:
+        waiting, blocked = [], []
+        for mid, o, where in train_mate_list(t, cand):
+            ocand = str(o.get("candidate") or "").strip()
             have = probes_by_task.get(mid, {}).get(cand, {})
             all_pass = bool(required) and all(have.get(x, {}).get("verdict") == "PASS" for x in required)
-            if o.get("status") in {"released", "done"} and (str(o.get("release_candidate") or "").strip() or ocand) == cand:
-                continue
+            if where == "on" and o.get("status") in {"released", "done"}:
+                continue  # released on the version itself (a release_skip or strategist reject is "off": blocked below)
             if o.get("status") == "ready" and ocand == cand:
                 msr = strat_out.get(mid, (cand, "pass"))[1]
                 if all_pass and msr in {"pass", "exempt"}:
@@ -3200,6 +3248,38 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         return waiting, blocked
     kept = []
     for x in eligible:
+        mates = train_mate_list(x[0], x[1])
+        rel_x = releases.get(x[2]) if isinstance(releases.get(x[2]), dict) else {}
+        if mates and all(w != "on" for *_, w in mates):
+            raw = [mid for mid, o, w in mates if not left_verified(mid, o, w, x[1])]
+            moved = ", ".join(f"{mid} ({'выпущена' if w == 'prod' else o.get('status')}"
+                              f"{', ' + str(o.get('candidate') or '').strip() if str(o.get('candidate') or '').strip() != x[1] else ''})"
+                              for mid, o, w in mates)
+            if raw:
+                # The version carries a mate's change that is not verified on it: never shipped as is.
+                rel_x.pop("unshared", None)
+                owner_wait[x[0]["id"]] = "release"
+                rkey = f"recombined-rebuild:{x[0]['id']}:{x[1]}"
+                if rkey in state.data["returns"]:
+                    why_rb = (f"общая версия {x[1]} снова готова и несёт непроверенные изменения {', '.join(raw)} — "
+                              "пересборка уже была")
+                    violations.append(f"{x[0]['id']}: {why_rb}, нужен владелец")
+                    qkey = f"recombined-rebuild-ignored:{x[0]['id']}:{x[1]}"
+                    if qkey not in state.data["returns"]:  # a card left in ready is invisible to the owner-decision agent
+                        actions.append({"type": "release_exhausted", "task_id": x[0]["id"], "key": qkey, "candidate": x[1],
+                                        "why": why_rb, "note": "Конвейер: общая версия снова готова без пересборки — вопрос владельцу."})
+                else:
+                    actions.append({"type": "rebuild_alone", "task_id": x[0]["id"], "candidate": x[1], "key": rkey, "mates": raw,
+                                    "why": f"соседи ушли с общей версии {x[1]} ({moved}), в ней непроверенные изменения "
+                                           f"{', '.join(raw)}: возврат на пересборку только своего изменения поверх рабочей версии"})
+                continue
+            why = f"все соседи ушли с общей версии {x[1]}: {moved} — версия больше не общая, карточка выпускается как обычная"
+            prev = rel_x.get("unshared") if isinstance(rel_x.get("unshared"), dict) else {}
+            rel_x["unshared"] = {"at": prev.get("at") or iso(now_), "why": clip(why, 240)}
+            x[3]["unshared"] = why
+            kept.append(x)
+            continue
+        rel_x.pop("unshared", None)  # a mate is back on the version (or none left the board view): the lock holds again
         waiting, blocked = train_mates(x[0], x[1])
         if blocked:
             owner_wait[x[0]["id"]] = "release"
@@ -3209,16 +3289,29 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             x[3]["reprobe"] = waiting
         else:
             kept.append(x)
-    eligible = kept
-    # One release run per free slot, for up to release.batch eligible cards in priority order (a release train);
+    # Release order with aging: a card waiting for release (awaiting_release since) longer than
+    # limits.release_wait_minutes (the release andon) goes before newer cards regardless of priority, oldest first;
+    # the others go by priority, then by how long they wait. Without aging newly checked cards of equal or higher
+    # priority would take the one free slot every tick and starve an older card.
+    wait_limit = timedelta(minutes=float(cfg.limits["release_wait_minutes"]))
+
+    def release_order(x: tuple) -> tuple:
+        since = parse_ts(x[3].get("since")) or now_
+        if now_ - since > wait_limit:
+            return (0, since, x[0]["id"])
+        return (1, PRIORITY_RANK.get(x[0].get("priority"), 9), since, prio_key(x[0]))
+    for x in kept:
+        if now_ - (parse_ts(x[3].get("since")) or now_) > wait_limit:
+            x[3]["aged"] = True
+    eligible = sorted(kept, key=release_order)
+    # One release run per free slot, for up to release.batch eligible cards in release order (a release train);
     # batch = 1 is one card per run. Cards past the free slots wait for a slot. Cards a train returned on one combined
     # version (recombined there) form their own run, all together and nothing else: that version is checked for exactly
     # them, so it is deployed once, and adding another card would force yet another combined version.
     size = int(cfg.release.get("batch") or 1)
 
     def recombined_on(x: tuple) -> bool:
-        r = releases.get(x[2])
-        return isinstance(r, dict) and bool(r.get("recombined"))
+        return shared_recombined(releases.get(x[2]))
     chunks, pending = [], list(eligible)
     while pending:
         head = pending.pop(0)
@@ -5580,7 +5673,7 @@ def release_stop_return_due(cfg: Config, state: State, t: dict, cand: str) -> bo
     within the card's return budget (limits.max_returns per criterion version, returns_cap in total). Never for a version a
     release train combined (its mates' changes ride on it: the owner decides)."""
     rel = (state.data.get("releases") or {}).get(f"{t['id']}:{cand}")
-    if f"release-stop:{t['id']}:{cand}" in state.data["returns"] or (isinstance(rel, dict) and rel.get("recombined")):
+    if f"release-stop:{t['id']}:{cand}" in state.data["returns"] or shared_recombined(rel):
         return False
     n, total, _ = card_returns(cfg, state, t)
     return n < int(cfg.limits["max_returns"]) and total < returns_cap(cfg)
@@ -5610,7 +5703,7 @@ def release_stop_effect(cfg: Config, state: State, t: dict, cand: str, rel: dict
     if not release_stop_return_due(cfg, state, t, cand):
         if key in state.data["returns"]:
             why = f"{tid}: выпуск {cand} снова {RELEASE_STOP_LABEL} ({clip(reason, 120)}) — возврат в работу уже был, удержание у владельца"
-        elif rel.get("recombined"):
+        elif shared_recombined(rel):
             why = (f"{tid}: выпуск {cand} {RELEASE_STOP_LABEL} ({clip(reason, 120)}) — версия собрана поездом выпуска вместе с "
                    "другими карточками, удержание у владельца")
         else:
@@ -6315,7 +6408,7 @@ def planner_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
 # ───────────────────────────── actions ───────────────────────────────
 
 STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate", "release_exhausted", "fix_precheck",
-                  "fix_news", "news_catchup", "close_kind", "strategy_hold"}
+                  "rebuild_alone", "fix_news", "news_catchup", "close_kind", "strategy_hold"}
 RELEASE_FIELDS = ("released_at", "release_evidence", "release_receipt", "release_not_before", "release_candidate", "released_candidate",
                   "rollback_check", "release_skip", *RELEASE_OUTCOME_FIELDS, *BASE_ADVANCE_FIELDS)
 
@@ -6408,7 +6501,8 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                                 "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "fix_candidate": "return", "release_exhausted": "release", "fix_precheck": "return", "plan": "plan",
                                 "release": "release", "adopt_release": "release", "decide": "decide",
                                 "fix_news": "news", "news_catchup": "news", "news_link": "news", "close_kind": "close",
-                                "strategize": "strategy", "strategy_hold": "strategy", "base_advance": "release"}.get(kind, kind))
+                                "strategize": "strategy", "strategy_hold": "strategy", "base_advance": "release",
+                                "rebuild_alone": "release"}.get(kind, kind))
         if not enforce:
             done.append("наблюдение · " + label)
             continue
@@ -6483,7 +6577,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 board.write("task", tid, {"status": "hold", "blocker_owner": "владелец", "hold_resolution": "mixed",
                                           "due": iso(now() + timedelta(days=1)),
                                           "blocker": clip(f"Конвейер: {act['why']}. Решить: выпустить иначе, закрыть как «нечего выпускать» (done + release_skip) или вернуть в работу.", 500),
-                                          "lean_note": "Конвейер: выпуск не удался по лимиту попыток — вопрос владельцу."}, t["version"])
+                                          "lean_note": act.get("note") or "Конвейер: выпуск не удался по лимиту попыток — вопрос владельцу."}, t["version"])
                 state.data["returns"][act["key"]] = iso()
             elif kind == "fix_candidate" and t:
                 board.write("task", tid, {"status": "open", "lean_note": "Конвейер: в поле candidate нужен один идентификатор результата (хеш или id квитанции, коммит документа) без подписей. Исправь поле и верни карточку в ready." if result_kind(cfg, t) else "Конвейер: в поле candidate нужна точная версия одним идентификатором (коммит, образ или «коммит/образ»), без подписей. Исправь поле и верни карточку в ready; повторная сборка не нужна, если версия уже есть.",
@@ -6495,6 +6589,24 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                     f"({cfg.release['precheck_cmd']}) на этой версии, приложи квитанцию в evidence и запиши precheck_candidate "
                     "равным candidate; отказ — измени работу или hold с причиной контроллера. Затем верни карточку в ready.", 320),
                     **stale_release_fields(t)}, t["version"])
+                state.data["returns"][act["key"]] = iso()
+            elif kind == "rebuild_alone" and t:
+                # A combined version no mate shares any more carries a mate's unverified change: rebuild only this card's
+                # change on the production base (bounded per base by note_rebase, like the release preflight), then probes.
+                bver = str((base or {}).get("version") or "")
+                n = note_rebase(state, tid, bver)
+                mates = ", ".join(act.get("mates") or []) or "соседей"
+                if n > RELEASE_RECOMBINE_LIMIT:
+                    board.write("task", tid, {"status": "hold", "blocker_owner": "владелец", "hold_resolution": "mixed",
+                                              "due": iso(now() + timedelta(days=1)),
+                                              "blocker": clip(f"Конвейер: общая версия {act['candidate']} несёт непроверенные изменения {mates}, "
+                                                              f"а пересборка поверх рабочей версии {bver or '(неизвестна)'} уже была {n - 1} раз. "
+                                                              "Решить: разделить изменения или выпустить иначе.", 500)}, t["version"])
+                else:
+                    board.write("task", tid, {"status": "open", **stale_release_fields(t), "lean_note": clip(
+                        f"Конвейер: общая версия {act['candidate']} больше не общая — соседи ушли с неё, а их изменения {mates} в ней "
+                        f"не проверены и не выпущены. Пересобери только своё изменение поверх рабочей версии {bver or '(найди её по процедуре проекта)'} "
+                        "и верни карточку в ready с новой candidate.", 320)}, t["version"])
                 state.data["returns"][act["key"]] = iso()
             elif kind == "fix_news" and t:
                 how = ("запись новости в ленте в той же версии" if cfg.news["mode"] == "in_release" else "текст новости")
