@@ -559,7 +559,9 @@ def load_news(value: Any, release: dict | None = None) -> dict:
 
 
 DECIDER_DEFAULTS = {"enabled": False, "owner_names": [], "batch": 5}
-DECIDER_FALLBACKS = ("владелец", "автор задачи")  # generic addressees the conveyor itself writes
+# Generic addressees the conveyor itself writes, plus the decider's own role names: workers address questions to
+# "lean-decider" / "решающий" by role, and such a hold must reach the decider, not sit unanswered.
+DECIDER_FALLBACKS = ("владелец", "автор задачи", "lean-decider", "decider", "решающий")
 
 
 def load_decider(value: Any) -> dict:
