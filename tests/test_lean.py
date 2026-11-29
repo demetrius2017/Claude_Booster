@@ -8603,6 +8603,13 @@ def test_kaizen_brief_carries_the_exact_evidence(tmp_path):
     incs = [dict(v, key=k) for k, v in mod.kaizen_state(state)["incidents"].items()]
     rel = mod.kaizen_report_rel(cfg, [i["key"] for i in incs])
     assert rel.startswith("reports/kaizen/") and rel.endswith("_stopped-ct-2a3afdc7.md"), rel
+    assert mod.re.fullmatch(r"reports/kaizen/\d{4}-\d{2}-\d{2}_\d{6}_stopped-ct-2a3afdc7\.md", rel), rel
+    (cfg.root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (cfg.root / rel).write_text("прошлый разбор", encoding="utf-8")
+    fixed = mod.datetime.strptime(rel.split("/")[-1][:17], "%Y-%m-%d_%H%M%S").astimezone()
+    rel2 = mod.kaizen_report_rel(cfg, [i["key"] for i in incs], fixed)
+    assert rel2 == rel[:-3] + "-2.md", (rel, rel2)  # an existing report is never handed to a new run
+    (cfg.root / rel).unlink()
     brief = mod.brief_kaizen(cfg, state, {"tasks": [card], "entries": entries}, incs, rel)
     assert brief.splitlines()[0] == "# Задание конвейера · разбор потерь · случаев 1"
     assert "### stopped:ct:2a3afdc7 · выпуск остановлен до переключения · карточка ct · версия 2a3afdc7" in brief

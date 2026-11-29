@@ -8415,12 +8415,19 @@ def kaizen_line(cfg: Config, state: State, why: str | None, batch: list) -> str:
 
 
 def kaizen_report_rel(cfg: Config, keys: list, now_: datetime | None = None) -> str:
-    """The exact report path lean dictates: <out_dir>/<date>_<key>.md (a batch: the first key plus -and-<n>)."""
+    """The exact report path lean dictates: <out_dir>/<date>_<HHMMSS>_<key>.md (a batch: the first key plus -and-<n>).
+    Every run gets its own file: the time stamp and, should that name exist, a -2, -3 … suffix. A reused name let a
+    later run (a retry, a replay of the same window) patch the earlier analysis instead of writing a fresh one."""
     s = slug(str(keys[0]) if keys else "batch")
     s = "incident" if s == "project" else s
     if len(keys) > 1:
         s += f"-and-{len(keys) - 1}"
-    return f"{cfg.kaizen['out_dir']}/{(now_ or now()).astimezone().strftime('%Y-%m-%d')}_{s}.md"
+    base = f"{cfg.kaizen['out_dir']}/{(now_ or now()).astimezone().strftime('%Y-%m-%d_%H%M%S')}_{s}"
+    rel, n = f"{base}.md", 1
+    while (cfg.root / rel).exists():
+        n += 1
+        rel = f"{base}-{n}.md"
+    return rel
 
 
 KAIZEN_SIDE_EVENTS = ("error", "cleanup", "capacity", "resource_start", "resource_stop", "resource_cleanup")
@@ -8650,7 +8657,7 @@ def brief_kaizen(cfg: Config, state: State, data: dict, incidents: list, report_
 
 ## Правила
 1. Файл отчёта: {report_rel}
-   Markdown: по каждому случаю — что произошло (со ссылками на время событий), пять «почему» до корня, класс потери, доказательства, есть ли контрмера и где. Создай папку, если её нет.
+   Markdown: по каждому случаю — что произошло (со ссылками на время событий), пять «почему» до корня, класс потери, доказательства, есть ли контрмера и где. Создай папку, если её нет. Это новый файл этого разбора: пиши анализ заново, не копируй и не правь прошлые отчёты разбора потерь — прежний вывод не доказательство.
 2. Пять «почему»: спускайся до корня, который снимает изменение процесса или кода (правило стандарта, проверка в предпроверке, владелец жизненного цикла ресурса, мониторинг), а не «исполнитель ошибся» или «так получилось». Причина, а не симптом: если исполнитель чинил только пример из пробы, корень — почему правило не дошло до класса ошибок.
 3. Класс потери — ровно одно из: {", ".join(KAIZEN_LOSSES)}.
 4. Доказательства — время событий из журнала выше (ISO), поля карточки, аудиты, пути квитанций; не выдумывай фактов. Неизвестное назови неопределённостью и какой факт её снимет.
