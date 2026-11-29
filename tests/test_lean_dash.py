@@ -402,3 +402,18 @@ def test_shared_resources_are_a_station_with_load_and_read_only(dash, lean, proj
     assert snap["resources"][0]["held"] == 0 and snap["resources"][0]["level"] == "idle"
     page = (ROOT / "templates" / "scripts" / "lean_dash.html").read_text(encoding="utf-8")
     assert "Общие ресурсы" in page and "renderResources" in page
+
+
+def test_pending_base_advance_is_shown_next_to_the_base(dash, lean, project, tmp_path):
+    """«основа: X; ожидают в production: Y (card)» while an advance waits in production; nothing extra without one."""
+    now_ = lean.now()
+    state = lean.State(tmp_path / "st")
+    snap = dash.build_snapshot(lean, project, state, fixture_board(now_), [], now_)
+    assert snap["base"] == {"version": "", "line": "", "pending": []}
+    state.data["base"] = {"version": "583f7e19", "source": "release.base_cmd",
+                          "pending": [{"task_id": "fixture-sha", "candidate": "bc572dbe", "at": iso(now_)}]}
+    snap = dash.build_snapshot(lean, project, state, fixture_board(now_), [], now_)
+    assert snap["base"]["line"] == "основа: 583f7e19 (release.base_cmd); ожидают в production: bc572dbe (fixture-sha)"
+    assert snap["base"]["pending"] == [{"task_id": "fixture-sha", "candidate": "bc572dbe"}]
+    page = (Path(dash.__file__).parent / "lean_dash.html").read_text(encoding="utf-8")
+    assert 'id="andon-base"' in page and "base.pending" in page

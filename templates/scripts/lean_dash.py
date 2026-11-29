@@ -357,12 +357,17 @@ def build_snapshot(lean, cfg, state, data: dict | None, history: list[dict], now
     asks = asks_block(lean, a.groups, now_)
     last_tick = state.data.get("last_tick") if isinstance(state.data.get("last_tick"), dict) else {}
     resources = resources_block(lean, cfg, state, now_)
+    base = state.data.get("base") if isinstance(state.data.get("base"), dict) else {}
+    pending = [{"task_id": str(x.get("task_id") or ""), "candidate": lean.clip(short_ids(str(x.get("candidate") or "")), 48)}
+               for x in (base.get("pending") or []) if isinstance(x, dict) and x.get("candidate")]
+    base_view = {"version": lean.clip(short_ids(str(base.get("version") or "")), 48), "line": lean.base_status(base) if base else "",
+                 "pending": pending}
     snap = {
         "schema": 1, "project": cfg.name, "generated_at": _iso(now_), "board_url": cfg.url,
         "board_ok": data is not None and not error, "error": error, "stale_board_at": stale_at,
         "andon": andon, "flow": flow, "stations": [stations[k] for k, _ in STATIONS], "siding": stations["people"],
         "agents": agents, "takt": takt, "cfd": cfd, "swimlanes": swim, "asks": asks, "resources": resources,
-        "counts": _counts(stations),
+        "base": base_view, "counts": _counts(stations),
         "metrics": {k: a.metrics.get(k) for k in ("queue", "in_progress", "ready", "holds", "asks", "asks_overdue",
                                                   "released_24h", "released_7d", "lead_hours_median", "idle_minutes",
                                                   "closed_by_kind_24h", "closed_no_release_24h", "strategist",

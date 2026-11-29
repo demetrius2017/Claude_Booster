@@ -441,8 +441,10 @@ def test_hold_parking_and_asks(h: Harness):
 def test_release_gate_without_probes(tmp_path):
     h = Harness(tmp_path, board_required_probes=())
     h.post("task", "early", {"title": "Рано", "status": "ready", "candidate": "v3"}, 0)
-    h.tick()  # observe ready, spawn probes (fake PASS by default) -- but owner jumps ahead:
+    # Silent probes set before the tick: set after it, a probe the tick already spawned could read the old (PASS)
+    # scenario or a half-written file — the earlier flake.
     h.set_scenario(probe={"ui": "silent", "api": "silent"})
+    h.tick()  # observe ready, spawn the (silent) probes -- but the owner jumps ahead:
     h.wait_workers()
     t = h.task("early")
     h.post("task", "early", {"status": "released"}, t["version"])
@@ -4406,8 +4408,9 @@ def test_base_advance_moves_the_base_and_the_next_executor_builds_on_it(tmp_path
         assert any(a.startswith("сделано · base_advance g1") for a in out["actions"]), out["actions"]
         t = h.task("g1")
         assert t["status"] == "done" and t["base_advanced_at"] and t["base_advanced_from"] == "f00d123", t
-        assert not t.get("released_at") and h.state()["base"]["version"] == "v1"
-        assert h.state()["base"]["source"] == "продвинута без выпуска: g1"
+        # Production stays f00d123; the advance is pending until production contains it.
+        assert not t.get("released_at") and h.state()["base"]["version"] == "f00d123"
+        assert [(x["task_id"], x["candidate"]) for x in h.state()["base"]["pending"]] == [("g1", "v1")]
         stamped = t["base_advanced_at"]
         out = h.tick()  # stamped once: no second action, not a release in the pace
         assert not any("base_advance" in a for a in out["actions"]) and h.task("g1")["base_advanced_at"] == stamped
@@ -4415,8 +4418,8 @@ def test_base_advance_moves_the_base_and_the_next_executor_builds_on_it(tmp_path
         assert not [v for v in out["violations"] if v.startswith("g1")], out["violations"]
         h.post("task", "w1", {"title": "Работа", "status": "open", "criterion": "к"}, 0)
         brief = h.line("brief", "w1").stdout
-        assert "Рабочая версия (в рабочей среде): v1 (продвинута без выпуска: g1)" in brief
-        assert "основа: v1 (продвинута без выпуска: g1)" in h.line("status").stdout
+        assert "Рабочая версия (в рабочей среде): f00d123" in brief and "продвижения без выпуска: v1 (g1)" in brief
+        assert "основа: f00d123 (доска, выпуск prev); ожидают в production: v1 (g1)" in h.line("status").stdout
     finally:
         h.close()
 
@@ -4466,33 +4469,45 @@ def test_base_advance_guards_flag_ancestry_and_kind(tmp_path):
     a = mod.assess(data, cfg, state)
     act = next(x for x in a.actions if x["type"] == "base_advance")
     board = _StampBoard()
-    with pytest.raises(mod.LeanError, match="не содержит рабочую версию"):
+    with pytest.raises(mod.LeanError, match="не содержит рабочую версию.*возвращена на пересборку"):
         mod.apply_base_advance(cfg, state, board, data, a, flagged, act, {"version": c["base"]})
-    assert not board.writes
+    # The refusal is curable: the card goes back to work once with the exact rebuild recipe (counted as a return).
+    assert len(board.writes) == 1 and board.writes[0][1]["status"] == "open", board.writes
+    assert f"поверх {c['base']}" in board.writes[0][1]["next"] and board.writes[0][1]["base_advance"] == ""
+    assert state.data["dispatched"]["s1"]["returns"] == 1 and f"base-advance-rebuild:s1:{c['side']}" in state.data["returns"]
+    board = _StampBoard()
     a = mod.assess(data, cfg, state)
     assert not [x for x in a.actions if x["type"] == "base_advance"] and "s1" in a.bad_releases
     assert any(v.startswith("s1: основу без выпуска не продвигаю") and "не содержит" in v for v in a.violations), a.violations
     assert mod.resolve_base(cfg, state, data, a.bad_releases)["version"] == c["base"]
-    # A descendant of the current base is stamped once and becomes the base (newest of released / advanced wins).
+    # A descendant of the current base is stamped once and becomes a pending advance on top of production.
     good = dict(flagged, id="s2", candidate=c["child"])
     data = {"tasks": [prev, good], "entries": _probe_audits("s2", c["child"])}
     a = mod.assess(data, cfg, state)
     act = next(x for x in a.actions if x["type"] == "base_advance")
     base = mod.apply_base_advance(cfg, state, board, data, a, good, act, {"version": c["base"]})
     assert board.writes == [("s2", {"base_advanced_at": good["base_advanced_at"], "base_advanced_from": c["base"]})]
-    assert base["version"] == c["child"] and base["source"] == "продвинута без выпуска: s2"
-    assert "основа: " + c["child"] + " (продвинута без выпуска: s2)" == mod.base_status(base)
+    assert base["version"] == c["base"] and mod.base_required(base) == [c["child"]]
+    assert mod.base_status(base) == f"основа: {c['base']} ({base.get('source') or 'доска'}); ожидают в production: {c['child']} (s2)"
     assert "потомок (git)" in state.data["base_advance"]["s2"]["check"]
+    assert mod.production_base(cfg, [prev, good], state)["version"] == c["base"]
     newer = dict(prev, id="later", candidate="abc1234", released_at=_at(mod, 1 / 60))
-    assert mod.production_base(cfg, [prev, good, newer], state)["version"] == "abc1234"
-    # A stamp lean did not write (or lost state) is not a base; release.base_cmd reporting the advance's origin keeps it.
-    assert mod.production_base(cfg, [prev, dict(good, candidate="def5678")], state)["version"] == c["base"]
+    nb = mod.resolve_base(cfg, state, {"tasks": [prev, good, newer]})
+    assert nb["version"] == "abc1234" and mod.base_required(nb) == [c["child"]]  # git cannot judge: stays pending
+    # The pending list comes from lean's stamps, not the card's board fields: a card reworked to another candidate keeps
+    # the stamped commit pending (reason shown); a stamp lean did not write (empty state) is no advance at all.
+    moved = mod.resolve_base(cfg, state, {"tasks": [prev, dict(good, candidate="def5678")]})
+    assert mod.base_required(moved) == [c["child"]] and "candidate def5678" in moved["pending"][0]["checked"]
+    assert not mod.resolve_base(cfg, _offline(tmp_path / "empty")[2], {"tasks": [prev, good]}).get("pending")
+    # release.base_cmd never drops a pending advance.
     mod2, cfg2, st2 = _offline(tmp_path / "cmd", extra_toml=f'[release]\nbase_cmd = "echo {c["base"]}"')
     st2.data["base_advance"] = state.data["base_advance"]
-    assert mod2.resolve_base(cfg2, st2, data)["source"] == "продвинута без выпуска: s2"
+    b2 = mod2.resolve_base(cfg2, st2, data)
+    assert b2["version"] == c["base"] and b2["source"] == "release.base_cmd" and mod2.base_required(b2) == [c["child"]]
     mod3, cfg3, st3 = _offline(tmp_path / "cmd2", extra_toml='[release]\nbase_cmd = "echo 9999999"')
     st3.data["base_advance"] = state.data["base_advance"]
-    assert mod3.resolve_base(cfg3, st3, data)["version"] == "9999999"
+    b3 = mod3.resolve_base(cfg3, st3, data)
+    assert b3["version"] == "9999999" and mod3.base_required(b3) == [c["child"]]
     # Without probes PASS or with a news title: refused, no action.
     a = mod.assess({"tasks": [prev, dict(flagged, id="s3")], "entries": []}, cfg, state)
     assert any(v.startswith("s3: основу без выпуска не продвигаю — нет PASS проб") for v in a.violations)
@@ -4529,19 +4544,26 @@ def test_base_advance_never_drops_a_release_it_lacks(tmp_path):
     with pytest.raises(mod.LeanError, match="старой основы"):
         mod.apply_base_advance(cfg, state, board, data, a, card, act, {"version": "v1"})
     assert not board.writes and state.data["base_advance"]["a"]["refused"]
-    # A stamped advance from v0 never outranks release v1 that finished later with an earlier released_at.
+    # A stamped advance is never the production version: it stays pending on top of whatever production is, also after
+    # a later release that lacks it (git cannot judge img:2 — never dropped silently), until production equals it.
     state2 = _offline(tmp_path / "s2")[2]
     adv = dict(card, id="a2", base_advanced_at=_at(mod, -0.1), base_advanced_from="v0")
     state2.data["base_advance"] = {"a2": {"candidate": "img:2", "stamped": adv["base_advanced_at"]}}
     v0 = dict(rel, id="z", candidate="v0", released_at=_at(mod, -3))
     late = dict(rel, released_at=_at(mod, -0.5))
-    assert mod.production_base(cfg, [v0, adv], state2)["version"] == "img:2"
-    assert mod.production_base(cfg, [v0, adv, late], state2)["version"] == "v1"
-    # A chain of advances on top of the newest release is followed to its end.
-    adv2 = dict(card, id="a3", candidate="img:3", base_advanced_at=_at(mod, -0.05), base_advanced_from="img:2")
+    b = mod.resolve_base(cfg, state2, {"tasks": [v0, adv]})
+    assert b["version"] == "v0" and mod.base_required(b) == ["img:2"] and b["pending"][0]["checked"] == "не проверено git"
+    b = mod.resolve_base(cfg, state2, {"tasks": [v0, adv, late]})
+    assert b["version"] == "v1" and mod.base_required(b) == ["img:2"]
+    # A chain of advances: both pending, in stamp order.
+    adv2 = dict(card, id="a3", candidate="img:3", base_advanced_at=_at(mod, -0.05), base_advanced_from="v0")
     state2.data["base_advance"]["a3"] = {"candidate": "img:3", "stamped": adv2["base_advanced_at"]}
-    assert mod.production_base(cfg, [v0, adv2, adv], state2)["source"] == "продвинута без выпуска: a3"
-    assert mod.production_base(cfg, [v0, adv2, adv, late], state2)["version"] == "v1"
+    assert mod.base_required(mod.resolve_base(cfg, state2, {"tasks": [v0, adv2, adv, late]})) == ["img:2", "img:3"]
+    # Production equal to an advance (a release of img:3) clears it, recorded once; the other stays pending.
+    shipped = dict(rel, id="s", candidate="img:3", released_at=_at(mod, -0.01))
+    b = mod.resolve_base(cfg, state2, {"tasks": [v0, adv2, adv, late, shipped]})
+    assert b["version"] == "img:3" and mod.base_required(b) == ["img:2"]
+    assert state2.data["base_advance"]["a3"]["landed_in"] == "img:3"
 
 
 def test_release_train_ships_one_card_and_closes_the_one_with_nothing_to_ship(tmp_path):
@@ -6820,3 +6842,185 @@ def test_late_fail_of_an_older_version_does_not_hold_the_new_one_at_the_return_c
     own = {**late, "id": "probe-ui-c-ve0fa5f", "candidate": "e0fa5f"}
     a = mod.assess({"tasks": [card], "entries": [own]}, cfg, state)
     assert [x["type"] for x in a.actions if x["type"] in {"return", "probe_blocked"}] == ["probe_blocked"]
+
+
+def _pending_setup(tmp_path, extra_toml='[release]\nmode = "executor"'):
+    """Production c0 released; advance card adv stamped on commit "base" (a descendant of c0, release-skipped)."""
+    mod, cfg, state = _offline(tmp_path, extra_toml=extra_toml)
+    cfg.enforce = True
+    c = _git_repo(cfg.root)
+    prod = {"id": "prev", "version": 1, "status": "released", "candidate": c["c0"], "released_at": _at(mod, -3)}
+    adv = {"id": "adv", "version": 3, "title": "Инструменты выпуска", "criterion": "к", "status": "done", "candidate": c["base"],
+           "release_skip": "фикстура репетиции, выпускаемая разница пуста", "result": "сверено", "evidence": ["x"],
+           "base_advance": "yes", "base_advance_why": "sha256 равны", "base_advanced_at": _at(mod, -2),
+           "base_advanced_from": c["c0"], "updated_at": mod.iso()}
+    state.data["base_advance"] = {"adv": {"candidate": c["base"], "stamped": adv["base_advanced_at"], "from": c["c0"]}}
+    return mod, cfg, state, c, prod, adv
+
+
+def test_pending_advance_survives_a_later_release_that_lacks_it_and_clears_once_production_has_it(tmp_path):
+    mod, cfg, state, c, prod, adv = _pending_setup(tmp_path)
+    base = mod.resolve_base(cfg, state, {"tasks": [prod, adv]})
+    assert base["version"] == c["c0"] and mod.base_required(base) == [c["base"]]
+    # A card built earlier (side: lacks the advance) is released later: production moves, the advance stays pending.
+    late = dict(prod, id="ats", candidate=c["side"], released_at=_at(mod, -1))
+    base = mod.resolve_base(cfg, state, {"tasks": [prod, adv, late]})
+    assert base["version"] == c["side"] and mod.base_required(base) == [c["base"]]
+    assert base["pending"][0]["checked"] == "нет в рабочей версии (git)" and not state.data["base_advance"]["adv"].get("landed")
+    assert mod.base_status(base) == f"основа: {c['side']} (доска, выпуск ats); ожидают в production: {c['base']} (adv)"
+    work = {"id": "w1", "version": 1, "title": "Работа", "status": "open", "criterion": "к"}
+    brief = mod.brief_executor(cfg, work, "lean-executor", base)
+    assert f"Рабочая версия (в рабочей среде): {c['side']}" in brief and f"{c['base']} (adv)" in brief and "через merge (не cherry-pick" in brief
+    rbrief = mod.brief_release(cfg, dict(work, status="ready", candidate="v9"), "v9", "lean-release", base)
+    assert f"каждое продвижение без выпуска {c['base']} (adv) (LEAN_REQUIRED)" in rbrief
+    # LEAN_BASE stays production; LEAN_REQUIRED carries the pending commits to workers, precheck and the release command.
+    assert mod.base_env(base) == {"LEAN_BASE": c["side"], "LEAN_REQUIRED": c["base"]}
+    cfg.release["precheck_cmd"] = "scripts/admit.sh"
+    assert f"LEAN_BASE={c['side']} LEAN_REQUIRED={c['base']} scripts/admit.sh" in mod.precheck_env(cfg, "w1", "V", base)
+    cfg.release.update({"mode": "cmd", "cmd": "deploy.sh"})
+    assert f"LEAN_REQUIRED={c['base']}" in mod.brief_release_cmd(cfg, work, "v9", base)
+    # The release that finally contains the advance (child descends from base) clears it, recorded once.
+    ship = dict(prod, id="fix", candidate=c["child"], released_at=_at(mod, -0.5))
+    base = mod.resolve_base(cfg, state, {"tasks": [prod, adv, late, ship]})
+    assert base["version"] == c["child"] and not base.get("pending")
+    rec = state.data["base_advance"]["adv"]
+    assert rec["landed_in"] == c["child"] and rec["landed"]
+    assert mod.base_status(base) == f"основа: {c['child']} (доска, выпуск fix)"
+    # "landed" is information, not an exclusion: production rolled back to a version git proves lacks the advance
+    # (c0) makes it pending again, recorded; the release returning brings it back to landed.
+    events = []
+    state.event = lambda kind, **kw: events.append((kind, kw))
+    base = mod.resolve_base(cfg, state, {"tasks": [prod, adv]})
+    assert base["version"] == c["c0"] and mod.base_required(base) == [c["base"]]
+    assert not rec["landed"] and rec["unlanded_in"] == c["c0"] and any(kw.get("unlanded") == c["c0"] for _, kw in events)
+    base = mod.resolve_base(cfg, state, {"tasks": [prod, adv, late, ship]})
+    assert not base.get("pending") and rec["landed_in"] == c["child"]
+    # A landed advance git cannot judge against the new production (a non-commit version) stays landed.
+    other = dict(prod, id="img", candidate="img:7", released_at=_at(mod, -0.2))
+    assert not mod.resolve_base(cfg, state, {"tasks": [prod, adv, late, ship, other]}).get("pending")
+
+
+def test_pending_advance_does_not_depend_on_the_card_status(tmp_path):
+    mod, cfg, state, c, prod, adv = _pending_setup(tmp_path)
+    # Reopened (fields wiped on return), hidden by ignore_tasks, reworked to another candidate, gone from the board:
+    # the stamped commit stays pending and the reason is shown.
+    reopened = dict(adv, status="open", release_skip="", base_advance="", base_advanced_at="")
+    base = mod.resolve_base(cfg, state, {"tasks": [prod, reopened]})
+    assert mod.base_required(base) == [c["base"]] and "карточка изменилась (статус open)" in base["pending"][0]["checked"]
+    assert mod.base_status(base) == (f"основа: {c['c0']} (доска, выпуск prev); ожидают в production: {c['base']} "
+                                     "(adv: карточка изменилась (статус open))")
+    assert "карточка изменилась" not in mod.base_line(base)
+    cfg.limits["ignore_tasks"] = ["adv"]
+    base = mod.resolve_base(cfg, state, {"tasks": [prod, adv]})
+    assert mod.base_required(base) == [c["base"]] and base["pending"][0]["checked"] == "нет в рабочей версии (git)"
+    cfg.limits["ignore_tasks"] = []
+    base = mod.resolve_base(cfg, state, {"tasks": [prod, dict(adv, candidate=c["side"])]})
+    assert mod.base_required(base) == [c["base"]] and f"candidate {c['side']}" in base["pending"][0]["checked"]
+    base = mod.resolve_base(cfg, state, {"tasks": [prod]})
+    assert mod.base_required(base) == [c["base"]] and "карточки нет" in base["pending"][0]["checked"]
+    # The same card re-advanced on a candidate lacking its own earlier advance: refused (never overwrites it), the old
+    # stamp stays pending; re-advanced on one that contains it: the old record is retired, only the new one pends.
+    card = dict(adv, candidate=c["side"], base=c["c0"], base_advanced_at="", base_advanced_from="")
+    data = {"tasks": [prod, card], "entries": _probe_audits("adv", c["side"])}
+    base = mod.resolve_base(cfg, state, data)
+    with pytest.raises(mod.LeanError, match=f"не содержит продвижение без выпуска adv {c['base']}"):
+        mod.apply_base_advance(cfg, state, _StampBoard(), data, None, card, {"candidate": c["side"]}, base)
+    assert mod.base_required(mod.resolve_base(cfg, state, data)) == [c["base"]]
+    good = dict(card, candidate=c["child"])
+    base = mod.resolve_base(cfg, state, {"tasks": [prod, good]})
+    nb = mod.apply_base_advance(cfg, state, _StampBoard(), data, None, good, {"candidate": c["child"]}, base)
+    assert mod.base_required(nb) == [c["child"]]
+    good.update({"status": "done", "base_advanced_at": state.data["base_advance"]["adv"]["stamped"]})
+    assert mod.base_required(mod.resolve_base(cfg, state, {"tasks": [prod, good]})) == [c["child"]]
+    assert state.data["base_advance"][f"adv@{c['base']}"]["superseded_by"] == c["child"]
+
+
+def test_stamped_advance_failing_a_guard_later_is_retired_explicitly(tmp_path):
+    mod, cfg, state, c, prod, adv = _pending_setup(tmp_path)
+    events = []
+    state.event = lambda kind, **kw: events.append((kind, kw))
+    data = {"tasks": [prod, adv], "entries": _probe_audits("adv", c["base"])}
+    a = mod.assess(data, cfg, state)
+    assert not [v for v in a.violations if v.startswith("adv:")] and mod.base_required(mod.resolve_base(cfg, state, data)) == [c["base"]]
+    # News added afterwards: the advance is refused and taken out of LEAN_REQUIRED with an event, named in the violation.
+    data = {"tasks": [prod, dict(adv, news_title="Новое")], "entries": _probe_audits("adv", c["base"])}
+    a = mod.assess(data, cfg, state)
+    assert any(v.startswith("adv: основу без выпуска не продвигаю") and f"продвижение {c['base']} снято с ожидания" in v
+               for v in a.violations), a.violations
+    assert state.data["base_advance"]["adv"]["retired"] and any(kw.get("retired") for _, kw in events)
+    assert not mod.resolve_base(cfg, state, data).get("pending")
+
+
+def test_release_candidate_lacking_a_pending_advance_is_rebuilt_not_shipped(tmp_path):
+    mod, cfg, state, c, prod, adv = _pending_setup(tmp_path)
+    card = {"id": "r1", "version": 4, "status": "ready", "title": "Шлюз", "criterion": "к", "candidate": c["side"],
+            "release_candidate": c["side"]}
+    data = {"tasks": [prod, adv, card], "entries": _probe_audits("r1", c["side"]) + _probe_audits("adv", c["base"])}
+    res = mod.assess(data, cfg, state)
+    rel = [x for x in res.actions if x["type"] == "release" and x["task_id"] == "r1"]
+    assert rel, res.actions
+    state.data["base"] = mod.resolve_base(cfg, state, data, res.bad_releases)
+    assert mod.missing_advances(cfg, c["side"], state.data["base"])[0]["task_id"] == "adv"
+    assert not mod.missing_advances(cfg, c["child"], state.data["base"])  # contains the advance: may ship
+    board = _Writes()
+    done = mod.apply(cfg, state, board, data, dataclasses.replace(res, actions=rel))
+    assert any(d.startswith("сделано · release r1") and "возврат исполнителю" in d for d in done), done
+    assert not [r for r in state.data["runs"].values() if r.get("role") == "release"]
+    fields = next(w[2] for w in board.writes if w[1] == "r1")
+    assert fields["status"] == "open" and c["base"] in fields["lean_note"] and "(adv)" in fields["lean_note"], fields
+    assert fields["release_candidate"] == ""
+    # Bounded per base: past the limit the owner decides.
+    for n in range(2):
+        board = _Writes()
+        mod.apply(cfg, state, board, data, dataclasses.replace(res, actions=rel))
+    fields = next(w[2] for w in board.writes if w[1] == "r1")
+    assert fields["status"] == "hold" and fields["blocker_owner"] == "владелец", fields
+
+
+def test_refused_advance_returns_for_rebuild_once_then_owner(tmp_path):
+    mod, cfg, state, c, prod, adv = _pending_setup(tmp_path)
+    # A second advance built on the old production (side) lacks the pending advance: refused, back to work once.
+    card = {"id": "gw", "version": 2, "title": "Объявления шлюза", "criterion": "к", "status": "done", "candidate": c["side"],
+            "base": c["c0"], "release_skip": "равно рабочей", "result": "сверено", "evidence": ["x"],
+            "base_advance": "yes", "base_advance_why": "sha256 равны", "updated_at": mod.iso()}
+    data = {"tasks": [prod, adv, card], "entries": _probe_audits("gw", c["side"]) + _probe_audits("adv", c["base"])}
+    a = mod.assess(data, cfg, state)
+    act = next(x for x in a.actions if x["type"] == "base_advance")
+    base = mod.resolve_base(cfg, state, data, a.bad_releases)
+    board = _StampBoard()
+    with pytest.raises(mod.LeanError, match=f"не содержит продвижение без выпуска adv {c['base']}.*возвращена на пересборку"):
+        mod.apply_base_advance(cfg, state, board, data, a, card, act, base)
+    (key, fields), = board.writes
+    assert key == "gw" and fields["status"] == "open" and fields["release_skip"] == "" and fields["base_advance"] == ""
+    assert f"поверх {c['c0']}, влив merge каждое продвижение без выпуска {c['base']} (adv)" in fields["next"], fields
+    assert state.data["dispatched"]["gw"]["returns"] == 1
+    # The same candidate refused again (the rebuild was not done): owner hold, no second return.
+    board = _StampBoard()
+    with pytest.raises(mod.LeanError, match="возврат на пересборку уже был — удержание у владельца"):
+        mod.apply_base_advance(cfg, state, board, data, a, card, act, base)
+    (key, fields), = board.writes
+    assert fields["status"] == "hold" and fields["blocker_owner"] == "владелец" and state.data["dispatched"]["gw"]["returns"] == 1
+    # A new candidate with the return budget spent: owner hold too.
+    state.data["dispatched"]["gw"]["returns"] = int(cfg.limits["max_returns"])
+    board = _StampBoard()
+    with pytest.raises(mod.LeanError, match="возвратов не осталось"):
+        mod.apply_base_advance(cfg, state, board, data, a, dict(card, candidate=c["c0"]), dict(act, candidate=c["c0"]), base)
+    assert board.writes[0][1]["status"] == "hold"
+    # A rebuilt candidate that contains production and the pending advance is stamped and joins the pending list.
+    good = dict(card, candidate=c["child"], base=c["c0"])
+    board = _StampBoard()
+    nb = mod.apply_base_advance(cfg, state, board, data, a, good, dict(act, candidate=c["child"]), base)
+    assert board.writes[0][1]["base_advanced_from"] == c["c0"] and mod.base_required(nb) == [c["base"], c["child"]]
+
+
+def test_no_pending_advances_leave_briefs_and_env_unchanged(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[release]\nmode = "cmd"\ncmd = "deploy.sh"\nprecheck_cmd = "admit.sh"')
+    prod = {"id": "prev", "version": 1, "status": "released", "candidate": "b1", "released_at": _at(mod, -1)}
+    base = mod.resolve_base(cfg, state, {"tasks": [prod]})
+    assert "pending" not in base and mod.base_required(base) == [] and mod.missing_advances(cfg, "v1", base) == []
+    assert mod.base_line(base) == "Рабочая версия (в рабочей среде): b1 (доска, выпуск prev)."
+    assert mod.base_status(base) == "основа: b1 (доска, выпуск prev)"
+    assert mod.base_env(base) == {"LEAN_BASE": "b1", "LEAN_REQUIRED": ""}
+    assert "LEAN_REQUIRED" not in mod.brief_release_cmd(cfg, prod, "v1", base)
+    assert "LEAN_REQUIRED" not in mod.precheck_env(cfg, "t", "V", base) and "LEAN_BASE=b1" in mod.precheck_env(cfg, "t", "V", base)
+    assert "продвижени" not in mod.preflight_step(base, "2b", cfg=cfg)

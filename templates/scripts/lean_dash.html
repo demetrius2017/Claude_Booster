@@ -73,6 +73,7 @@ header.top h1 span { color: var(--muted); font-weight: 400; }
 .andon ul { margin: 6px 0 0; padding-left: 18px; }
 .andon li { margin: 2px 0; }
 .andon .tech { margin-top: 6px; }
+.andon-base { margin-top: 4px; font-size: 13px; color: var(--human); overflow-wrap: anywhere; }
 .conn { display: none; margin: -8px 0 16px; padding: 10px 16px; border-radius: 10px; background: rgba(255,77,106,0.18); border: 1px solid rgba(255,77,106,0.6); font-weight: 500; }
 .conn.on { display: block; }
 
@@ -235,6 +236,7 @@ svg[data-flow="stop"] .rail { stroke: rgba(139,147,184,0.45); }
     <div class="lamp" aria-hidden="true"></div>
     <div class="andon-body">
       <div class="andon-text" id="andon-text">Читаю доску…</div>
+      <div class="andon-base" id="andon-base" hidden></div>
       <details id="andon-why" hidden><summary>Почему</summary><ul id="andon-causes"></ul><div class="tech" id="andon-tech"></div></details>
     </div>
     <div class="andon-min" id="andon-min"></div>
@@ -838,6 +840,11 @@ function renderAndon() {
   const bits = [];
   if (tech) bits.push(`технолог ${LEVEL_WORD[tech.level] || tech.level}, последний такт ${lt.at ? hm(lt.at) : tech.age}`);
   if (snap.mode) bits.push(`режим: ${snap.mode}`);
+  const base = snap.base || {};
+  if (base.line) bits.push(base.line);
+  const pend = document.getElementById("andon-base");
+  pend.hidden = !(base.pending || []).length;
+  pend.textContent = pend.hidden ? "" : clipText(base.line, 300);
   bits.push(acts ? `действий в такте: ${acts} (${(lt.actions || []).slice(0, 3).map(x => clipText(x, 60)).join("; ")})` : "в последнем такте действий не было");
   document.getElementById("andon-tech").textContent = bits.join(". ") + ".";
   why.hidden = false;

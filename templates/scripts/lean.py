@@ -97,10 +97,14 @@ to the news publisher (one call per tick for every card due): LEAN_TASK_ID (firs
 (space-separated), LEAN_NEWS_DRAFT (first file), LEAN_NEWS_FILES (newline-separated), LEAN_CANDIDATE; to
 release.base_cmd: LEAN_PROJECT_ROOT, LEAN_BOARD_URL (stdout = production version); release.precheck_cmd and
 release.smoke_cmd are run by the executor / release agents (named in their briefs) with LEAN_TASK_ID, LEAN_CANDIDATE,
-LEAN_PROJECT_ROOT — lean itself only checks the card field precheck_candidate == candidate; to the release command
-(minimal worker environment): LEAN_TASK_ID, LEAN_CANDIDATE, LEAN_BASE, LEAN_PROJECT_ROOT, LEAN_BOARD_URL; its exit
-code 0 = released, 75 = window closed (retry after release.defer_minutes), 76 = the candidate lacks the
-production version (back to an executor, bounded per base), other = hold to the owner.
+LEAN_PROJECT_ROOT, LEAN_BASE, LEAN_REQUIRED — lean itself only checks the card field precheck_candidate == candidate; to
+the release command (minimal worker environment): LEAN_TASK_ID, LEAN_CANDIDATE, LEAN_BASE, LEAN_REQUIRED,
+LEAN_PROJECT_ROOT, LEAN_BOARD_URL; its exit code 0 = released, 75 = window closed (retry after release.defer_minutes),
+76 = the candidate lacks the production version or a LEAN_REQUIRED commit (back to an executor, bounded per base),
+other = hold to the owner. LEAN_BASE = the production version; LEAN_REQUIRED = space-separated commits of pending base
+advances (stamped, not yet contained in production) every new version must contain: a project precheck should require
+each of them as an ancestor (git merge-base --is-ancestor) besides LEAN_BASE. Executor and release workers get both in
+their environment too.
 Files: ``<project>/.claude/lean.toml``; state under
 ``$XDG_STATE_HOME/claude-booster/lean/<sha256(project)>`` (state.json,
 events.jsonl, lock, runs/<id>/{brief.md,stdout.log,last.md}, resources/<name>/{slot-<i>.lock, queue/<n>-<pid>.ticket,
@@ -1266,9 +1270,11 @@ def release_skipped(t: dict) -> bool:
 # A card closed "nothing to ship" may still carry work later executors must build on (release tooling, a config the
 # release worker proved byte-equal to production, a refactor with no shipped diff). Its release worker sets
 # base_advance = "yes" + base_advance_why; lean checks it (probes PASS on the candidate, not a news/result card, the
-# candidate descends from the current base and from the card's own base) and stamps base_advanced_at +
-# base_advanced_from once. production_base() then counts the card as the base at base_advanced_at. Not a release:
-# no pace, no news, no «на сайте».
+# candidate descends from production, every pending advance and the card's own base) and stamps base_advanced_at +
+# base_advanced_from once. The advance is then pending (pending_advances()) until production contains its candidate:
+# briefs say «build on production X and include Y», LEAN_REQUIRED carries it, a release candidate git proves lacks it
+# is rebuilt, never shipped; a release that lacks it never drops it. A refusal a rebuild cures returns the card to work
+# once per candidate (owner on repeat). Not a release: no pace, no news, no «на сайте».
 BASE_ADVANCE_FIELDS = ("base_advance", "base_advance_why", "base_advanced_at", "base_advanced_from")
 BASE_ADVANCE_WHY_CHARS = 200
 GIT_ANCESTRY_TIMEOUT = 10
@@ -1316,11 +1322,14 @@ def git_descends(root: Path, ancestor: str, cand: str) -> bool | None:
     return True if proc.returncode == 0 else False if proc.returncode == 1 else None
 
 
-def base_advance_check(root: Path, cand: str, bases: list) -> tuple[bool, str]:
-    """(may stamp, record): the candidate must descend from every known base (current production, the card's own).
-    A base git cannot judge is trusted and recorded as unchecked."""
+def base_advance_check(root: Path, cand: str, bases: list, pending: list | tuple = ()) -> tuple[bool, str]:
+    """(may stamp, record): the candidate must descend from every known base (current production, the card's own) and
+    from every pending base advance (``pending`` = [(label, commit)]: an earlier advance production does not contain
+    yet). A base git cannot judge is trusted and recorded as unchecked — unless the card's own base is neither
+    production nor a pending advance (the card started from an older base). A refusal naming «не содержит» or
+    «старой основы» is curable by a rebuild (base_advance_rebuildable)."""
     notes, known, unchecked = [], [], False
-    for label, b in bases:
+    for label, b in [*bases, *pending]:
         b = norm_candidate(str(b or ""))
         if not b:
             continue
@@ -1330,13 +1339,21 @@ def base_advance_check(root: Path, cand: str, bases: list) -> tuple[bool, str]:
         unchecked = unchecked or verdict is None
         known.append((label, b))
         notes.append(f"{label} {b}: " + ("потомок (git)" if verdict else "не проверено git"))
-    if unchecked and len({same_version_key(b) for _, b in known}) > 1:
-        # Git cannot judge and the card started from another base than production now: trusting it could drop a
-        # change already released after the card's base.
-        (l1, b1), (l2, b2) = known[0], known[1]
+    first = [(l, norm_candidate(str(b or ""))) for l, b in bases if norm_candidate(str(b or ""))]
+    allowed = {same_version_key(b) for b in [first[0][1]] + [c for _, c in pending] if b} if len(first) > 1 else set()
+    odd = [(l, b) for l, b in first[1:] if same_version_key(b) not in allowed]
+    if unchecked and odd:
+        # Git cannot judge and the card started from another base than production (and its pending advances): trusting
+        # it could drop a change already released after the card's base.
+        (l1, b1), (l2, b2) = first[0], odd[0]
         return False, (f"{l2} {b2} не совпадает с {l1} {b1}, а git родство {cand} не проверил — "
                        "карточка начата со старой основы, на доверии основу не двигаю")
     return True, "; ".join(notes) or "основа неизвестна — не проверено"
+
+
+def base_advance_rebuildable(note: str) -> bool:
+    """A base_advance_check refusal a rebuild on production plus the pending advances cures (not an owner question)."""
+    return "не содержит" in note or "старой основы" in note
 
 
 def same_version_key(v: str) -> str:
@@ -2609,7 +2626,15 @@ def base_advance_assess(cfg: Config, state: State, t: dict, required: list, have
     stamped = str(t.get("base_advanced_at") or "").strip()
     if why:
         bad.add(tid)
-        violations.append(f"{tid}: основу без выпуска не продвигаю — {why}; рабочая версия прежняя, нужен владелец")
+        gone = ""
+        if rec.get("stamped") and not rec.get("retired") and same_version_key(rec.get("candidate") or "") == same_version_key(cand):
+            # The stamped advance itself now fails a guard (a later FAIL, strategist rejection, news, decider): it is
+            # retired explicitly with an event — the violation below names it — instead of staying in LEAN_REQUIRED.
+            rec.update({"retired": iso(), "retired_why": why})
+            recs[tid] = rec
+            state.event("base_advance", task_id=tid, candidate=cand, retired=why)
+            gone = f"; продвижение {cand} снято с ожидания (LEAN_REQUIRED)"
+        violations.append(f"{tid}: основу без выпуска не продвигаю — {why}{gone}; рабочая версия прежняя, нужен владелец")
         return
     if stamped:
         if not (rec.get("stamped") and rec.get("candidate") == cand):
@@ -2624,82 +2649,155 @@ def production_base(cfg: Config, tasks: list, state: State | None = None, bad: s
     """The production version as the board shows it: the version of the newest released card (by a real, not future
     released_at) among ``tasks``; version = release_candidate, else released_candidate, else candidate. Skipped:
     cards the owner-decision agent marked released without a release (state["decider_released"]), cards in ``bad``
-    (released without PASS: assess()), cards without a version. A card closed without a release counts only when lean
-    stamped it as a base advance (base_advanced(): base_advanced_at, mirrored in state); then its candidate is the base
-    from base_advanced_at, but only on top of the base it was stamped from (base_advanced_from = the newest real release,
-    or the previous advance of a chain); an advance from an older base never outranks a release it lacks. {} when none
+    (released without PASS: assess()), cards without a version, cards closed without a release. A base advance is never
+    the production version: it is a pending advance (pending_advances()) until production contains it. {} when none
     qualifies."""
     now_ = now()
     fake = state.data.get("decider_released") if state is not None and isinstance(state.data.get("decider_released"), dict) else {}
     best: tuple | None = None
-    advances: list = []
     for t in tasks:
         if not isinstance(t, dict) or t.get("status") not in {"released", "done"} or t.get("id") in fake or t.get("id") in (bad or set()) \
-                or news_text_card(cfg, t) or result_kind(cfg, t):
+                or news_text_card(cfg, t) or result_kind(cfg, t) or release_skipped(t):
             continue
-        advanced = release_skipped(t) and base_advanced(t, state)
-        if release_skipped(t) and not advanced:
-            continue
-        at = parse_ts(str(t.get("base_advanced_at" if advanced else "released_at") or "").strip())
+        at = parse_ts(str(t.get("released_at") or "").strip())
         if at is None or at > now_ + timedelta(minutes=5):
             continue
-        keys = ("candidate",) if advanced else ("release_candidate", "released_candidate", "candidate")
-        version = next((norm_candidate(str(t.get(k) or "")) for k in keys if str(t.get(k) or "").strip()), "")
+        version = next((norm_candidate(str(t.get(k) or "")) for k in ("release_candidate", "released_candidate", "candidate")
+                        if str(t.get(k) or "").strip()), "")
         if not version or re.search(r"\s", version):
             continue
-        if advanced:
-            advances.append((at, version, str(t.get("id")), True, norm_candidate(str(t.get("base_advanced_from") or ""))))
-        elif best is None or at > best[0]:
-            best = (at, version, str(t.get("id")), False, "")
-    # An advance counts only on top of the base it was stamped from: the newest real release, or the previous advance
-    # of a chain. One stamped from an older base (a release finished after the stamp with an earlier released_at)
-    # lacks that release and is dropped — the release stays the base.
-    used: set = set()
-    while True:
-        here = same_version_key(best[1]) if best else ""
-        nxt = [x for x in advances if x[2] not in used and same_version_key(x[4]) == here]
-        if not nxt:
-            break
-        best = max(nxt, key=lambda x: x[0])
-        used.add(best[2])
+        if best is None or at > best[0]:
+            best = (at, version, str(t.get("id")))
     if best is None:
         return {}
-    if best[3]:
-        return {"version": best[1], "source": f"продвинута без выпуска: {best[2]}", "task_id": best[2], "at": iso(best[0]),
-                "advanced": True, "from": best[4]}
     return {"version": best[1], "source": f"доска, выпуск {best[2]}", "task_id": best[2], "at": iso(best[0])}
+
+
+def advance_in(root: Path, cand: str, prod: str) -> bool | None:
+    """True / False: production version ``prod`` contains / lacks the advance candidate ``cand``; None: not checkable."""
+    if not prod:
+        return None
+    if same_version_key(cand) == same_version_key(prod):
+        return True
+    return git_descends(root, cand, prod)
+
+
+def pending_advances(cfg: Config, state: State, tasks: list, prod: str, bad: set | None = None) -> list:
+    """Base advances later work must still include, built from lean's own stamps (state["base_advance"] records with
+    "stamped", not "retired"), never from the card's current board status: a card reopened, held, hidden by
+    limits.ignore_tasks or reworked to another candidate keeps its stamped commit pending, with the reason shown in
+    "checked". Pending while production ``prod`` does not contain the candidate (git in cfg.root; not checkable = still
+    pending — a non-git version stays pending until production equals it). "landed" / "landed_in" record when
+    production first contained it; they are information, not an exclusion: every production change is re-checked, and a
+    production git proves lacks a landed advance (rollback, base_cmd fallback, a bad newest release) makes it pending
+    again (event, "unlanded"). A landed advance git cannot judge against the new production stays landed. Verdicts are
+    cached per (candidate, production): git runs only when one of them changes. ``bad`` is accepted for the callers'
+    signature; a stamped advance was proven when stamped. Sorted by stamp time:
+    [{"task_id", "candidate", "at", "checked"}]."""
+    recs = state.data.setdefault("base_advance", {})
+    cards = {str(t.get("id")): t for t in tasks if isinstance(t, dict)}
+    out = []
+    for key, rec in list(recs.items()):
+        if not isinstance(rec, dict) or not rec.get("stamped") or rec.get("retired"):
+            continue
+        tid = str(rec.get("task_id") or key)
+        cand = norm_candidate(str(rec.get("candidate") or ""))
+        if not cand or re.search(r"\s", cand):
+            continue
+        seen = rec.get("seen") if isinstance(rec.get("seen"), dict) else {}
+        if seen.get("candidate") == cand and seen.get("production") == prod:
+            verdict = seen.get("verdict")
+        else:
+            verdict = advance_in(cfg.root, cand, prod)
+            rec["seen"] = {"candidate": cand, "production": prod, "verdict": verdict, "at": iso()}
+        if verdict is True:
+            if not rec.get("landed"):
+                rec.update({"landed": iso(), "landed_in": prod})
+                state.event("base_advance", task_id=tid, candidate=cand, landed_in=prod)
+            continue
+        if rec.get("landed"):
+            if verdict is None:
+                continue
+            state.event("base_advance", task_id=tid, candidate=cand, unlanded=prod, was_landed_in=rec.get("landed_in"))
+            rec.update({"landed": "", "unlanded": iso(), "unlanded_in": prod})
+        checked = "нет в рабочей версии (git)" if verdict is False else "не проверено git"
+        t = cards.get(tid)
+        if t is None:
+            checked += "; карточки нет среди видимых на доске"
+        elif not base_advanced(t, state) or norm_candidate(str(t.get("candidate") or "")) != cand:
+            now_cand = norm_candidate(str(t.get("candidate") or ""))
+            checked += f"; карточка изменилась (статус {t.get('status') or '—'}" + (
+                f", candidate {now_cand}" if now_cand and now_cand != cand else "") + ")"
+        out.append({"task_id": tid, "candidate": cand, "at": str(rec.get("stamped") or ""), "checked": checked})
+    return sorted(out, key=lambda x: x["at"])
 
 
 def resolve_base(cfg: Config, state: State, data: dict, bad: set | None = None, run_cmd: bool = True) -> dict:
     """Production version for this tick's briefs: release.base_cmd when set and it answers (first non-empty stdout line,
     through norm_candidate, within BASE_CMD_TIMEOUT), else production_base(). A base_cmd failure is logged as an event,
-    kept in "error" and the board's base is used. Never raises. Stored in state["base"] by tick()."""
-    base = production_base(cfg, visible_tasks(data, cfg), state, bad)
+    kept in "error" and the board's base is used. Plus "pending": the base advances production does not contain yet
+    (pending_advances()) — later work builds on "version" and includes each of them. Never raises. Stored in
+    state["base"] by tick()."""
+    tasks = visible_tasks(data, cfg)
+    base = production_base(cfg, tasks, state, bad)
     cmd = str(cfg.release.get("base_cmd") or "").strip()
-    if not cmd or not run_cmd:
-        return {**base, "at": iso()} if base else {}
-    env = {**os.environ, "LEAN_PROJECT_ROOT": str(cfg.root), "LEAN_BOARD_URL": cfg.url}
-    rc, out, error = run_shell(cmd, cfg.root, env, BASE_CMD_TIMEOUT)
-    line = next((x.strip() for x in out.splitlines() if x.strip()), "") if rc == 0 else ""
-    version = norm_candidate(line) if line else ""
-    if version and not re.search(r"\s", version):
-        if base.get("advanced") and base.get("from") and norm_candidate(base["from"]) == version:
-            # base_cmd still reports the version the advance started from: the advance (equal to production by the
-            # release worker's proof) is the base later work must include.
-            return {**base, "at": iso(), "cmd": version}
-        return {"version": clip(version, 120), "source": "release.base_cmd", "at": iso()}
-    error = error or ("код 0, но вывод пуст" if not line else f"вывод не похож на версию: {clip(line, 60)}")
-    state.event("error", what="base_cmd", error=error)
-    return {**base, "at": iso(), "error": error} if base else {"at": iso(), "error": error}
+    if cmd and run_cmd:
+        env = {**os.environ, "LEAN_PROJECT_ROOT": str(cfg.root), "LEAN_BOARD_URL": cfg.url}
+        rc, out, error = run_shell(cmd, cfg.root, env, BASE_CMD_TIMEOUT)
+        line = next((x.strip() for x in out.splitlines() if x.strip()), "") if rc == 0 else ""
+        version = norm_candidate(line) if line else ""
+        if version and not re.search(r"\s", version):
+            base = {"version": clip(version, 120), "source": "release.base_cmd"}
+        else:
+            error = error or ("код 0, но вывод пуст" if not line else f"вывод не похож на версию: {clip(line, 60)}")
+            state.event("error", what="base_cmd", error=error)
+            base = {**base, "error": error}
+    base = {**base, "at": iso()}
+    pending = pending_advances(cfg, state, [t for t in data.get("tasks", []) if isinstance(t, dict)], str(base.get("version") or ""), bad)
+    if pending:
+        base["pending"] = pending
+    return base
+
+
+def base_required(base: dict | None) -> list:
+    """Commits of the pending base advances (LEAN_REQUIRED): every new version must contain each of them."""
+    return [p["candidate"] for p in ((base or {}).get("pending") or []) if isinstance(p, dict) and p.get("candidate")]
+
+
+def pending_text(base: dict | None) -> str:
+    """«Y (карточка), …» of the pending base advances, "" when none."""
+    return ", ".join(f"{p['candidate']} ({p['task_id']})" for p in ((base or {}).get("pending") or [])
+                     if isinstance(p, dict) and p.get("candidate"))
+
+
+def pending_status_text(base: dict | None) -> str:
+    """pending_text() for the status line and the dashboard: a pending advance whose card changed carries the reason
+    («Y (карточка: карточка изменилась …)»)."""
+    out = []
+    for p in ((base or {}).get("pending") or []):
+        if isinstance(p, dict) and p.get("candidate"):
+            why = str(p.get("checked") or "").partition("; ")[2]
+            out.append(f"{p['candidate']} ({p['task_id']}" + (f": {why}" if why else "") + ")")
+    return ", ".join(out)
+
+
+def rebuild_recipe(base: dict | None) -> str:
+    """The exact rebuild instruction: on the production version, with every pending advance included."""
+    v = str((base or {}).get("version") or "") or "рабочей версии (найди её по процедуре проекта)"
+    extra = pending_text(base)
+    return f"поверх {v}" + (f", влив merge каждое продвижение без выпуска {extra} (не cherry-pick: конвейер проверяет, что коммит — предок)" if extra else "")
 
 
 def base_line(base: dict | None) -> str:
-    """The production-version line of an executor or release brief."""
+    """The production-version line of an executor or release brief (with the pending base advances, if any)."""
     base = base or {}
     err = f"(release.base_cmd не сработала: {clip(base['error'], 80)}; основа по доске.) " if base.get("error") else ""
+    extra = pending_text(base)
+    need = (f" Ожидают в рабочей среде продвижения без выпуска: {extra}. Собирай поверх рабочей версии и включи каждый из этих "
+            "коммитов через merge (не cherry-pick и не squash: конвейер и проверка допуска требуют каждый коммит предком); версия без них не выпускается и основой не станет." if extra else "")
     if not base.get("version"):
-        return err + "Рабочая версия: основа неизвестна — бери основную ветку проекта по стандарту."
-    return err + f"Рабочая версия (в рабочей среде): {base['version']} ({base.get('source') or 'доска'})."
+        return err + "Рабочая версия: основа неизвестна — бери основную ветку проекта по стандарту." + need
+    return err + f"Рабочая версия (в рабочей среде): {base['version']} ({base.get('source') or 'доска'})." + need
 
 
 def news_gate(cfg: Config, state: State, t: dict, by_id: dict, rec: dict, ours: bool, since: datetime | None,
@@ -4161,19 +4259,27 @@ def release_line(cfg: Config) -> str:
             "(путь квитанции выпуска).\n")
 
 
-def precheck_env(cfg: Config, task_id: str, candidate: str) -> str:
+def base_env(base: dict | None) -> dict:
+    """LEAN_BASE (production version) and LEAN_REQUIRED (space-separated pending base advance commits every new version
+    must contain) for workers, the release command and the project's admission check."""
+    return {"LEAN_BASE": str((base or {}).get("version") or ""), "LEAN_REQUIRED": " ".join(base_required(base))}
+
+
+def precheck_env(cfg: Config, task_id: str, candidate: str, base: dict | None = None) -> str:
     """The exact command line of the project's release admission check (release.precheck_cmd) for one candidate."""
+    env = base_env(base)
+    extra = "".join(f"{k}={shlex.quote(v)} " for k, v in env.items() if v)
     return (f"LEAN_TASK_ID={shlex.quote(task_id)} LEAN_CANDIDATE={candidate} LEAN_PROJECT_ROOT={shlex.quote(str(cfg.root))} "
-            f"{cfg.release['precheck_cmd']}")
+            f"{extra}{cfg.release['precheck_cmd']}")
 
 
-def precheck_step(cfg: Config, t: dict) -> str:
+def precheck_step(cfg: Config, t: dict, base: dict | None = None) -> str:
     """Executor step 3b (release.precheck_cmd set): the release admission check runs on the candidate before ready."""
     if not str(cfg.release.get("precheck_cmd") or "").strip():
         return ""
     tid = t["id"]
     return (f"3b. Допуск выпуска: перед ready запусти проверку допуска выпуска проекта на своей версии:\n"
-            f"```\n{precheck_env(cfg, tid, 'ВЕРСИЯ')}\n```\n"
+            f"```\n{precheck_env(cfg, tid, 'ВЕРСИЯ', base)}\n```\n"
             f"   Вместо ВЕРСИЯ подставь свою версию (значение поля candidate). Вывод и код выхода сохрани в outputs/lean/{tid}/precheck.txt и добавь путь в evidence. Код 0 — запиши в карточку "
             "precheck_candidate, равный candidate. Отказ — измени работу так, чтобы версия стала допустимой, и прогони снова; если "
             "без человека допуск невозможен — hold: blocker (причина отказа контроллера), blocker_owner по причине (\"владелец\", "
@@ -4232,7 +4338,7 @@ def criterion_scope_line() -> str:
             "закрепляй — версия живёт в поле candidate (закреплённая устаревает с каждым соседним выпуском).")
 
 
-def executor_steps(cfg: Config, t: dict) -> str:
+def executor_steps(cfg: Config, t: dict, base: dict | None = None) -> str:
     """The executor's "Что сделать" for the card's kind: the change route (code → probes → release) or the result
     route of check / doc / ops (result → one verification → done)."""
     tid, f = t["id"], kind_field(cfg)
@@ -4255,7 +4361,7 @@ def executor_steps(cfg: Config, t: dict) -> str:
 1b. {criterion_scope_line()} Если критерий требует чужой общей проверки или точной версии — не подгоняй работу под это: проверь своё изменение, а в next отметь, какую часть критерия оставил шагу выпуска.
 2. Сделай изменение в коде/данных проекта по правилам репозитория (AGENTS.md проекта). Собери точную версию: коммит, образ или сборку. Это поле candidate.
 3. Проверь сам затронутый сценарий на точной версии и сохрани квитанцию с кодом выхода в outputs/lean/{tid}/.
-{news_step(cfg, t)}{precheck_step(cfg, t)}4. Запиши на доску: status "ready", candidate, base,{" precheck_candidate," if cfg.release.get("precheck_cmd") else ""} result (что сделано и как проверено), evidence (пути квитанций), next (что проверить пробам). Независимые пробы UI и бэкенда запустит конвейер, не ты.
+{news_step(cfg, t)}{precheck_step(cfg, t, base)}4. Запиши на доску: status "ready", candidate, base,{" precheck_candidate," if cfg.release.get("precheck_cmd") else ""} result (что сделано и как проверено), evidence (пути квитанций), next (что проверить пробам). Независимые пробы UI и бэкенда запустит конвейер, не ты.
 5. Если части работы не хватает факта или решения человека — сначала выпусти то, что можно сделать и проверить без него (ready с candidate), а недостающее опиши в next и blocker как следующий шаг. hold только если без человека нельзя сделать ничего полезного: blocker (чего не хватает), blocker_owner (кто снимает), due (срок). Не придумывай обходную работу и не выдавай догадку за факт.
 5a. Нечего выпускать: правильный путь — {f} (шаг 1a). Прежний путь тоже принимается: status "done", release_skip (до {RELEASE_SKIP_CHARS} знаков: почему выпускать нечего), result, evidence (квитанции с кодом выхода) — но без независимой проверки. Если критерий виден пользователю (страница, ответ API, расчёт, отчёт для клиента) или изменение должно дойти до пользователей (у карточки есть news_title или news_for) — только ready: пробы, затем выпуск.
 {release_line(cfg)}"""
@@ -4274,7 +4380,7 @@ def brief_executor(cfg: Config, t: dict, actor: str, base: dict | None = None) -
 {strategy_rework_section(t)}## Время
 Лимит запуска {cfg.limits['max_minutes']} мин. Если {cfg.limits['stall_minutes']} мин нет ни записи на доску, ни вывода, запуск снимается. Записывай промежуточный итог в поле timing карточки при долгих шагах.
 
-{executor_steps(cfg, t)}
+{executor_steps(cfg, t, base)}
 {resources_block(cfg)}{authorizations_block(cfg)}
 {api_block(cfg, t['id'], actor)}
 
@@ -4445,7 +4551,7 @@ def release_precheck_note(cfg: Config, version: str) -> str:
     if not cmd:
         return ""
     return (f" Перед ready прогони на {version} проверку допуска выпуска проекта ({cmd}; LEAN_TASK_ID, LEAN_CANDIDATE={version}, "
-            f"LEAN_PROJECT_ROOT): код 0 — запиши и precheck_candidate \"{version}\"; отказ — не выкатывай: раздел «Остановка до "
+            f"LEAN_PROJECT_ROOT, LEAN_BASE и LEAN_REQUIRED из своего окружения): код 0 — запиши и precheck_candidate \"{version}\"; отказ — не выкатывай: раздел «Остановка до "
             "переключения» с причиной контроллера.")
 
 
@@ -4454,12 +4560,15 @@ def preflight_step(base: dict | None, n: str, train: bool = False, cfg: Config |
     v = (base or {}).get("version")
     what = "V" if train else "кандидат"
     cards = "каждой выпускаемой карточке" if train else "карточке"
-    lead = (f"{n}. Основа: содержит ли {what} рабочую версию {v}?" if v else
-            f"{n}. Основа: конвейер её не знает — найди версию в рабочей среде по процедуре проекта (обозначим B); содержит ли {what} B?")
+    extra = pending_text(base)
+    also = f" и каждое продвижение без выпуска {extra} (LEAN_REQUIRED)" if extra else ""
+    lead = (f"{n}. Основа: содержит ли {what} рабочую версию {v}{also}?" if v else
+            f"{n}. Основа: конвейер её не знает — найди версию в рабочей среде по процедуре проекта (обозначим B); содержит ли {what} B{also}?")
     v = v or "B"
+    onto = v + (f", влив merge {extra} (не cherry-pick: нужен предок)" if extra else "")
     return (f"{lead} Проверь по стандарту проекта (предок коммита, слой образа, "
             "состав сборки). Да — дальше. Нет, и пересборка поверх основы чистая (только механические конфликты, включая "
-            f"ленту новостей: сохрани записи всех карточек по приоритету) — собери V' поверх {v} и запиши {cards}: "
+            f"ленту новостей: сохрани записи всех карточек по приоритету) — собери V' поверх {onto} и запиши {cards}: "
             f"candidate \"V'\", release_candidate \"V'\", base \"{v}\", lean_note (из чего собрана), статус ready; "
             "не выкатывай и завершись — конвейер прогонит пробы на V'." + (release_precheck_note(cfg, "V'") if cfg else "") + " Нет, и конфликт в коде продукта требует человека — "
             "hold: blocker (файлы и конфликтующее изменение), blocker_owner \"владелец\", due (ISO, через сутки), "
@@ -4600,10 +4709,11 @@ def brief_release_batch(cfg: Config, cards: list, probes: dict, actor: str, base
 def brief_release_cmd(cfg: Config, t: dict, candidate: str, base: dict | None = None) -> str:
     """Record of a release by the project's command (release.mode = "cmd"): the command reads LEAN_* variables."""
     base_version = (base or {}).get("version") or ""
+    req = " ".join(base_required(base))
     return f"""# Задание конвейера · выпуск командой · карточка {t['id']} · версия {candidate}
 Команда выпуска проекта: {cfg.release['cmd']}
-Окружение: LEAN_TASK_ID={t['id']} LEAN_CANDIDATE={candidate} LEAN_BASE={base_version} LEAN_PROJECT_ROOT={cfg.root} LEAN_BOARD_URL={cfg.url}
-Код 0 — конвейер переведёт карточку в released; {RELEASE_DEFER_CODE} — окно закрыто, повтор позже; {RELEASE_BASE_CODE} — кандидат не содержит основу (LEAN_BASE): карточка вернётся исполнителю; иначе — hold владельцу с хвостом журнала.
+Окружение: LEAN_TASK_ID={t['id']} LEAN_CANDIDATE={candidate} LEAN_BASE={base_version}{f" LEAN_REQUIRED={shlex.quote(req)}" if req else ""} LEAN_PROJECT_ROOT={cfg.root} LEAN_BOARD_URL={cfg.url}
+Код 0 — конвейер переведёт карточку в released; {RELEASE_DEFER_CODE} — окно закрыто, повтор позже; {RELEASE_BASE_CODE} — кандидат не содержит основу (LEAN_BASE{" или коммит из LEAN_REQUIRED" if req else ""}): карточка вернётся исполнителю; иначе — hold владельцу с хвостом журнала.
 """
 
 
@@ -5748,6 +5858,20 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
     return current
 
 
+def rebase_key(version: str, required: Any = None) -> str:
+    """The base a rebuild counter belongs to: the production version plus the pending advances it must include (a new
+    advance is a new base: it never burns the old base's rebuild budget)."""
+    req = [str(x) for x in (required or []) if str(x or "").strip()]
+    return str(version or "") + ("+" + "+".join(req) if req else "")
+
+
+def missing_advances(cfg: Config, cand: str, base: dict | None) -> list:
+    """Pending base advances (base["pending"]) git proves the candidate lacks; a verdict git cannot give is trusted
+    (the release preflight checks it by the project's standard)."""
+    return [p for p in ((base or {}).get("pending") or []) if isinstance(p, dict) and p.get("candidate")
+            and same_version_key(p["candidate"]) != same_version_key(cand) and git_descends(cfg.root, p["candidate"], cand) is False]
+
+
 def note_rebase(state: State, tid: str, base: str) -> int:
     """Count one rebuild (or base return) of card ``tid`` on production version ``base``; the counter resets when the
     base moves (a busy line moves production on every release). Returns the count on this base."""
@@ -5899,6 +6023,35 @@ def release_stop_effect(cfg: Config, state: State, t: dict, cand: str, rel: dict
     return f"{head} · возвращено в работу", ""
 
 
+def base_rebuild_return(cfg: Config, state: State, t: dict, cand: str, base: dict, rel: dict, put: Any, hold: Any,
+                        act: bool, cause: str, r: dict | None = None) -> str:
+    """The candidate lacks the production version or a pending base advance (exit 76 of the release command, or lean's
+    own git check before a release): back to an executor (status open, the rebuild recipe in lean_note), bounded per card
+    and base (note_rebase on rebase_key: RELEASE_RECOMBINE_LIMIT), past that a hold for the owner. ``put`` writes the
+    card, ``hold(blocker, what)`` holds it; ``r`` (a run) gets the violation."""
+    tid = t["id"]
+    bver = str(base.get("version") or "")
+    lacks = f"рабочую версию {bver or '(неизвестна)'}" + (f" или продвижения без выпуска {pending_text(base)}" if pending_text(base) else "")
+    n = note_rebase(state, tid, rebase_key(bver, base_required(base)))
+    if n > RELEASE_RECOMBINE_LIMIT:
+        rel.update({"failures": int(rel.get("failures", 0)) + 1, "exhausted": True})
+        if r is not None:
+            r["violation"] = f"{tid}: кандидат {cand} {n} раз без основы {bver or '?'} — удержание у владельца"
+        return f"кандидат без основы {n} раз, удержание" + hold(
+            f"Конвейер: {cause} {n} раз: кандидат {cand} не содержит {lacks}; пересборка не сходится.", "release-base-hold")
+    if not act:
+        return f"кандидат без основы ({cause}) · наблюдение: возврат не записан"
+    try:
+        put({"status": "open", **stale_release_fields(t), "lean_note": clip(
+            f"Конвейер: {cause} — кандидат {cand} не содержит {lacks}. Пересобери изменение {rebuild_recipe(base)} и верни "
+            "карточку в ready.", 320)})
+        return f"кандидат без основы {bver or '?'}" + (f" (нет {', '.join(p['candidate'] for p in base.get('pending') or [])})"
+                                                      if base.get("pending") else "") + ", возврат исполнителю"
+    except LeanError as error:
+        state.event("error", what="release-base-return", task_id=tid, error=str(error))
+        return f"кандидат без основы, возврат не записан ({clip(error, 80)})"
+
+
 def release_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, data: dict, out: str) -> str:
     """Judge a finished release run by the fresh board. Executor mode: "выпущено" / "отложено до HH:MM" /
     "откат, удержание" / "нечего выпускать: <reason>" (done + release_skip: a success without a release, no retry) /
@@ -5954,25 +6107,11 @@ def release_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
                 r["violation"] = f"{tid}: команда выпуска {cand} прошла, но статус released не записан: {clip(error, 120)}"
                 return f"команда выпуска прошла, статус не записан ({clip(error, 80)})"
         if rc == RELEASE_BASE_CODE and t.get("status") == "ready" and str(t.get("candidate") or "").strip() == cand:
-            # The candidate lacks production: a command cannot rebuild, so an executor rebuilds on the base (bounded).
-            run_base = str(r.get("base") or "")
-            n = note_rebase(state, tid, run_base)
-            if n > RELEASE_RECOMBINE_LIMIT:
-                rel.update({"failures": int(rel.get("failures", 0)) + 1, "exhausted": True})
-                r["violation"] = f"{tid}: кандидат {cand} {n} раз без основы {run_base or '?'} — удержание у владельца"
-                return f"кандидат без основы {n} раз, удержание" + hold(
-                    f"Конвейер: команда выпуска {n} раз ответила кодом {RELEASE_BASE_CODE}: кандидат {cand} не содержит рабочую "
-                    f"версию {run_base or '(неизвестна)'}; пересборка не сходится.", "release-base-hold")
-            if not act:
-                return f"кандидат без основы (код {RELEASE_BASE_CODE}) · наблюдение: возврат не записан"
-            try:
-                put({"status": "open", **stale_release_fields(t), "lean_note": clip(
-                    f"Конвейер: команда выпуска ответила кодом {RELEASE_BASE_CODE} — кандидат {cand} не содержит рабочую версию "
-                    f"{run_base or '(неизвестна)'}. Пересобери изменение поверх неё и верни карточку в ready.", 320)})
-                return f"кандидат без основы {run_base or '?'}, возврат исполнителю"
-            except LeanError as error:
-                state.event("error", what="release-base-return", task_id=tid, error=str(error))
-                return f"кандидат без основы, возврат не записан ({clip(error, 80)})"
+            # The candidate lacks production (or a pending advance): a command cannot rebuild, so an executor rebuilds
+            # on the base (bounded).
+            run_base = {"version": str(r.get("base") or ""), "pending": list(r.get("pending") or [])}
+            return base_rebuild_return(cfg, state, t, cand, run_base, rel, put, hold, act,
+                                       f"команда выпуска ответила кодом {RELEASE_BASE_CODE}", r)
         if rc == RELEASE_DEFER_CODE:  # "window closed": no failure, no hold; retried after release.defer_minutes
             until = now() + timedelta(minutes=int(cfg.release["defer_minutes"]))
             rel["deferred_until"] = iso(until)
@@ -6027,7 +6166,8 @@ def release_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
         run_base, card_base = norm_candidate(str(r.get("base") or "")), norm_candidate(str(t.get("base") or ""))
         state.data["releases"].setdefault(f"{tid}:{cur}", {})["rebased"] = iso()  # never adopted as released
         # Every return on a new version counts per card and base (unknown or mismatched base included): bounded.
-        n = note_rebase(state, tid, run_base or card_base)
+        n = note_rebase(state, tid, rebase_key(run_base or card_base, [p.get("candidate") for p in r.get("pending") or []
+                                                                       if isinstance(p, dict)]))
         if run_base and card_base == run_base:
             effect = f"пересобрано на основе ({cur})"
         else:
@@ -6607,32 +6747,110 @@ def note_failed_start(state: State, failures_key: str) -> None:
     state.save()
 
 
+def base_advance_rebuild_due(cfg: Config, state: State, t: dict, cand: str) -> bool:
+    """A refused base advance curable by a rebuild goes back to work once per card and candidate (state["returns"]
+    base-advance-rebuild:<id>:<cand>), within the card's return budget (limits.max_returns per criterion version,
+    returns_cap in total); a repeat holds for the owner."""
+    if f"base-advance-rebuild:{t['id']}:{cand}" in state.data["returns"]:
+        return False
+    n, total, _ = card_returns(cfg, state, t)
+    return n < int(cfg.limits["max_returns"]) and total < returns_cap(cfg)
+
+
 def apply_base_advance(cfg: Config, state: State, board: Any, data: dict, a: Assessment, t: dict, act: dict,
                        base: dict) -> dict:
-    """The base_advance action: the candidate must descend from the current base and from the card's own base (git in
-    cfg.root; what git cannot judge is trusted and recorded). Refused: recorded in state (no git re-run each tick),
-    LeanError for the tick's report. Accepted: base_advanced_at + base_advanced_from written once, mirrored in state,
-    and the board base of this tick moves (later dispatches in the same tick get it). Returns the base to use."""
+    """The base_advance action: the candidate must descend from the current production version, from every pending
+    base advance (base["pending"]) and from the card's own base (git in cfg.root; what git cannot judge is trusted and
+    recorded). Refused: recorded in state (no git re-run each tick), LeanError for the tick's report; a refusal a
+    rebuild cures (the candidate lacks production or a pending advance, base_advance_rebuildable) returns the card to
+    work once per card and candidate with the exact rebuild recipe (status open, next; counted as a return), a repeat or
+    an exhausted return budget holds it for the owner. Accepted: base_advanced_at + base_advanced_from written once,
+    mirrored in state, and the advance joins this tick's pending advances (later dispatches in the same tick include
+    it). Returns the base to use."""
     tid, cand = t["id"], act["candidate"]
     recs = state.data.setdefault("base_advance", {})
-    cur = str((base or {}).get("version") or "")
-    ok, note = base_advance_check(cfg.root, cand, [("рабочую версию", cur), ("основу карточки", t.get("base"))])
+    base = base or {}
+    cur = str(base.get("version") or "")
+    pending = [p for p in (base.get("pending") or []) if isinstance(p, dict)
+               and not (p.get("task_id") == tid and same_version_key(p.get("candidate") or "") == same_version_key(cand))]
+    prior = recs.get(tid) if isinstance(recs.get(tid), dict) and recs[tid].get("stamped") else None
+    if prior is not None and same_version_key(prior.get("candidate") or "") != same_version_key(cand):
+        # The card's earlier stamped advance is never overwritten silently: kept as its own record (pending until
+        # production contains it), retired below only when an accepted candidate contains it.
+        recs[f"{tid}@{prior.get('candidate')}"] = {**prior, "task_id": tid}
+    ok, note = base_advance_check(cfg.root, cand, [("рабочую версию", cur), ("основу карточки", t.get("base"))],
+                                  [(f"продвижение без выпуска {p['task_id']}", p["candidate"]) for p in pending])
     if not ok:
         recs[tid] = {"candidate": cand, "refused": note, "at": iso()}
         state.event("base_advance", task_id=tid, candidate=cand, refused=note)
+        tail = ""
+        if base_advance_rebuildable(note) and cfg.enforced("return"):
+            recipe = rebuild_recipe({**base, "pending": pending})
+            key = f"base-advance-rebuild:{tid}:{cand}"
+            if base_advance_rebuild_due(cfg, state, t, cand):
+                board.write("task", tid, {"status": "open", **stale_release_fields(t), "lean_note": clip(
+                    f"Конвейер: основу без выпуска не продвигаю — {note}. Карточка возвращена на пересборку.", 320),
+                    "next": clip(f"Пересобери изменение {recipe}; проверь, проведи пробы через ready и при выпуске снова "
+                                 "отметь base_advance \"yes\" с base_advance_why.", 320)}, t["version"])
+                count_return(cfg, state, t, {"retries": 0, "at": iso(), "returned": "base-advance-rebuild"})
+                state.data["returns"][key] = iso()
+                recs[tid]["rebuild"] = iso()
+                tail = "; карточка возвращена на пересборку " + recipe
+            else:
+                why = "возврат на пересборку уже был" if key in state.data["returns"] else "возвратов не осталось"
+                board.write("task", tid, {"status": "hold", "blocker_owner": "владелец", "due": iso(now() + timedelta(days=1)),
+                                          "hold_resolution": "mixed", "blocker": clip(
+                                              f"Конвейер: основу без выпуска не продвигаю — {note}; {why}.", 500),
+                                          "next": clip(f"Решить: пересобрать {recipe} или закрыть без продвижения основы.", 320)},
+                            t["version"])
+                recs[tid]["hold"] = iso()
+                tail = f"; {why} — удержание у владельца"
         state.save()
-        raise LeanError(f"основу не продвигаю: {note}")
+        raise LeanError(f"основу не продвигаю: {note}{tail}")
     stamp = iso()
     fields = {"base_advanced_at": stamp, "base_advanced_from": cur}
     board.write("task", tid, fields, t["version"])
     t.update(fields)
     recs[tid] = {"candidate": cand, "stamped": stamp, "from": cur, "check": note}
     state.event("base_advance", task_id=tid, candidate=cand, base_from=cur, check=note)
+    # The card's earlier stamps the accepted candidate was just checked to contain (they were in ``pending``) are
+    # superseded by it: retired with an event, never dropped silently.
+    own = {same_version_key(p["candidate"]) for p in pending if p.get("task_id") == tid}
+    for key, old in list(recs.items()):
+        if key != tid and isinstance(old, dict) and str(old.get("task_id") or "") == str(tid) and old.get("stamped") \
+                and not old.get("retired") and same_version_key(old.get("candidate") or "") in own:
+            old.update({"retired": stamp, "superseded_by": cand})
+            state.event("base_advance", task_id=tid, candidate=old.get("candidate"), retired="заменено", superseded_by=cand)
+    pending = [p for p in pending if not (p.get("task_id") == tid and same_version_key(p["candidate"]) in own)]
+    base = {**base, "pending": pending + [{"task_id": tid, "candidate": norm_candidate(cand), "at": stamp,
+                                           "checked": "нет в рабочей версии"}]}
+    state.data["base"] = base
     state.save()
-    if not str(cfg.release.get("base_cmd") or "").strip():
-        state.data["base"] = resolve_base(cfg, state, data, a.bad_releases, run_cmd=False)
-        return state.data["base"]
     return base
+
+
+def release_base_check(cfg: Config, state: State, board: Any, t: dict, cand: str, rel: dict, base: dict) -> str:
+    """lean's own check before a release: the candidate lacks a pending base advance (git) — returned for a rebuild on
+    the base like exit 76 (base_rebuild_return), never shipped as the new base. Returns the effect text."""
+    missing = missing_advances(cfg, cand, base)
+
+    def put(fields: dict) -> None:
+        rec = board.write("task", t["id"], fields, t.get("version"))
+        t.update(fields)
+        t["version"] = (rec.get("record") or {}).get("version", (t.get("version") or 0) + 1) if isinstance(rec, dict) else t.get("version")
+
+    def hold(blocker: str, what: str) -> str:
+        try:
+            put({"status": "hold", "blocker": clip(blocker, 500), "blocker_owner": "владелец", "due": iso(now() + timedelta(days=1)),
+                 "hold_resolution": "mixed", "next": clip(f"Решить: пересобрать {rebuild_recipe(base)} или выпустить иначе.", 320)})
+            return ""
+        except LeanError as error:
+            state.event("error", what=what, task_id=t["id"], error=str(error))
+            return f" · удержание не записано ({clip(error, 80)})"
+    state.event("release_base_check", task_id=t["id"], candidate=cand, missing=[p["candidate"] for p in missing])
+    return base_rebuild_return(cfg, state, t, cand, base, rel, put, hold, True,
+                               "проверка конвейера перед выпуском (git): нет " + ", ".join(
+                                   f"{p['candidate']} ({p['task_id']})" for p in missing))
 
 
 def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) -> list[str]:
@@ -6705,7 +6923,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 fresh_task = {**t, **fields, "version": (rec.get("record") or {}).get("version", t["version"] + 1)}
                 try:
                     spawn(cfg, state, "executor", fresh_task, brief_executor(cfg, fresh_task, cfg.actor + "-executor", base),
-                          version_at=fresh_task.get("version"))
+                          env_extra=base_env(base), version_at=fresh_task.get("version"))
                 except LeanError as error:
                     board.write("task", tid, {"status": "open", "lean_note": clip(f"Конвейер не смог запустить исполнителя: {error}", 320)},
                                 fresh_task["version"])
@@ -6721,7 +6939,8 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                         pass
             elif kind == "redispatch" and t:
                 state.data["dispatched"][tid]["needs_retry"] = False
-                spawn(cfg, state, "executor", t, brief_executor(cfg, t, cfg.actor + "-executor", base), version_at=t.get("version"))
+                spawn(cfg, state, "executor", t, brief_executor(cfg, t, cfg.actor + "-executor", base), env_extra=base_env(base),
+                      version_at=t.get("version"))
                 state.save()
             elif kind == "news" and t:
                 spawn(cfg, state, "news", t, brief_news(cfg, t, cfg.actor + "-news"))
@@ -6751,7 +6970,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 # A combined version no mate shares any more carries a mate's unverified change: rebuild only this card's
                 # change on the production base (bounded per base by note_rebase, like the release preflight), then probes.
                 bver = str((base or {}).get("version") or "")
-                n = note_rebase(state, tid, bver)
+                n = note_rebase(state, tid, rebase_key(bver, base_required(base)))
                 mates = ", ".join(act.get("mates") or []) or "соседей"
                 if n > RELEASE_RECOMBINE_LIMIT:
                     board.write("task", tid, {"status": "hold", "blocker_owner": "владелец", "hold_resolution": "mixed",
@@ -6792,6 +7011,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 board.write("task", tid, fields, t["version"])
                 state.data["news_catchup"].setdefault(tid, {"card": act["source"]})["linked"] = iso()
             elif kind == "base_advance" and t:
+                touched.add(tid)  # a refusal may return or hold the card: one status write per card per tick
                 base = apply_base_advance(cfg, state, board, data, a, t, act, base)
             elif kind == "reopen" and t:
                 board.write("task", tid, {"status": "open", "hold_resolution": "", "lean_note": "Конвейер: удержание на исполнителе возвращено в очередь как незавершённая работа.",
@@ -6845,6 +7065,16 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
             elif kind == "release" and t and act.get("cards"):
                 # A release train: one run for every card of the batch, keyed by the first; each card's record counts.
                 cards = [c for c in act["cards"] if c["task_id"] in by_id]
+                lacking = [c for c in cards if missing_advances(cfg, c["candidate"], base)]
+                if lacking:  # a version without a pending advance never ships: those cards rebuild, the train waits
+                    notes = []
+                    for c in lacking:
+                        touched.add(c["task_id"])
+                        notes.append(f"{c['task_id']}: " + release_base_check(cfg, state, board, by_id[c["task_id"]], c["candidate"],
+                                                                               state.data["releases"].setdefault(c["key"], {}), base))
+                    done.append("сделано · " + label + " → поезд не запущен: " + "; ".join(notes))
+                    state.save()
+                    continue
                 rels = [state.data["releases"].setdefault(c["key"], {}) for c in cards]
                 try:
                     if len(cards) != len(act["cards"]):
@@ -6857,6 +7087,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                     except Exception as error:  # noqa: BLE001 - an odd card must not abort the tick before the notes
                         raise LeanError(f"бриф выпуска пачки не собран: {type(error).__name__}: {error}")
                     spawn(cfg, state, "release", t, brief, candidate=act["candidate"], mode="executor", version_at=t.get("version"),
+                          env_extra=base_env(base), pending=list(base.get("pending") or []),
                           base=str(base.get("version") or ""), cards=[{"task_id": c["task_id"], "candidate": c["candidate"], "version": by_id[c["task_id"]].get("version")}
                                  for c in cards])
                 except LeanError:
@@ -6872,11 +7103,16 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
             elif kind == "release" and t:
                 cand = act["candidate"]
                 rel = state.data["releases"].setdefault(act["key"], {})
+                if missing_advances(cfg, cand, base):  # like a candidate without the base: an executor rebuilds, never shipped
+                    touched.add(tid)
+                    done.append("сделано · " + label + " → " + release_base_check(cfg, state, board, t, cand, rel, base))
+                    state.save()
+                    continue
                 try:
                     if cfg.release["mode"] == "cmd":
                         spawn(cfg, state, "release", t, brief_release_cmd(cfg, t, cand, base), candidate=cand, mode="cmd",
-                              version_at=t.get("version"), base=str(base.get("version") or ""),
-                              env_extra={"LEAN_TASK_ID": tid, "LEAN_CANDIDATE": cand, "LEAN_BASE": str(base.get("version") or "")})
+                              version_at=t.get("version"), base=str(base.get("version") or ""), pending=list(base.get("pending") or []),
+                              env_extra={"LEAN_TASK_ID": tid, "LEAN_CANDIDATE": cand, **base_env(base)})
                     else:
                         clear_release_outcome(state, board, t)
                         try:
@@ -6884,7 +7120,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                         except Exception as error:  # noqa: BLE001 - an odd card must not abort the tick before the notes
                             raise LeanError(f"бриф выпуска не собран: {type(error).__name__}: {error}")
                         spawn(cfg, state, "release", t, brief, candidate=cand, mode="executor", version_at=t.get("version"),
-                              base=str(base.get("version") or ""))
+                              base=str(base.get("version") or ""), pending=list(base.get("pending") or []), env_extra=base_env(base))
                 except LeanError:
                     rel["failures"] = int(rel.get("failures", 0)) + 1  # bounded: past executor_retries the owner decides
                     rel["exhausted"] = rel["failures"] > int(cfg.limits["executor_retries"])
@@ -7106,8 +7342,12 @@ def news_line(cfg: Config, a: Assessment) -> str:
 def base_status(base: Any) -> str:
     base = base if isinstance(base, dict) else {}
     if not base.get("version"):
-        return "основа: неизвестна" + (f" (release.base_cmd: {clip(base['error'], 60)})" if base.get("error") else "")
-    return f"основа: {base['version']} ({base.get('source') or 'доска'})" + (" · base_cmd не сработала" if base.get("error") else "")
+        extra = pending_status_text(base)
+        return ("основа: неизвестна" + (f" (release.base_cmd: {clip(base['error'], 60)})" if base.get("error") else "")
+                + (f"; ожидают в production: {extra}" if extra else ""))
+    extra = pending_status_text(base)
+    return (f"основа: {base['version']} ({base.get('source') or 'доска'})" + (" · base_cmd не сработала" if base.get("error") else "")
+            + (f"; ожидают в production: {extra}" if extra else ""))
 
 
 def standing_lines(cfg: Config, a: Assessment, state: State | None = None) -> list[str]:
@@ -7628,9 +7868,10 @@ rules = []                       # постоянные решения влад�
 # defer_minutes = 30             # для mode = "cmd": через сколько минут повторить после кода 75
 # windows_note = ""              # для mode = "executor": окна выпуска свободным текстом в бриф (пример: "будни 10:00–18:00 МСК")
 # base_cmd = ""                  # команда, печатающая версию в рабочей среде (основа для исполнителей и выпуска), 20 с;
-#                                # пусто = основа по доске (версия последней выпущенной карточки)
-# precheck_cmd = ""              # проверка допуска выпуска проекта для кандидата (LEAN_TASK_ID, LEAN_CANDIDATE, LEAN_PROJECT_ROOT;
-#                                # код 0 — допустим): исполнитель прогоняет её до ready и пишет precheck_candidate; без него
+#                                # пусто = основа по доске (версия последней выпущенной карточки); продвижения без выпуска,
+#                                # которых в ней ещё нет, ждут поверх неё (LEAN_REQUIRED)
+# precheck_cmd = ""              # проверка допуска выпуска проекта для кандидата (LEAN_TASK_ID, LEAN_CANDIDATE, LEAN_PROJECT_ROOT,
+#                                # LEAN_BASE, LEAN_REQUIRED — требуй каждый коммит как предка кандидата; код 0 — допустим): исполнитель прогоняет её до ready и пишет precheck_candidate; без него
 #                                # готовая карточка возвращается исполнителю (пример: "scripts/release_admission.py --dry-run")
 # smoke_cmd = ""                 # стандартная дымовая проверка проекта после выпуска (пример: "scripts/post_release_smoke.sh");
 #                                # выпускающий не пишет свою проверку, откат — только по её провалу с именем проверки;
