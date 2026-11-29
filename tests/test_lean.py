@@ -752,6 +752,9 @@ def test_repeated_fail_offers_a_slice_and_a_slice_needs_its_remainder(tmp_path):
         assert h.state()["dispatched"]["wide"]["slice"]["fields"]["criterion"] == "виды 1, 2, 3"
         h.tick(); h.wait_workers()
         assert h.state()["dispatched"]["wide"]["slice"]["crit"]                      # survives the redispatch
+        execs = sorted(_run_of(h, "executor"), key=lambda r: r["started_at"])
+        brief = (Path(execs[-1]["dir"]) / "brief.md").read_text(encoding="utf-8")
+        assert "## Возврат по пробе probe-api-wide-v" in brief and "параметризованным тестом" in brief  # the redispatch brief
         t = h.task("wide")
         h.post("task", "wide", {"criterion": "виды 1"}, t["version"])   # narrowed, no remainder
         out = h.tick()
@@ -8247,3 +8250,143 @@ def test_cleanup_removes_only_what_production_contains(tmp_path):
     assert "lean/done" not in branches and "lean/merged-loose" not in branches, branches   # merged, checked out nowhere
     assert "lean/open" in branches and "lean/edited" in branches, branches                  # unmerged / still checked out
     assert mod.cleanup_pass(cfg, state) is None                                               # not due again yet
+
+
+def _pass_probes(tid, cand, kinds=("ui", "api"), verdict="PASS"):
+    return [{"id": f"probe-{k}-{tid}-v{cand}", "kind": "audit", "task_id": tid, "candidate": cand, "verdict": verdict}
+            for k in kinds]
+
+
+@pytest.mark.parametrize("reason", ["release timed out after 1800 s", "deploy: exit code 124", "код выхода 124",
+                                    "шаг превысил лимит 30 мин",
+                                    "Timeout контроллера", "тайм-аут ожидания health", "time-out при сборке"])
+def test_release_stopped_on_infra_timeout_is_released_again_once(tmp_path, reason):
+    # A stop before the switch whose reason is an infrastructure timeout, with both probes PASS on that same candidate:
+    # the same candidate is released once more (card back to ready, no return counted); a second timeout takes the
+    # ordinary route (back to work, a counted return).
+    mod, cfg, state = _offline(tmp_path, extra_toml='[release]\nmode = "executor"')
+    cfg.enforce = True
+    base = {"id": "r1", "version": 3, "title": "Г", "candidate": "v1"}
+    seen = mod.rollback_seen(dict(base, status="ready"))
+    st = dict(base, status="hold", blocker_owner="владелец", blocker="стоп", release_outcome="stopped", release_stop_reason=reason)
+    state.data["releases"]["r1:v1"] = {"rollback_seen": seen}
+    w = _Writes()
+    r = _release_run(mod, tmp_path, "rel-to1", "executor")
+    eff = mod.release_effect(cfg, state, w, "rel", r, {"tasks": [dict(st)], "entries": _pass_probes("r1", "v1")}, "")
+    assert eff.endswith("тайм-аут инфраструктуры, повторный выпуск того же кандидата"), eff
+    fields = w.writes[-1][2]
+    assert fields["status"] == "ready" and fields["blocker_owner"] == "" and "candidate" not in fields, fields
+    assert "release-timeout-retry:r1:v1" in state.data["returns"] and "release-stop:r1:v1" not in state.data["returns"]
+    assert "r1" not in state.data["dispatched"] and not r.get("violation")
+    # The next tick releases the same candidate again (not exhausted, not waiting for the owner).
+    ready = {k: v for k, v in dict(st, **fields).items()}
+    a = mod.assess({"tasks": [ready], "entries": _pass_probes("r1", "v1")}, cfg, state)
+    assert [(x["task_id"], x["candidate"]) for x in a.actions if x["type"] == "release"] == [("r1", "v1")], a.actions
+    # Second timeout on the same card and candidate: the existing route (back to work, counted).
+    w = _Writes()
+    state.data["releases"]["r1:v1"]["rollback_seen"] = seen
+    r = _release_run(mod, tmp_path, "rel-to2", "executor")
+    eff = mod.release_effect(cfg, state, w, "rel", r, {"tasks": [dict(st)], "entries": _pass_probes("r1", "v1")}, "")
+    assert eff.endswith("возвращено в работу"), eff
+    assert w.writes[-1][2]["status"] == "open" and state.data["dispatched"]["r1"]["returns"] == 1
+
+
+def test_release_stop_retry_needs_timeout_and_pass_on_that_candidate(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[release]\nmode = "executor"')
+    cfg.enforce = True
+    base = {"id": "r1", "version": 3, "title": "Г", "candidate": "v1"}
+    seen = mod.rollback_seen(dict(base, status="ready"))
+    cases = [("admission отклонил кандидата", _pass_probes("r1", "v1")),                       # not a timeout
+             ("exit code 124", _pass_probes("r1", "v0")),                                      # PASS on another version
+             ("exit code 124", _pass_probes("r1", "v1", ("ui",)) + _pass_probes("r1", "v1", ("api",), "FAIL"))]
+    for i, (reason, entries) in enumerate(cases):
+        state = mod.State(tmp_path / f"st{i}")
+        state.data["releases"]["r1:v1"] = {"rollback_seen": seen}
+        st = dict(base, status="hold", blocker_owner="владелец", blocker="стоп", release_outcome="stopped", release_stop_reason=reason)
+        w = _Writes()
+        eff = mod.release_effect(cfg, state, w, "rel", _release_run(mod, tmp_path, f"rel-n{i}", "executor"),
+                                 {"tasks": [st], "entries": entries}, "")
+        assert eff.endswith("возвращено в работу") and w.writes[-1][2]["status"] == "open", (i, eff)
+        assert not any(k.startswith("release-timeout-retry:") for k in state.data["returns"]), i
+    # A version such as v1.24 or a count of 124 is not an exit code 124.
+    for text in ("сборка v1.24 отклонена", "124 позиции не совпали", "строка 124 файла", "exit code 1240"):
+        assert not mod.RELEASE_TIMEOUT_RE.search(text), text
+    assert mod.RELEASE_TIMEOUT_RE.search("код 124") and mod.RELEASE_TIMEOUT_RE.search("rc=124")
+
+
+def test_release_train_card_stopped_on_timeout_is_released_again(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[release]\nmode = "executor"\nbatch = 2')
+    cfg.enforce = True
+    a = {"id": "a", "version": 2, "title": "A", "candidate": "va"}
+    b = {"id": "b", "version": 2, "title": "B", "candidate": "vb"}
+    for t in (a, b):
+        state.data["releases"][f"{t['id']}:{t['candidate']}"] = {"rollback_seen": mod.rollback_seen(dict(t, status="ready"))}
+    d = tmp_path / "runs" / "train"
+    d.mkdir(parents=True)
+    (d / "stdout.log").write_text("x", encoding="utf-8")
+    r = {"role": "release", "task_id": "a", "candidate": "va", "mode": "executor", "status": "exited", "dir": str(d),
+         "cards": [{"task_id": "a", "candidate": "va"}, {"task_id": "b", "candidate": "vb"}]}
+    stop = {"status": "ready", "release_outcome": "stopped", "release_stop_reason": "deploy превысил 20 мин (код 124)"}
+    w = _Writes()
+    eff = mod.release_effect(cfg, state, w, "train", r, {"tasks": [dict(a, **stop), dict(b, **stop)],
+                                                         "entries": _pass_probes("a", "va")}, "")
+    assert "a остановлен до переключения" in eff and "повторный выпуск того же кандидата" in eff, eff
+    assert "release-timeout-retry:a:va" in state.data["returns"] and "release-timeout-retry:b:vb" not in state.data["returns"]
+    assert "release-stop:b:vb" in state.data["returns"]  # b had no PASS: the ordinary return
+
+
+def test_after_field_waits_for_release_of_referenced_cards(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    parent = {"id": "p", "version": 1, "status": "in_progress", "title": "Родитель", "criterion": "к"}
+    rest = {"id": "rest", "version": 1, "status": "open", "title": "Остаток", "criterion": "к", "after": "p", "priority": "P0"}
+    other = {"id": "o", "version": 1, "status": "open", "title": "Другая", "criterion": "к", "priority": "P2"}
+    cfg.limits["in_progress"] = 2
+    a = mod.assess({"tasks": [parent, rest, other], "entries": []}, cfg, state)
+    assert [x["task_id"] for x in a.actions if x["type"] == "dispatch"] == ["o"], a.actions
+    assert a.metrics["after_waits"] == {"rest": ["p"]}
+    assert "rest: ждёт выпуска p" in mod.standing_lines(cfg, a, state)
+    # A list with a missing card: a violation, never dispatched.
+    lst = dict(rest, after=["p", "ghost"])
+    a = mod.assess({"tasks": [dict(parent, status="released"), lst], "entries": []}, cfg, state)
+    assert not any(x["type"] == "dispatch" for x in a.actions)
+    assert any(v.startswith("rest: в поле after указана карточка ghost") for v in a.violations), a.violations
+    # Every referenced card released or done: dispatched.
+    a = mod.assess({"tasks": [dict(parent, status="released"), {"id": "q", "status": "done", "version": 1},
+                              dict(rest, after=["p", "q"])], "entries": []}, cfg, state)
+    assert [x["task_id"] for x in a.actions if x["type"] == "dispatch"] == ["rest"], a.actions
+    assert a.metrics["after_waits"] == {}
+    nxt = mod.slice_next({"id": "p" * 40}, {"next": "исправить разбор обозначений QF"})
+    assert "after с тем же id" in nxt and "исправить разбор" in nxt and len(nxt) <= 320, nxt
+
+
+def test_unknown_status_is_a_violation_and_a_sliced_remainder_is_normalized(tmp_path):
+    mod, cfg, state = _enforced_offline(tmp_path)
+    rest = {"id": "rest", "version": 4, "status": "todo", "title": "Остаток", "criterion": "к", "sliced_from": "p"}
+    odd = {"id": "odd", "version": 2, "status": "backlog", "title": "Чужая", "criterion": "к"}
+    a = mod.assess({"tasks": [rest, odd], "entries": []}, cfg, state)
+    assert any(v.startswith("rest: неизвестный статус «todo»") and "перевожу в open" in v for v in a.violations), a.violations
+    assert any(v.startswith("odd: неизвестный статус «backlog»") and "допустимо:" in v for v in a.violations), a.violations
+    norm = [x for x in a.actions if x["type"] == "normalize_status"]
+    assert [x["task_id"] for x in norm] == ["rest"], a.actions
+    w = _Writes()
+    done = mod.apply(cfg, state, w, {"tasks": [rest, odd], "entries": []}, mod.Assessment(**{**a.__dict__, "actions": norm}))
+    assert any(x.startswith("сделано · normalize_status rest") for x in done), done
+    assert w.writes == [("task", "rest", {"status": "open", "lean_note": w.writes[0][2]["lean_note"]}, 4)]
+    assert "остаток нарезки переведён в open" in w.writes[0][2]["lean_note"]
+    # Observe mode: only reported.
+    mod2, cfg2, state2 = _offline(tmp_path / "obs")
+    a2 = mod2.assess({"tasks": [rest], "entries": []}, cfg2, state2)
+    w2 = _Writes()
+    done2 = mod2.apply(cfg2, state2, w2, {"tasks": [rest], "entries": []}, a2)
+    assert any(x.startswith("наблюдение · normalize_status rest") for x in done2) and not w2.writes, done2
+
+
+def test_executor_brief_of_a_probe_return_asks_for_a_class_fix(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    card = {"id": "x", "criterion": "к", "status": "in_progress"}
+    plain = mod.brief_executor(cfg, card, "lean-executor")
+    assert "Возврат по пробе" not in plain
+    ret = mod.brief_executor(cfg, card, "lean-executor", None, "probe-api-x-vabc")
+    assert "## Возврат по пробе probe-api-x-vabc" in ret and "весь класс" in ret and "параметризованным тестом" in ret
+    for other in ("release-stop", "strategy", "feed-guard", "base-advance-rebuild"):
+        assert "Возврат по пробе" not in mod.brief_executor(cfg, card, "lean-executor", None, other)

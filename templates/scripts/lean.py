@@ -164,6 +164,7 @@ CONFIG_REL = Path(".claude/lean.toml")
 ACTOR_DEFAULT = "lean"
 PRIORITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 OPEN_STATUSES = {"open", "in_progress", "ready", "hold", "not_verified"}
+KNOWN_STATUSES = OPEN_STATUSES | {"released", "done", "rejected"}  # any other status is invisible to the line: a violation line
 QUOTA_RE = re.compile(r"usage limit|rate limit|too many requests|insufficient_quota|\bHTTP 429\b|\b429 Too Many\b|exceeded your (usage|quota)", re.I)
 # Built-in executor names. A generic word like "исполнитель" is deliberately absent: on boards it usually means a human contractor.
 EXECUTOR_NAMES = r"codex|lean(?:-executor)?"
@@ -1165,6 +1166,39 @@ class Assessment:
     news_due: list = field(default_factory=list)    # released card ids whose news lean publishes/verifies (publish_news)
 
 
+def after_ids(t: dict) -> list:
+    """Card ids named in the card's dependency field ``after`` (a string — one id, or several split by commas, semicolons
+    or spaces — or a list), in order, without duplicates or the card itself."""
+    raw = t.get("after")
+    items = raw if isinstance(raw, list) else re.split(r"[,;\s]+", str(raw or ""))
+    out: list = []
+    for x in items:
+        x = str(x or "").strip()
+        if x and x != t.get("id") and x not in out:
+            out.append(x)
+    return out
+
+
+def after_blockers(t: dict, board_by_id: dict, seen: dict, now_: datetime) -> tuple:
+    """(waits, missing) for a card's ``after`` field: ids of referenced cards not yet released (status released / done,
+    or a release proof of their current candidate) and ids no board card carries. Either non-empty = the card is not
+    dispatched (and is not counted as queue for the planner)."""
+    waits, missing = [], []
+    for dep in after_ids(t):
+        d = board_by_id.get(dep)
+        if not isinstance(d, dict):
+            missing.append(dep)
+        elif d.get("status") not in {"released", "done"} \
+                and not release_proof(d, now_, (seen.get(dep) or {}).get("release_mark") if isinstance(seen, dict) else None):
+            waits.append(dep)
+    return waits, missing
+
+
+def after_wait_text(deps: list) -> str:
+    """Status / note wording of a card waiting for its ``after`` cards."""
+    return "ждёт выпуска " + ", ".join(deps)
+
+
 def visible_tasks(data: dict, cfg: Config) -> list:
     """Board cards the technologist manages: open/released statuses minus limits.ignore_tasks/ignore_workstreams.
     The one filter for assess() and the agent health board, so the stall-kill rule and the indicator read the same cards."""
@@ -1989,8 +2023,8 @@ SLICE_AFTER_RETURNS = 1  # a FAIL on a criterion version that already had this m
 def slice_next(t: dict, audit: dict) -> str:
     """`next` of a repeated return under the same criterion (fits the board's 320-character field): slice the card
     instead of retrying the whole criterion."""
-    head = (f"Повторный FAIL. Если часть критерия доказана — нарежь: сузь критерий до неё и создай карточку-остаток "
-            f"(open, sliced_from {t['id']}); без неё критерий вернётся. Иначе: ")
+    head = (f"Повторный FAIL. Часть критерия доказана — нарежь: сузь критерий до неё, создай карточку-остаток "
+            f"(open, sliced_from {t['id']}; проверка лишь после выпуска — ещё after с тем же id); без неё критерий вернётся. Иначе: ")
     return clip(head + str(audit.get("next") or "см. аудит"), 320)
 
 
@@ -3503,6 +3537,21 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             violations.append(f"{t['id']}: неизвестный вид работы «{unknown_kind}» в поле {kind_field(cfg)} — веду как изменение; "
                               "допустимо: change, check, doc, ops (изменение, проверка, документ, операция)")
 
+    # Unknown statuses: such a card is invisible to the line. A sliced remainder (sliced_from) is new work the slicing
+    # executor filed under a status of its own: lean normalizes it to open; any other card is the owner's to fix.
+    ignore_ids, ignore_streams = set(cfg.limits.get("ignore_tasks") or []), set(cfg.limits.get("ignore_workstreams") or [])
+    for t in data.get("tasks", []):
+        if not isinstance(t, dict) or not t.get("id") or t.get("status") in KNOWN_STATUSES \
+                or t["id"] in ignore_ids or (t.get("workstream") or "") in ignore_streams:
+            continue
+        parent = str(t.get("sliced_from") or "").strip()
+        violations.append(f"{t['id']}: неизвестный статус «{clip(t.get('status') or 'пусто', 40)}» — карточка вне конвейера; "
+                          + ("остаток нарезки, перевожу в open" if parent else
+                             "допустимо: " + ", ".join(sorted(KNOWN_STATUSES))))
+        if parent:
+            actions.append({"type": "normalize_status", "task_id": t["id"],
+                            "why": f"остаток нарезки {parent} в неизвестном статусе «{clip(t.get('status') or 'пусто', 40)}»: перевожу в open"})
+
     # Holds: park those naming neither a human nor a date; collect asks for the rest.
     for t in holds_unparked:
         if t["id"] in state.data["parked"]:
@@ -4346,7 +4395,17 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         planner_cards.pop(tid, None)  # the card left the board
     state.data["planner_cards"] = planner_cards
     criterion_fields = cfg.raw["board"]["criterion_fields"]
+    board_by_id = {x["id"]: x for x in data.get("tasks", []) if isinstance(x, dict) and x.get("id")}
+    after_waits: dict = {}  # queue card id -> ids it waits for (field after): not dispatched, not counted as queue
     for t in queue:
+        waits, missing = after_blockers(t, board_by_id, seen, now_)
+        if missing:
+            violations.append(f"{t['id']}: в поле after указана карточка {', '.join(missing)}, которой нет на доске — не выдаю, "
+                              "исправьте after")
+            continue
+        if waits:
+            after_waits[t["id"]] = waits
+            continue
         if not any(str(t.get(f) or "").strip() if not isinstance(t.get(f), list) else t.get(f) for f in criterion_fields):
             asks.append({"task_id": t["id"], "title": t.get("title", ""), "to": human_addressee(t.get("owner"), exec_pat, "автор задачи"),
                          "need": "сформулируйте критерий приёмки: что изменится для пользователя и как это проверить (поля: " + ", ".join(criterion_fields) + ")",
@@ -4718,6 +4777,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                  else f"{released_1h} за час при цели {target:g}"),
     }
     sc = strategy_counts(state, now_)
+    metrics["after_waits"] = after_waits
     metrics.update({"strategist": strategist_why or "запуск", "strategy_waits_in": len(strat_wait),
                     "strategy_wait_ids": [t["id"] for t in strat_wait][:20],
                     "strategy_waits_release": sum(1 for x in awaiting_now.values() if x.get("strategy") == "ждёт сверки со стратегией"),
@@ -5017,7 +5077,25 @@ def executor_steps(cfg: Config, t: dict, base: dict | None = None) -> str:
 {release_line(cfg)}"""
 
 
-def brief_executor(cfg: Config, t: dict, actor: str, base: dict | None = None) -> str:
+# dispatched[id]["returned"] values of returns that are not a FAIL audit (no concrete example to generalize). Any other
+# value is an audit id: a new kind of return must be added here, or its brief gets the class-fix paragraph.
+NON_PROBE_RETURNS = {"release-stop", "strategy", "base-advance-rebuild", "feed-guard"}
+
+
+def class_fix_section(returned: Any) -> str:
+    """The executor brief's paragraph for a card a probe FAIL returned (dispatched[id]["returned"] = the audit id): fix the
+    class the probe's example belongs to, not the one cited case. Empty for a first dispatch or another kind of return."""
+    r = str(returned or "").strip()
+    if not r or r in NON_PROBE_RETURNS:
+        return ""
+    return (f"## Возврат по пробе {r}\nПроба привела конкретный пример. Исправь весь класс таких вариантов (запись, формат, "
+            "путь, регистр, разделители — всё, чем пример может отличаться в реальных данных), а не только приведённый случай, и "
+            "закрепи это параметризованным тестом на несколько вариантов класса, включая пример пробы и контрпример с прежним "
+            "верным поведением.\n\n")
+
+
+def brief_executor(cfg: Config, t: dict, actor: str, base: dict | None = None, returned: Any = None) -> str:
+    """Executor brief; ``returned`` = dispatched[id]["returned"] of a card back from a return (class_fix_section)."""
     return f"""# Задание конвейера · исполнитель · карточка {t['id']}
 Проект {cfg.name}, корень {cfg.root}. Ты одноразовый исполнитель одной карточки. Когда карточка переведена в ready или hold, работа закончена: завершись.
 
@@ -5027,7 +5105,7 @@ def brief_executor(cfg: Config, t: dict, actor: str, base: dict | None = None) -
 ## Основа
 {base_line(base)} Начинай от неё: ветка, сборка или образ поверх рабочей версии. Начал от другой точки — запиши причину в lean_note. Версию, от которой начал, запиши в поле base карточки.{feed_guard_line(cfg)}
 
-{strategy_rework_section(t)}## Время
+{strategy_rework_section(t)}{class_fix_section(returned)}## Время
 Лимит запуска {cfg.limits['max_minutes']} мин. Если {cfg.limits['stall_minutes']} мин нет ни записи на доску, ни вывода, запуск снимается. Записывай промежуточный итог в поле timing карточки при долгих шагах.
 
 {executor_steps(cfg, t, base)}
@@ -6650,6 +6728,9 @@ def rollback_effect(t: dict, seen: Any = None) -> str:
 
 
 RELEASE_STOP_LABEL = "остановлен до переключения"
+# A stop whose reason names an infrastructure timeout (exit code 124, «превысил», timeout, тайм-аут): the version is not
+# at fault, so the same candidate is released once more (release_timeout_retry_due) before the card goes back to work.
+RELEASE_TIMEOUT_RE = re.compile(r"(?:код|code|exit|rc|status)\D{0,16}(?<![\d.])124(?![\d.])|превысил|tim(?:e|ed)[ -]?out|тайм-?аут", re.I)
 RECEIPT_RE = re.compile(r"(?:outputs|release|reports|logs)/[^\s,;«»\"')]+")
 
 
@@ -6664,12 +6745,25 @@ def release_stop_return_due(cfg: Config, state: State, t: dict, cand: str) -> bo
     return n < int(cfg.limits["max_returns"]) and total < returns_cap(cfg)
 
 
-def release_stop_effect(cfg: Config, state: State, t: dict, cand: str, rel: dict, write: Any, log_ref: str, act: bool) -> tuple:
+def release_timeout_retry_due(state: State, t: dict, cand: str, rel: dict, reason: str, probes_ok: bool) -> bool:
+    """A stop before the switch on an infrastructure timeout (RELEASE_TIMEOUT_RE in the reason) while every required probe
+    PASSed this same candidate: re-release the candidate once per card and candidate (state["returns"]
+    release-timeout-retry:<id>:<cand>). The card must still carry the candidate; never for a version a release train
+    combined (the owner decides, as for any stop there)."""
+    return (probes_ok and bool(RELEASE_TIMEOUT_RE.search(reason or ""))
+            and str(t.get("candidate") or "").strip() == cand and not shared_recombined(rel)
+            and f"release-timeout-retry:{t['id']}:{cand}" not in state.data["returns"])
+
+
+def release_stop_effect(cfg: Config, state: State, t: dict, cand: str, rel: dict, write: Any, log_ref: str, act: bool,
+                        probes_ok: bool = False) -> tuple:
     """Judge a release run that stopped BEFORE the production switch (release_outcome "stopped"; production unchanged):
     never a rollback. Returns (effect, violation or ""). Routing: a hold with a person-only reason (hold_resolution
     "external" or escalated_to_owner) stays with its addressee; otherwise the card goes back to work once per card and
     candidate, counted as a return (release_stop_return_due) — the run's own return (status open) or lean's (a hold
     without a person-only reason: status open, the recipe in next); a repeat past that holds for the owner.
+    Before that, an infrastructure timeout on a candidate whose probes all PASSed (probes_ok) is released again once
+    (release_timeout_retry_due): the card goes (or stays) ready on the same candidate; a second timeout takes the path above.
     write(fields) writes the card and keeps the fresh read in step (raises LeanError)."""
     tid, status = t["id"], t.get("status")
     seen = rel.get("rollback_seen")
@@ -6684,6 +6778,21 @@ def release_stop_effect(cfg: Config, state: State, t: dict, cand: str, rel: dict
                 f"{tid}: выпуск {cand} {RELEASE_STOP_LABEL} ({clip(reason, 120)}), удержание у {who}: решение человека")
     m = RECEIPT_RE.search(" ".join(_fresh(t, seen, k) for k in ("release_stop_reason", "next", "blocker", "lean_note")))
     receipt = m.group(0).rstrip(".") if m else log_ref
+    if release_timeout_retry_due(state, t, cand, rel, reason, probes_ok):
+        if not act:
+            return f"{head} · тайм-аут инфраструктуры · наблюдение: повтор выпуска не записан", ""
+        fields = {**({"status": "ready"} if status != "ready" else {}),
+                  **{k: "" for k in ("blocker", "blocker_owner", "due", "hold_resolution") if str(t.get(k) or "").strip()},
+                  "lean_note": clip(f"Конвейер: выпуск {cand} {RELEASE_STOP_LABEL} по тайм-ауту инфраструктуры ({clip(reason, 120)}); "
+                                    f"пробы PASS на этой версии — повторяю выпуск того же кандидата один раз. Квитанция: {receipt}.", 320)}
+        try:
+            write(fields)
+        except LeanError as error:  # the ordinary stop routing below settles the card
+            state.event("error", what="release-timeout-retry", task_id=tid, error=str(error))
+        else:
+            state.data["returns"][f"release-timeout-retry:{tid}:{cand}"] = iso()
+            rel["timeout_retry"] = iso()
+            return f"{head} · тайм-аут инфраструктуры, повторный выпуск того же кандидата", ""
     key = f"release-stop:{tid}:{cand}"
     if not release_stop_return_due(cfg, state, t, cand):
         if key in state.data["returns"]:
@@ -6859,7 +6968,10 @@ def release_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
     if r.get("quota") and status == "ready":
         return "упёрся в лимит аккаунта, повтор с другим аккаунтом"  # the account ran dry, not the release
     if release_outcome(t, rel.get("rollback_seen"))[0] == "stopped" and (status != "ready" or str(t.get("candidate") or "").strip() == cand):
-        effect, violation = release_stop_effect(cfg, state, t, cand, rel, put, log_ref, act)
+        need = list(cfg.probes.get("required") or [])
+        have = probes_index(data.get("entries", []) or []).get(tid, {}).get(cand, {})
+        effect, violation = release_stop_effect(cfg, state, t, cand, rel, put, log_ref, act,
+                                                probes_ok=bool(need) and all(have.get(k, {}).get("verdict") == "PASS" for k in need))
         if violation:
             r["violation"] = violation
         return effect
@@ -7006,7 +7118,8 @@ def release_effect_batch(cfg: Config, state: State, board: Any, run_id: str, r: 
             outcomes[tid] = "лимит аккаунта, повтор"
             continue
         if release_outcome(t, rel.get("rollback_seen"))[0] == "stopped" and (cur == cand or status != "ready"):
-            outcomes[tid], violation = release_stop_effect(cfg, state, t, cand, rel, lambda fields, t=t: put(t, fields), log_ref, act)
+            outcomes[tid], violation = release_stop_effect(cfg, state, t, cand, rel, lambda fields, t=t: put(t, fields), log_ref, act,
+                                                           probes_ok=passed(tid, cand))
             if violation:
                 violations.append(violation)
             continue
@@ -7979,7 +8092,7 @@ def rnd_view(cfg: Config, state: State, metrics: dict | None = None) -> dict:
 
 # ───────────────────────────── actions ───────────────────────────────
 
-STATUS_ACTIONS = {"park", "unpark", "return", "slice_revert", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate", "release_exhausted", "fix_precheck", "fix_feed",
+STATUS_ACTIONS = {"park", "unpark", "return", "normalize_status", "slice_revert", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate", "release_exhausted", "fix_precheck", "fix_feed",
                   "rebuild_alone", "fix_news", "news_catchup", "close_kind", "strategy_hold"}
 RELEASE_FIELDS = ("released_at", "release_evidence", "release_receipt", "release_not_before", "release_candidate", "released_candidate",
                   "rollback_check", "release_skip", *RELEASE_OUTCOME_FIELDS, *BASE_ADVANCE_FIELDS)
@@ -8197,7 +8310,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
             done.append("отложено до следующего такта · " + label)  # one status write per card per tick
             continue
         enforce = cfg.enforced({"dispatch": "dispatch", "redispatch": "dispatch", "probe": "probe", "return": "return", "slice_revert": "return",
-                                "gate": "gate", "park": "park", "unpark": "park", "news": "news", "kill": "dispatch", "cancel": "probe",
+                                "gate": "gate", "park": "park", "unpark": "park", "normalize_status": "return", "news": "news", "kill": "dispatch", "cancel": "probe",
                                 "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "fix_candidate": "return", "release_exhausted": "release", "fix_precheck": "return", "fix_feed": "return", "plan": "plan",
                                 "release": "release", "adopt_release": "release", "decide": "decide",
                                 "fix_news": "news", "news_catchup": "news", "news_link": "news", "close_kind": "close",
@@ -8219,6 +8332,10 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                     fields["status"] = "open"  # the built-in board shows a separate column; a foreign board keeps its status
                 rec = board.write("task", tid, fields, t["version"])
                 state.data["parked"][tid] = (rec.get("record") or {}).get("version", t["version"] + 1)
+            elif kind == "normalize_status" and t:
+                board.write("task", tid, {"status": "open", "lean_note": clip(
+                    f"Конвейер: статус «{clip(t.get('status') or 'пусто', 40)}» не из конвейера ({', '.join(sorted(KNOWN_STATUSES))}); "
+                    "остаток нарезки переведён в open.", 320)}, t["version"])
             elif kind == "unpark" and t:
                 board.write("task", tid, {"deferred": "", "lean_note": ""}, t["version"])
                 state.data["parked"].pop(tid, None)
@@ -8262,8 +8379,10 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                     fields["lead"] = cfg.actor
                 rec = board.write("task", tid, fields, t["version"])
                 fresh_task = {**t, **fields, "version": (rec.get("record") or {}).get("version", t["version"] + 1)}
+                prev_d = state.data["dispatched"].get(tid) if isinstance(state.data["dispatched"].get(tid), dict) else {}
                 try:
-                    spawn(cfg, state, "executor", fresh_task, brief_executor(cfg, fresh_task, cfg.actor + "-executor", base),
+                    spawn(cfg, state, "executor", fresh_task, brief_executor(cfg, fresh_task, cfg.actor + "-executor", base,
+                                                                             prev_d.get("returned")),
                           env_extra=base_env(base), version_at=fresh_task.get("version"))
                 except LeanError as error:
                     board.write("task", tid, {"status": "open", "lean_note": clip(f"Конвейер не смог запустить исполнителя: {error}", 320)},
@@ -8280,7 +8399,8 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                         pass
             elif kind == "redispatch" and t:
                 state.data["dispatched"][tid]["needs_retry"] = False
-                spawn(cfg, state, "executor", t, brief_executor(cfg, t, cfg.actor + "-executor", base), env_extra=base_env(base),
+                spawn(cfg, state, "executor", t, brief_executor(cfg, t, cfg.actor + "-executor", base,
+                                                               state.data["dispatched"][tid].get("returned")), env_extra=base_env(base),
                       version_at=t.get("version"))
                 state.save()
             elif kind == "news" and t:
@@ -8792,6 +8912,8 @@ def standing_lines(cfg: Config, a: Assessment, state: State | None = None) -> li
                    + (f", эскалировано {a.metrics.get('escalated')}" if a.metrics.get("escalated") else ""))
     for x in a.proposed:
         out.append(f"предложено: {x['task_id']} стартует в {x['starts']}")
+    for tid, deps in (a.metrics.get("after_waits") or {}).items():
+        out.append(f"{tid}: {after_wait_text(deps)}")
     if cfg.planner.get("enabled"):
         out.append(f"Планировщик: {a.metrics.get('planner')}")
     if strategy_on(cfg):
@@ -9470,7 +9592,8 @@ def show_brief(cfg: Config, task_id: str, role: str) -> int:
         except LeanError:
             base = {}
     if role == "executor":
-        print(brief_executor(cfg, t, cfg.actor + "-executor", base))
+        d_rec = state.data["dispatched"].get(t["id"]) if isinstance(state.data.get("dispatched"), dict) else None
+        print(brief_executor(cfg, t, cfg.actor + "-executor", base, d_rec.get("returned") if isinstance(d_rec, dict) else None))
     elif role == "release":
         cand = str(t.get("candidate") or "<candidate>")
         print(brief_release_cmd(cfg, t, cand, base) if cfg.release["mode"] == "cmd" else brief_release(cfg, t, cand, cfg.actor + "-release", base))
