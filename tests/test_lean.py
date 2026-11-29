@@ -8374,6 +8374,8 @@ def test_after_field_waits_for_release_of_referenced_cards(tmp_path):
     assert a.metrics["after_waits"] == {}
     nxt = mod.slice_next({"id": "p" * 40}, {"next": "исправить разбор обозначений QF"})
     assert "after с тем же id" in nxt and "исправить разбор" in nxt and len(nxt) <= 320, nxt
+    # Exclusions first: probes read a criterion from its start.
+    assert nxt.index("НЕ ПРОВЕРЯТЬ здесь (карточка") < nxt.index("остаток:") and "первая строка критерия" in nxt, nxt
 
 
 def test_unknown_status_is_a_violation_and_a_sliced_remainder_is_normalized(tmp_path):
@@ -9253,3 +9255,118 @@ def test_kaizen_loss_taxonomy_names_validation_and_24h_counts(tmp_path):
     assert line.endswith("потери за 24 ч: Потери информации 1, вне списка 1"), line
     inc["stopped:a:v1"]["done_at"] = mod.iso(mod.now() - mod.timedelta(hours=30))
     assert mod.kaizen_line(cfg, state, None, []).endswith("потери за 24 ч: вне списка 1")
+
+
+
+# ───────────── Already passing on the base: a work-kind dispute alone closes the card ─────────────
+
+def _passing_card(**kw):
+    card = {"id": "rb", "version": 5, "status": "ready", "title": "Readback", "candidate": "rcpt-rb1", "base": "v41",
+            "criterion": "readback совпадает", "work_kind": "check", "result": "критерий уже выполняется на рабочей основе v41",
+            "evidence": ["outputs/lean/rb/check.txt"]}
+    card.update(kw)
+    return card
+
+
+def _kind_fail(tid="rb", cand="rcpt-rb1", result="это изменение (work_kind=change): критерий проверяется на ответе API",
+               nxt="нужен work_kind=change и воспроизводимый дефект", probe="result", n=1):
+    return {"id": f"probe-{probe}-{tid}-v{cand}-{n}", "kind": "audit", "task_id": tid, "candidate": cand, "verdict": "FAIL",
+            "probe": probe, "result": result, "next": nxt, "updated_at": mod_iso_now()}
+
+
+def mod_iso_now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _assess_two(mod, cfg, state, card, entries, before=None):
+    mod.assess({"tasks": [before or dict(card, version=card["version"] - 1, status="in_progress")], "entries": []}, cfg, state)
+    return mod.assess({"tasks": [card], "entries": entries}, cfg, state)
+
+
+def test_already_passing_check_with_only_a_kind_dispute_fail_closes_done(tmp_path):
+    mod, cfg, state = _enforced_offline(tmp_path)
+    card = _passing_card()
+    a = _assess_two(mod, cfg, state, card, [_kind_fail()])
+    mine = [x for x in a.actions if x.get("task_id") == "rb"]
+    assert [x["type"] for x in mine] == ["close_passing"], mine
+    assert "о виде работы" in mine[0]["why"] and "уже выполняется на рабочей основе" in mine[0]["why"]
+    board = _Writes()
+    done = mod.apply(cfg, state, board, {"tasks": [card], "entries": [_kind_fail()]}, a)
+    assert any(x.startswith("сделано · close_passing rb") or "close_passing rb" in x for x in done), done
+    task_w = [w for w in board.writes if w[0] == "task" and w[1] == "rb"]
+    assert task_w and task_w[0][2]["status"] == "done" and task_w[0][2]["release_skip"] == mod.ALREADY_PASSING_SKIP
+    assert mod.ALREADY_PASSING_SKIP == "критерий уже выполняется на рабочей основе"
+    jr = [w for w in board.writes if w[0] == "journal"]
+    assert jr and "Уже выполняется" in jr[0][2]["title"] and jr[0][2]["evidence"] == ["outputs/lean/rb/check.txt"], jr
+    # Closed by lean: no "closed without PASS" violation afterwards, and no second close.
+    closed = dict(card, status="done", version=6, release_skip=mod.ALREADY_PASSING_SKIP)
+    a2 = mod.assess({"tasks": [closed], "entries": [_kind_fail()]}, cfg, state)
+    assert not any(v.startswith("rb:") for v in a2.violations), a2.violations
+    assert not any(x.get("task_id") == "rb" for x in a2.actions), a2.actions
+
+
+@pytest.mark.parametrize("change,entries,why", [
+    ({}, [_kind_fail(result="это изменение; кроме того расчёт не совпадает с эталоном")], "behavioural FAIL beside the dispute"),
+    ({}, [_kind_fail(result="это изменение: изменён код продукта ради результата")], "product code was changed"),
+    ({}, [_kind_fail(), _kind_fail(probe="api", result="ответ 200, поле пустое", nxt="исправить", n=2)], "a product-probe FAIL"),
+    ({}, [_kind_fail(), dict(_kind_fail(n=3), verdict="НЕ ПРОВЕРЕНО", result="стенд недоступен")], "an inconclusive probe"),
+    ({}, [_kind_fail(cand="v41", result="на основе readback не совпадает: ожидали 12, получили 11")], "a FAIL on the base"),
+    ({"evidence": []}, [_kind_fail()], "no evidence"),
+    ({"result": "проверил, всё хорошо"}, [_kind_fail()], "no base verification"),
+    ({"work_kind": "doc"}, [_kind_fail()], "not a check"),
+    ({"news_title": "Readback"}, [_kind_fail()], "news_title"),
+])
+def test_already_passing_close_stays_conservative(tmp_path, change, entries, why):
+    mod, cfg, state = _enforced_offline(tmp_path)
+    card = _passing_card(**change)
+    a = _assess_two(mod, cfg, state, card, entries)
+    assert not any(x["type"] == "close_passing" for x in a.actions), (why, a.actions)
+
+
+def test_already_passing_hold_on_a_kind_dispute_closes_instead_of_asking_the_owner(tmp_path):
+    mod, cfg, state = _enforced_offline(tmp_path)
+    for blocker in ("нужен work_kind=change: на основе критерий уже выполняется", "нужен воспроизводимый дефект",
+                    "классификация: это не проверка, а правка?"):
+        st = mod.State(tmp_path / f"s{abs(hash(blocker))}")
+        card = _passing_card(status="hold", blocker=blocker, blocker_owner="владелец", due="2026-12-01")
+        a = _assess_two(mod, cfg, st, card, [])
+        assert [x["type"] for x in a.actions if x.get("task_id") == "rb"] == ["close_passing"], (blocker, a.actions)
+        assert not any(q["task_id"] == "rb" for q in a.asks), a.asks
+    # A hold disputing something real stays the owner's.
+    st = mod.State(tmp_path / "real")
+    card = _passing_card(status="hold", blocker="нужен доступ к стенду: readback не совпадает", blocker_owner="владелец",
+                         due="2026-12-01")
+    a = _assess_two(mod, cfg, st, card, [])
+    assert not any(x["type"] == "close_passing" for x in a.actions) and any(q["task_id"] == "rb" for q in a.asks)
+    # lean's own hold after a dispute-only FAIL counts; lean's hold with a real FAIL does not.
+    for res, closes in (("это изменение (work_kind=change)", True), ("readback не совпадает", False)):
+        st = mod.State(tmp_path / f"own{closes}")
+        card = _passing_card(status="hold", blocker="Конвейер: 2 возврата по карточке", blocker_owner="владелец", due="2026-12-01")
+        a = _assess_two(mod, cfg, st, card, [_kind_fail(result=res, nxt="")])
+        assert any(x["type"] == "close_passing" for x in a.actions) == closes, (res, a.actions)
+
+
+def test_return_brief_lists_past_fail_scenarios_for_one_regression_test(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    now_ = mod.now()
+    ago = lambda h: mod.iso(now_ - mod.timedelta(hours=h))
+    entries = [{"id": f"probe-api-x-v{i}", "kind": "audit", "task_id": "x", "verdict": "FAIL", "candidate": f"c{i}",
+                "result": f"сценарий {i}: QF{i} не найден " + "я" * 300, "updated_at": ago(i * 0.5)} for i in range(15)]
+    entries += [dict(entries[0], id="probe-api-x-dup", updated_at=ago(0.1)),  # same scenario again: listed once
+                {"id": "probe-ui-x-old", "kind": "audit", "task_id": "x", "verdict": "FAIL", "result": "вчерашний", "updated_at": ago(30)},
+                {"id": "probe-ui-x-pass", "kind": "audit", "task_id": "x", "verdict": "PASS", "result": "ок", "updated_at": ago(1)},
+                {"id": "probe-ui-y-1", "kind": "audit", "task_id": "y", "verdict": "FAIL", "result": "чужая", "updated_at": ago(1)}]
+    past = mod.past_fail_scenarios(entries, "x", now_)
+    assert len(past) == mod.PAST_FAILS_MAX == 12 and past[0].startswith("- api · ") and "сценарий 0:" in past[0], past[:2]
+    assert not any("вчерашний" in p or "чужая" in p or " ок" in p for p in past)
+    assert all(len(p) < 260 for p in past) and sum("сценарий 0:" in p for p in past) == 1
+    card = {"id": "x", "criterion": "к", "status": "in_progress"}
+    ret = mod.brief_executor(cfg, card, "lean-executor", None, "probe-api-x-v0", entries)
+    assert "### FAIL этой карточки за сутки (12" in ret and "Один параметризованный регрессионный тест" in ret
+    assert "пока весь набор не зелёный" in ret and "сценарий 11:" in ret and "сценарий 12:" not in ret
+    assert len(ret) < 10000, len(ret)
+    # A first dispatch or a non-probe return never lists them.
+    assert "FAIL этой карточки" not in mod.brief_executor(cfg, card, "lean-executor", None, None, entries)
+    assert "FAIL этой карточки" not in mod.brief_executor(cfg, card, "lean-executor", None, "release-stop", entries)
+    # The exclusions-first rule rides on every probe return.
+    assert "«НЕ ПРОВЕРЯТЬ здесь (карточка" in ret

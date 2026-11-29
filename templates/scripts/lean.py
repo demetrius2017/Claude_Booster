@@ -2412,8 +2412,10 @@ SLICE_AFTER_RETURNS = 1  # a FAIL on a criterion version that already had this m
 def slice_next(t: dict, audit: dict) -> str:
     """`next` of a repeated return under the same criterion (fits the board's 320-character field): slice the card
     instead of retrying the whole criterion."""
-    head = (f"Повторный FAIL. Если часть критерия доказана — нарежь: сузь критерий до неё, создай карточку-остаток "
-            f"(open, sliced_from {t['id']}; проверка лишь после выпуска — ещё after с тем же id); без неё критерий вернётся. Иначе: ")
+    # Exclusions first: probes read a criterion from its start, so what this card no longer checks leads it.
+    head = ("Повторный FAIL. Часть доказана — нарежь: первая строка критерия «НЕ ПРОВЕРЯТЬ здесь (карточка <id остатка>): …» "
+            "(пробы читают с начала); остаток: open, sliced_from = этот id, если проверка после выпуска — after с тем же id; без остатка "
+            "критерий вернётся. Иначе: ")
     return clip(head + str(audit.get("next") or "см. аудит"), 320)
 
 
@@ -2575,6 +2577,69 @@ def kind_conflict(t: dict, have: dict) -> str:
         verdicts = ", ".join(f"{k} {str((have[k] or {}).get('verdict') or '?')}" for k in product)
         reasons.append(f"на этой версии уже были пробы продукта ({verdicts})")
     return "; ".join(reasons)
+
+
+# Already passing on the base (executor step 1c): the card's own words that the criterion holds on production with no
+# change. Only the executor's result / lean_note count — the phrase step 1c mandates, or its close variants.
+ALREADY_PASSES_RE = re.compile(r"уже\s+(?:проходит|выполняется|выполнен\w*|соблюда\w*)\b.{0,60}?основ"
+                               r"|already\s+pass\w*.{0,40}?\bbase\b", re.IGNORECASE | re.DOTALL)
+# An objection about the work kind only: the result probe's step 1a («это изменение (work_kind=change)») or an executor
+# hold asking for the change route / a reproducible defect / a classification decision.
+KIND_DISPUTE_RE = re.compile(r"это\s+изменение|\b\w*kind\w*\s*[=:]\s*[\"«]?\s*change|вид\w*\s+работы|классификац\w*"
+                             r"|воспроизводим\w*\s+(?:дефект|ошибк\w*|сбо\w*)", re.IGNORECASE)
+# Anything that says the behaviour on the base is wrong, or that product code was changed for the result: a real FAIL.
+BEHAVIOUR_FAIL_RE = re.compile(
+    r"\bне\s+(?:проходит|выполня\w*|выполнен\w*|работает|совпада\w*|отобража\w*|сохраня\w*|открыва\w*|считает\w*|"
+    r"находит\w*|показыва\w*|возвраща\w*|соответствует\s+критери\w*)"
+    r"|расхожд\w*|ошибк\w*(?!\s+(?:классификац|вида))|неверн\w*|неправильн\w*|сломан\w*|регресс\w*|ожида\w*.{0,40}?получ\w*"
+    r"|exit\s*(?:code\s*)?[=:]?\s*[1-9]|\bhttp\s*[45]\d\d\b|\b5\d\d\b|traceback|exception"
+    r"|измен[её]н\w*\s+(?:код|файл)|правк\w*\s+кода|git\s+diff\s+\S*\s*(?:не\s+пуст|показ)", re.IGNORECASE)
+ALREADY_PASSING_SKIP = "критерий уже выполняется на рабочей основе"
+
+
+def kind_dispute_only(text: Any) -> bool:
+    """The objection is about the work kind and nothing else: a dispute marker and no behavioural / code-change one."""
+    s = collapse(text)
+    return bool(KIND_DISPUTE_RE.search(s)) and not BEHAVIOUR_FAIL_RE.search(s)
+
+
+def already_passing_close(cfg: Config, t: dict, audits: list, have: dict, hold_text: str = "") -> str:
+    """Why a check card that proved its criterion already holds on the base may close done without the owner ("" = it
+    may not). Every condition is explicit: kind check (no news_title / news_for, no product probes on its version), the
+    base verification in result or lean_note, evidence, and every objection a work-kind dispute — each FAIL audit on its
+    candidate or base (ui/api FAILs are behavioural by definition) and, for a hold, the executor's blocker. At least one
+    objection must exist; an inconclusive probe (НЕ ПРОВЕРЕНО) on that version keeps the card where it is."""
+    if not isinstance(t, dict) or work_kind(cfg, t) != "check" or not result_kind(cfg, t) or kind_conflict(t, have):
+        return ""
+    if not any(ALREADY_PASSES_RE.search(collapse(t.get(k))) for k in ("result", "lean_note")):
+        return ""
+    evid = t.get("evidence")
+    if not (any(str(x).strip() for x in evid) if isinstance(evid, list) else bool(str(evid or "").strip())):
+        return ""
+    versions = {str(t.get(k) or "").strip() for k in ("candidate", "base")} - {""}
+    if not versions:
+        return ""
+    objections = []
+    for a in audits:
+        if not isinstance(a, dict) or a.get("task_id") != t["id"] or str(a.get("candidate") or "").strip() not in versions:
+            continue
+        verdict = str(a.get("verdict") or "").strip().upper()
+        if verdict == "PASS":
+            continue
+        aid = str(a.get("id") or "")
+        probe = str(a.get("probe") or (aid.split("-", 2)[1] if aid.startswith("probe-") else "")).strip()
+        if verdict != "FAIL" or probe != RESULT_PROBE \
+                or not kind_dispute_only(" ".join(collapse(a.get(k)) for k in ("result", "next"))):
+            return ""
+        objections.append(aid or "аудит")
+    if hold_text:
+        if not kind_dispute_only(hold_text) and not (collapse(hold_text).startswith("Конвейер:") and objections):
+            return ""  # the executor's own hold disputes something else; lean's own hold counts only with the FAIL
+        objections.append("hold исполнителя" if not collapse(hold_text).startswith("Конвейер:") else "hold конвейера")
+    if not objections:
+        return ""
+    return "критерий уже выполняется на рабочей основе (вид работы check, доказательства есть); единственное возражение — " \
+           f"о виде работы ({', '.join(objections[:3])})"
 
 
 def required_for(cfg: Config, t: dict) -> list:
@@ -3964,6 +4029,22 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             actions.append({"type": "normalize_status", "task_id": t["id"],
                             "why": f"остаток нарезки {parent} в неизвестном статусе «{clip(t.get('status') or 'пусто', 40)}»: перевожу в open"})
 
+    # Holds of a check card whose criterion already holds on the base and whose only objection is the work kind (the
+    # executor asks for change / a reproducible defect, or lean held it after such a FAIL): closed, not asked.
+    passing_closed: set = set()
+    for t in holds:
+        if t["id"] in state.data["parked"]:
+            continue
+        cand_ap = str(t.get("candidate") or "").strip()
+        why_ap = already_passing_close(cfg, t, audits, probes_by_task.get(t["id"], {}).get(cand_ap, {}),
+                                       hold_text=collapse(t.get("blocker")) or "-")
+        ap_key = f"already-passing:{t['id']}:{cand_ap}"
+        if why_ap and ap_key not in state.data["returns"]:
+            passing_closed.add(t["id"])
+            actions.append({"type": "close_passing", "task_id": t["id"], "candidate": cand_ap, "key": ap_key,
+                            "audit_id": "", "why": why_ap})
+    holds = [t for t in holds if t["id"] not in passing_closed]
+    holds_unparked = [t for t in holds_unparked if t["id"] not in passing_closed]
     # Holds: park those naming neither a human nor a date; collect asks for the rest.
     for t in holds_unparked:
         if t["id"] in state.data["parked"]:
@@ -4047,6 +4128,19 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                 and str(t["candidate"]).strip() != str(a["candidate"]).strip():
             continue  # a late verdict of a probe on an older version (e.g. a cancelled one) never judges the new version
             # (nor holds it at the return cap)
+        if t["id"] in passing_closed:
+            continue
+        if t["status"] == "ready":
+            cand_ap = str(t.get("candidate") or "").strip()
+            why_ap = already_passing_close(cfg, t, audits, probes_by_task.get(t["id"], {}).get(cand_ap, {}))
+            ap_key = f"already-passing:{t['id']}:{cand_ap}"
+            if why_ap and ap_key not in state.data["returns"]:
+                # The executor proved the criterion already holds on production and the probe disputes only the kind:
+                # nothing to change and nothing to ship — closed, not returned and not handed to the owner.
+                passing_closed.add(t["id"])
+                actions.append({"type": "close_passing", "task_id": t["id"], "candidate": cand_ap, "key": ap_key,
+                                "audit_id": a["id"], "why": why_ap})
+                continue
         returns_so_far, returns_total, crit_now = card_returns(cfg, state, t)  # per criterion version, capped in total
         cap_key = f"return-cap:{t['id']}:{a['id']}"
         capped = returns_so_far >= int(cfg.limits["max_returns"]) or returns_total >= returns_cap(cfg)
@@ -4111,6 +4205,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         for gone in [k for k in state.data["feed_guard"] if k not in by_id]:
             state.data["feed_guard"].pop(gone, None)
     for t in sorted(ready, key=prio_key):
+        if t["id"] in passing_closed:
+            continue  # closed this tick: criterion already holds on the base (close_passing)
         cand = str(t.get("candidate") or "").strip()
         by_result = result_kind(cfg, t)  # check / doc / ops: one verification of the result, then done; never released
         req = required_for(cfg, t)
@@ -4661,7 +4757,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             if t["status"] == "released":
                 violations.append(f"{t['id']}: вид работы «{label}» не выпускают, а карточка в released — закройте её как done "
                                   f"(или смените {kind_field(cfg)} на change, если изменение действительно выпущено)")
-            elif closed_here and verdict != "PASS":
+            elif closed_here and verdict != "PASS" and f"already-passing:{t['id']}:{cand_s}" not in state.data["returns"]:
                 violations.append(f"{t['id']}: {label} закрыта без PASS независимой проверки результата"
                                   + (f" на {cand_s}" if cand_s else " (нет candidate — идентификатора результата)")
                                   + " — итог не считаю проверенным, статус не меняю, нужен владелец")
@@ -5526,20 +5622,64 @@ def executor_steps(cfg: Config, t: dict, base: dict | None = None) -> str:
 NON_PROBE_RETURNS = {"release-stop", "strategy", "base-advance-rebuild", "feed-guard"}
 
 
-def class_fix_section(returned: Any) -> str:
+PAST_FAILS_MAX = 12  # distinct FAIL scenarios of the card listed in a return brief (most recent first)
+PAST_FAIL_CHARS = 200  # first characters of each FAIL's result
+PAST_FAILS_HOURS = 24  # "today": FAILs of the last day, under any criterion version
+
+
+def past_fail_scenarios(entries: list, task_id: str, now_: datetime | None = None) -> list[str]:
+    """Distinct FAIL scenarios of card ``task_id`` in the last PAST_FAILS_HOURS, under any criterion version: one line
+    "probe · time · first PAST_FAIL_CHARS of the result" each (collapsed: audit text never forges brief headings), at
+    most PAST_FAILS_MAX, most recent first. Distinct = same probe and same text start."""
+    now_ = now_ or now()
+    since = now_ - timedelta(hours=PAST_FAILS_HOURS)
+    rows = []
+    for a in entries or []:
+        if not isinstance(a, dict) or a.get("kind", "audit") != "audit" or a.get("task_id") != task_id \
+                or str(a.get("verdict") or "").strip().upper() != "FAIL":
+            continue
+        at = parse_ts(a.get("updated_at")) or parse_ts(a.get("timing"))
+        if at is not None and at < since:
+            continue
+        aid = str(a.get("id") or "")
+        probe = str(a.get("probe") or (aid.split("-", 2)[1] if aid.startswith("probe-") else "") or "проба").strip()
+        text = clip(collapse(a.get("result") or a.get("body") or a.get("next")) or "без текста", PAST_FAIL_CHARS)
+        rows.append((at or now_, probe, text))
+    out, seen_keys = [], set()
+    for at, probe, text in sorted(rows, key=lambda r: r[0], reverse=True):
+        key = (probe.casefold(), text.casefold())
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        out.append(f"- {clip(probe, 16)} · {iso(at)[:16]} · {text}")
+        if len(out) >= PAST_FAILS_MAX:
+            break
+    return out
+
+
+def class_fix_section(returned: Any, past: list | None = None) -> str:
     """The executor brief's paragraph for a card a probe FAIL returned (dispatched[id]["returned"] = the audit id): fix the
-    class the probe's example belongs to, not the one cited case. Empty for a first dispatch or another kind of return."""
+    class the probe's example belongs to, not the one cited case; with ``past`` (past_fail_scenarios) every earlier FAIL
+    scenario of the card joins one parametrized regression test. Empty for a first dispatch or another kind of return."""
     r = str(returned or "").strip()
     if not r or r in NON_PROBE_RETURNS:
         return ""
-    return (f"## Возврат по пробе {r}\nПроба привела конкретный пример. Исправь весь класс таких вариантов (запись, формат, "
+    text = (f"## Возврат по пробе {r}\nПроба привела конкретный пример. Исправь весь класс таких вариантов (запись, формат, "
             "путь, регистр, разделители — всё, чем пример может отличаться в реальных данных), а не только приведённый случай, и "
             "закрепи это параметризованным тестом на несколько вариантов класса, включая пример пробы и контрпример с прежним "
-            "верным поведением.\n\n")
+            "верным поведением. Сужаешь критерий (нарезка) — первая строка критерия «НЕ ПРОВЕРЯТЬ здесь (карточка <id "
+            "остатка>): …»: пробы читают критерий с начала.\n")
+    if past:
+        text += (f"\n### FAIL этой карточки за сутки ({len(past)}, любые версии критерия)\n" + "\n".join(past) +
+                 "\nОдин параметризованный регрессионный тест покрывает все эти сценарии и новый. Карточка не готова, пока "
+                 "весь набор не зелёный.\n")
+    return text + "\n"
 
 
-def brief_executor(cfg: Config, t: dict, actor: str, base: dict | None = None, returned: Any = None) -> str:
-    """Executor brief; ``returned`` = dispatched[id]["returned"] of a card back from a return (class_fix_section)."""
+def brief_executor(cfg: Config, t: dict, actor: str, base: dict | None = None, returned: Any = None,
+                   entries: list | None = None) -> str:
+    """Executor brief; ``returned`` = dispatched[id]["returned"] of a card back from a return (class_fix_section);
+    ``entries`` = the board's entries, the card's past FAIL audits listed for one regression test."""
     return f"""# Задание конвейера · исполнитель · карточка {t['id']}
 Проект {cfg.name}, корень {cfg.root}. Ты одноразовый исполнитель одной карточки. Когда карточка переведена в ready или hold, работа закончена: завершись.
 
@@ -5549,7 +5689,7 @@ def brief_executor(cfg: Config, t: dict, actor: str, base: dict | None = None, r
 ## Основа
 {base_line(base)} Начинай от неё: ветка, сборка или образ поверх рабочей версии. Начал от другой точки — запиши причину в lean_note. Версию, от которой начал, запиши в поле base карточки.{feed_guard_line(cfg)}
 
-{strategy_rework_section(t)}{class_fix_section(returned)}## Время
+{strategy_rework_section(t)}{class_fix_section(returned, past_fail_scenarios(entries or [], t["id"]))}## Время
 Лимит запуска {cfg.limits['max_minutes']} мин. Если {cfg.limits['stall_minutes']} мин нет ни записи на доску, ни вывода, запуск снимается. Записывай промежуточный итог в поле timing карточки при долгих шагах.
 
 {executor_steps(cfg, t, base)}
@@ -9499,7 +9639,7 @@ def kaizen_replay(cfg: Config, since_raw: str, dry_run: bool = False, brief_only
 # ───────────────────────────── actions ───────────────────────────────
 
 STATUS_ACTIONS = {"park", "unpark", "return", "normalize_status", "slice_revert", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate", "release_exhausted", "fix_precheck", "fix_feed",
-                  "rebuild_alone", "fix_news", "news_catchup", "close_kind", "strategy_hold"}
+                  "rebuild_alone", "fix_news", "news_catchup", "close_kind", "close_passing", "strategy_hold"}
 RELEASE_FIELDS = ("released_at", "release_evidence", "release_receipt", "release_not_before", "release_candidate", "released_candidate",
                   "rollback_check", "release_skip", *RELEASE_OUTCOME_FIELDS, *BASE_ADVANCE_FIELDS)
 
@@ -9719,7 +9859,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                                 "gate": "gate", "park": "park", "unpark": "park", "normalize_status": "return", "news": "news", "kill": "dispatch", "cancel": "probe",
                                 "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "fix_candidate": "return", "release_exhausted": "release", "fix_precheck": "return", "fix_feed": "return", "plan": "plan",
                                 "release": "release", "adopt_release": "release", "decide": "decide",
-                                "fix_news": "news", "news_catchup": "news", "news_link": "news", "close_kind": "close",
+                                "fix_news": "news", "news_catchup": "news", "news_link": "news", "close_kind": "close", "close_passing": "close",
                                 "strategize": "strategy", "strategy_hold": "strategy", "base_advance": "release",
                                 "rebuild_alone": "release", "rnd": "rnd", "kaizen": "kaizen"}.get(kind, kind))
         if not enforce:
@@ -9770,7 +9910,8 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                     d_rec["slice"]["reverted_at"] = iso()
                 board.write("journal", f"lean-slice-revert-{tid}-{now().strftime('%m%d%H%M')}"[:96], {
                     "title": f"Критерий восстановлен · {clip(t.get('title',''),60)}", "task_id": tid, "timing": iso()[:16],
-                    "result": clip(act["why"], 600), "next": "Сузить критерий можно только с карточкой-остатком sliced_from."})
+                    "result": clip(act["why"], 600), "next": "Сузить критерий можно только с карточкой-остатком sliced_from; первая строка "
+                            "критерия — «НЕ ПРОВЕРЯТЬ здесь (карточка <id остатка>): …»."})
             elif kind == "gate" and t:
                 board.write("task", tid, {"status": "ready", "lean_note": clip("Конвейер: выпуск без PASS проб. " + act["why"] + ". Статус возвращён в ready до прохождения проб.", 320),
                                           **stale_release_fields(t)}, t["version"])
@@ -9788,7 +9929,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 prev_d = state.data["dispatched"].get(tid) if isinstance(state.data["dispatched"].get(tid), dict) else {}
                 try:
                     spawn(cfg, state, "executor", fresh_task, brief_executor(cfg, fresh_task, cfg.actor + "-executor", base,
-                                                                             prev_d.get("returned")),
+                                                                             prev_d.get("returned"), data.get("entries")),
                           env_extra=base_env(base), version_at=fresh_task.get("version"))
                 except LeanError as error:
                     board.write("task", tid, {"status": "open", "lean_note": clip(f"Конвейер не смог запустить исполнителя: {error}", 320)},
@@ -9806,7 +9947,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
             elif kind == "redispatch" and t:
                 state.data["dispatched"][tid]["needs_retry"] = False
                 spawn(cfg, state, "executor", t, brief_executor(cfg, t, cfg.actor + "-executor", base,
-                                                               state.data["dispatched"][tid].get("returned")), env_extra=base_env(base),
+                                                               state.data["dispatched"][tid].get("returned"), data.get("entries")), env_extra=base_env(base),
                       version_at=t.get("version"))
                 state.save()
             elif kind == "news" and t:
@@ -9945,6 +10086,15 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                                               f"Конвейер: {kind_label} — независимая проверка результата {act['candidate']} PASS "
                                               f"({act.get('audit_id') or 'аудит'}); карточка закрыта как готово, выпуск и новость "
                                               "не нужны.", 320)}, t["version"])
+            elif kind == "close_passing" and t:
+                board.write("task", tid, {"status": "done", "release_skip": ALREADY_PASSING_SKIP, "blocker": "", "lean_note": clip(
+                    f"Конвейер: {act['why']}. Карточка закрыта как готово без выпуска и без владельца.", 320)}, t["version"])
+                state.data["returns"][act["key"]] = iso()
+                board.write("journal", f"lean-passing-{tid}-{now().strftime('%m%d%H%M')}"[:96], {
+                    "title": f"Уже выполняется · {clip(t.get('title',''),60)}", "task_id": tid, "timing": iso()[:16],
+                    "result": clip(f"{ALREADY_PASSING_SKIP}: {act['why']}. Результат исполнителя: {collapse(t.get('result'))}", 600),
+                    "next": "Нужна правка, а не проверка — откройте новую карточку change с воспроизводимым дефектом.",
+                    "evidence": (list(t.get("evidence")) if isinstance(t.get("evidence"), list) else [str(t.get("evidence"))])[:5]})
             elif kind == "release" and t and act.get("cards"):
                 # A release train: one run for every card of the batch, keyed by the first; each card's record counts.
                 cards = [c for c in act["cards"] if c["task_id"] in by_id]
@@ -11039,7 +11189,12 @@ def show_brief(cfg: Config, task_id: str, role: str) -> int:
             base = {}
     if role == "executor":
         d_rec = state.data["dispatched"].get(t["id"]) if isinstance(state.data.get("dispatched"), dict) else None
-        print(brief_executor(cfg, t, cfg.actor + "-executor", base, d_rec.get("returned") if isinstance(d_rec, dict) else None))
+        returned = d_rec.get("returned") if isinstance(d_rec, dict) else None
+        try:
+            entries = board.read().get("entries", []) if returned else []
+        except LeanError:
+            entries = []
+        print(brief_executor(cfg, t, cfg.actor + "-executor", base, returned, entries))
     elif role == "release":
         cand = str(t.get("candidate") or "<candidate>")
         print(brief_release_cmd(cfg, t, cand, base) if cfg.release["mode"] == "cmd" else brief_release(cfg, t, cand, cfg.actor + "-release", base))
