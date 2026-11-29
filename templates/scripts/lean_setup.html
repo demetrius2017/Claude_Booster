@@ -248,14 +248,14 @@ button:hover:not(:disabled) { border-color: rgba(92,225,255,0.6); }
 .doc-actions .hintline { color: var(--muted); font-size: 12px; flex: 1 1 220px; }
 @media (max-width: 640px) { .doc { padding: 12px; } .doc-cards { grid-template-columns: 1fr; } .doc-edit textarea { min-height: 300px; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
-.dash-link{display:inline-block;color:#8B93B8;text-decoration:none;font-size:14px;margin-bottom:6px}.dash-link:hover,.dash-link:focus-visible{color:#E8ECFF}
+.dash-link{position:fixed;top:14px;left:16px;z-index:50;display:inline-flex;align-items:center;gap:6px;padding:7px 14px;border-radius:999px;background:#1E2547;border:1px solid #3A4372;color:#E8ECFF;text-decoration:none;font-size:14px;font-weight:600;box-shadow:0 4px 14px rgba(0,0,0,.35)}.dash-link:hover,.dash-link:focus-visible{background:#2A3364;border-color:#6E7BC4;outline:none}header.top{padding-top:44px}
 </style>
 </head>
 <body>
 <div class="wrap">
   <header class="top">
     <div>
-      <a class="dash-link" href="/" id="dash-link">Линия</a>
+      <a class="dash-link" href="/" id="dash-link" aria-label="Вернуться к конвейеру">← К конвейеру</a>
       <h1>Настройка линии</h1>
       <div class="sub"><b id="project"></b><span id="mode"></span> · <span class="path" id="cfgpath" tabindex="0"></span></div>
     </div>
