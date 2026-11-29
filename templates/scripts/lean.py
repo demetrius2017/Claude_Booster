@@ -2000,8 +2000,10 @@ def feed_guard_status(state: State | None) -> list:
 # exactly the parents P and X, and N's tree equals the conflict-free `git merge-tree --write-tree P X` (no conflict and
 # no edit hidden in the merge), (b) the files production changed since merge-base(P, X) and the files the card changed
 # since it are disjoint, (c) the card's criterion is the one its PASS verdicts judged — the PASS of P carry over to N
-# except probes.fast_reverify (default ["api"]; [] disables), which run fresh. Anything else (git cannot tell, another
-# shape, overlap, changed criterion, production moved again before the fresh PASS) is the full set. The decision and
+# except probes.fast_reverify (default ["api"]; [] disables), which run fresh. Also required: the card's news is the one
+# those PASS judged, each carried PASS is still the newest audit of its kind on the board, and neither version is a
+# release train's combined version. Anything else (git cannot tell, another shape, overlap, changed criterion or news,
+# production moved again before the fresh PASS) is the full set. The decision and
 # both file lists are recorded in state["fast_reverify"][<id>] and shown in lean-status; a carried verdict counts as
 # PASS wherever lean judges PASS (fast_reverify_overlay), a real audit on N always wins.
 FAST_REVERIFY_DEFAULT = ("api",)
@@ -2102,10 +2104,31 @@ def fast_reverify_retire(state: State, tid: str, cand: str, why: str) -> None:
         state.event("fast_reverify", task_id=tid, candidate=cand, retired=why)
 
 
-def fast_reverify_refresh(cfg: Config, state: State, t: dict, cand: str, base: str, have: dict) -> None:
+def fast_reverify_news(cfg: Config, t: dict) -> str:
+    """The card's news as the probes judge it, without the candidate (news_fp of the card on no version): equal on P and
+    on its rebuild N only when the news fields (and an after_release text file) did not change. "" when news is off."""
+    return news_fp(cfg, {**t, "candidate": ""}) if news_on(cfg) else ""
+
+
+def _train_version(state: State, tid: str, cand: str) -> bool:
+    rel = (state.data.get("releases") or {}).get(f"{tid}:{cand}") if isinstance(state.data.get("releases"), dict) else None
+    return isinstance(rel, dict) and bool(rel.get("recombined"))
+
+
+def _live_pass(index: dict, brief: dict, kind: str) -> bool:
+    """The remembered PASS ``brief`` is still the newest audit of ``kind`` on its own candidate on the board (not
+    replaced by a FAIL, not gone): ``index`` = probes_index of the card, real audits only."""
+    live = index.get(str(brief.get("candidate") or "").strip(), {}).get(kind)
+    return isinstance(live, dict) and live.get("verdict") == "PASS" and brief.get("verdict") == "PASS" \
+        and str(live.get("id") or "") == str(brief.get("id") or "") and live.get("updated_at") == brief.get("updated_at")
+
+
+def fast_reverify_refresh(cfg: Config, state: State, t: dict, cand: str, base: str, have: dict,
+                          index: dict | None = None) -> None:
     """assess() part for a ready card on candidate ``cand``: decide once per (last all-PASS candidate, new candidate)
     whether the clean base advance fast path applies (state["fast_reverify"][<id>]); retire a carry whose criterion
-    changed. ``have`` = the real verdicts on ``cand``."""
+    changed or whose version a release train recombined. ``have`` = the real verdicts on ``cand``; ``index`` = every
+    real verdict of the card by candidate (the remembered PASS must still stand there)."""
     tid = t["id"]
     store = state.data.setdefault("fast_reverify", {})
     rec = store.get(tid) if isinstance(store.get(tid), dict) else None
@@ -2113,6 +2136,8 @@ def fast_reverify_refresh(cfg: Config, state: State, t: dict, cand: str, base: s
     if rec is not None and rec.get("to") == cand:
         if rec.get("ok") and rec.get("crit") != crit:
             fast_reverify_retire(state, tid, cand, "критерий изменился после переноса PASS")
+        elif rec.get("ok") and _train_version(state, tid, cand):
+            fast_reverify_retire(state, tid, cand, "версию собрал поезд выпуска")
         return
     seen = (state.data.get("pass_seen") or {}).get(tid)
     fresh = fast_reverify_fresh(cfg, t)
@@ -2127,10 +2152,15 @@ def fast_reverify_refresh(cfg: Config, state: State, t: dict, cand: str, base: s
     audits = seen.get("audits") if isinstance(seen.get("audits"), dict) else {}
     new = {"from": old, "to": cand, "base": base, "crit": crit, "at": iso(), "fresh": fresh,
            "carried": {}, "ok": False}
+    lost = [k for k in carry if not _live_pass(index or {}, audits.get(k) or {}, k)]
     if seen.get("crit") != crit:
         new["why"] = "критерий изменился после PASS прежнего кандидата"
-    elif any((audits.get(k) or {}).get("verdict") != "PASS" for k in carry):
-        new["why"] = "на прежнем кандидате нет PASS " + ", ".join(k for k in carry if (audits.get(k) or {}).get("verdict") != "PASS")
+    elif seen.get("news") is None or seen.get("news") != fast_reverify_news(cfg, t):
+        new["why"] = "новость изменилась после PASS прежнего кандидата (или не записана)"
+    elif lost:
+        new["why"] = "на прежнем кандидате нет действующего PASS " + ", ".join(lost)
+    elif _train_version(state, tid, cand) or _train_version(state, tid, old):
+        new["why"] = "версию собрал поезд выпуска (общая версия нескольких карточек)"
     elif not base:
         new["why"] = "рабочая версия неизвестна"
     else:
@@ -2165,11 +2195,12 @@ def fast_reverify_note_pass(cfg: Config, state: State, t: dict, cand: str, have:
     if result_kind(cfg, t) or not req or not all(have.get(k, {}).get("verdict") == "PASS" for k in req):
         return
     store = state.data.setdefault("pass_seen", {})
-    crit = strategy_crit(cfg, t)
+    crit, news = strategy_crit(cfg, t), fast_reverify_news(cfg, t)
     cur = store.get(t["id"]) if isinstance(store.get(t["id"]), dict) else {}
-    if cur.get("candidate") == cand and cur.get("crit") == crit:
+    if cur.get("candidate") == cand and cur.get("crit") == crit and cur.get("news") == news:
         return
-    store[t["id"]] = {"candidate": cand, "crit": crit, "at": iso(), "audits": {k: _audit_brief(have[k]) for k in req}}
+    store[t["id"]] = {"candidate": cand, "crit": crit, "news": news, "at": iso(),
+                      "audits": {k: _audit_brief(have[k]) for k in req}}
 
 
 def fast_reverify_status(state: State | None) -> list:
@@ -3882,7 +3913,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     for t in ready:
         cand_t = str(t.get("candidate") or "").strip()
         if cand_t and not re.search(r"\s", cand_t):
-            fast_reverify_refresh(cfg, state, t, cand_t, base_fr, probes_by_task.get(t["id"], {}).get(cand_t, {}))
+            fast_reverify_refresh(cfg, state, t, cand_t, base_fr, probes_by_task.get(t["id"], {}).get(cand_t, {}),
+                                  probes_by_task.get(t["id"], {}))
     fast_reverify_overlay(state, probes_by_task)
     for t in ready:
         cand_t = str(t.get("candidate") or "").strip()

@@ -9117,6 +9117,96 @@ def test_fast_reverify_empty_list_disables_and_config_is_validated(tmp_path):
         _offline(tmp_path / "bad", extra_toml="[probes]\nfast_reverify = [\"db\"]")
 
 
+def test_fast_reverify_news_changed_since_the_pass_needs_both_probes(tmp_path):
+    # The card's news (news_title …) edited between P's PASS and the rebuild N, the old
+    # verdicts never judged it: no carry. Also when it is edited while ready on P (verdicts wiped there) and then rebuilt.
+    extra = "[news]\nmode = \"in_release\""
+    mod, cfg, state, c, g, entries = _fast_setup(tmp_path, extra=extra)
+    g("merge", "-q", "--no-edit", c["X"])
+    n = g("rev-parse", "HEAD")
+    a = mod.assess({"tasks": [_ready(n, version=5, news_title="Другая новость")], "entries": entries}, cfg, state)
+    assert _probes_for(a) == ["api", "ui"], a.actions
+    assert "новост" in state.data["fast_reverify"]["export"]["why"], state.data["fast_reverify"]
+    mod, cfg, state, c, g, entries = _fast_setup(tmp_path / "on-p", extra=extra)
+    mod.assess({"tasks": [_ready(c["P"], version=4, news_title="Другая новость")], "entries": entries}, cfg, state)
+    g("merge", "-q", "--no-edit", c["X"])
+    n = g("rev-parse", "HEAD")
+    a = mod.assess({"tasks": [_ready(n, version=5, news_title="Другая новость")], "entries": entries}, cfg, state)
+    assert _probes_for(a) == ["api", "ui"], a.actions
+    # Unchanged news: the fast path still applies under after_release.
+    mod, cfg, state, c, g, entries = _fast_setup(tmp_path / "same", extra=extra)
+    g("merge", "-q", "--no-edit", c["X"])
+    n = g("rev-parse", "HEAD")
+    a = mod.assess({"tasks": [_ready(n, version=5)], "entries": entries}, cfg, state)
+    assert _probes_for(a) == ["api"], a.actions
+
+
+def test_fast_reverify_needs_the_live_pass_of_the_old_candidate(tmp_path):
+    # A later FAIL on P (or the PASS audit gone from the board) after lean remembered P: nothing to carry.
+    mod, cfg, state, c, g, entries = _fast_setup(tmp_path)
+    g("merge", "-q", "--no-edit", c["X"])
+    n = g("rev-parse", "HEAD")
+    failed = [entries[1], {**_pass("export", c["P"], "ui"), "verdict": "FAIL", "updated_at": _at(mod, 0)}]
+    a = mod.assess({"tasks": [_ready(n, version=5)], "entries": failed}, cfg, state)
+    assert _probes_for(a) == ["api", "ui"] and "PASS" in state.data["fast_reverify"]["export"]["why"], a.actions
+    mod, cfg, state, c, g, entries = _fast_setup(tmp_path / "gone")
+    g("merge", "-q", "--no-edit", c["X"])
+    n = g("rev-parse", "HEAD")
+    a = mod.assess({"tasks": [_ready(n, version=5)], "entries": [entries[1]]}, cfg, state)
+    assert _probes_for(a) == ["api", "ui"], a.actions
+    # A remembered record from before this check (no news / audit fields) proves nothing: full set.
+    mod, cfg, state, c, g, entries = _fast_setup(tmp_path / "legacy")
+    state.data["pass_seen"]["export"].pop("news", None)
+    g("merge", "-q", "--no-edit", c["X"])
+    n = g("rev-parse", "HEAD")
+    a = mod.assess({"tasks": [_ready(n, version=5)], "entries": entries}, cfg, state)
+    assert _probes_for(a) == ["api", "ui"], a.actions
+
+
+def test_fast_reverify_train_version_or_git_failure_needs_both_probes(tmp_path):
+    # A release train's combined version: P merged with a batch-mate's candidate M, not with production.
+    mod, cfg, state, c, g, entries = _fast_setup(tmp_path)
+    g("checkout", "-q", "-b", "mate", c["O"])
+    (cfg.root / "mate.py").write_text("соседняя карточка\n", encoding="utf-8")
+    g("add", "-A"); g("commit", "-q", "-m", "M")
+    m = g("rev-parse", "HEAD")
+    g("checkout", "-q", "card")
+    g("merge", "-q", "--no-edit", m)
+    v = g("rev-parse", "HEAD")
+    state.data.setdefault("releases", {})[f"export:{v}"] = {"recombined": 1}
+    a = mod.assess({"tasks": [_ready(v, version=5)], "entries": entries}, cfg, state)
+    assert _probes_for(a) == ["api", "ui"] and not state.data["fast_reverify"]["export"]["ok"], a.actions
+    # A version recorded as a train's combined version never carries, even when it has the clean-merge shape.
+    mod, cfg, state, c, g, entries = _fast_setup(tmp_path / "train-shape")
+    g("merge", "-q", "--no-edit", c["X"])
+    n = g("rev-parse", "HEAD")
+    state.data.setdefault("releases", {})[f"export:{n}"] = {"recombined": 1}
+    a = mod.assess({"tasks": [_ready(n, version=5)], "entries": entries}, cfg, state)
+    assert _probes_for(a) == ["api", "ui"], a.actions
+    # git cannot answer (unknown production commit, git not running): full set, never a carry.
+    mod, cfg, state, c, g, entries = _fast_setup(tmp_path / "unknown")
+    g("merge", "-q", "--no-edit", c["X"])
+    n = g("rev-parse", "HEAD")
+    state.data["base"] = {"version": "deadbeef" * 5, "source": "доска"}
+    a = mod.assess({"tasks": [_ready(n, version=5)], "entries": entries}, cfg, state)
+    assert _probes_for(a) == ["api", "ui"] and "git не знает" in state.data["fast_reverify"]["export"]["why"], a.actions
+    mod, cfg, state, c, g, entries = _fast_setup(tmp_path / "nogit")
+    g("merge", "-q", "--no-edit", c["X"])
+    n = g("rev-parse", "HEAD")
+    mod._git_out = lambda root, *args: (-1, "git не запустился")
+    a = mod.assess({"tasks": [_ready(n, version=5)], "entries": entries}, cfg, state)
+    assert _probes_for(a) == ["api", "ui"] and not state.data["fast_reverify"]["export"]["ok"], a.actions
+
+
+def test_kaizen_file_age_in_git_names_the_last_commit_date(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    c, g = _fast_repo(cfg.root)
+    out = mod.kaizen_file_age(cfg.root, "card.py")
+    assert out.startswith("последний коммит 20") and "незакоммиченные" not in out, out
+    (cfg.root / "card.py").write_text("правка\n", encoding="utf-8")
+    assert "незакоммиченные правки" in mod.kaizen_file_age(cfg.root, "card.py")
+
+
 def test_kaizen_loss_taxonomy_names_validation_and_24h_counts(tmp_path):
     mod, cfg, state = _kaizen(tmp_path, board="enforce = true")
     assert len(mod.KAIZEN_LOSSES) == 12 and mod.KAIZEN_LOSSES[0] == "Перепроизводство" and mod.KAIZEN_LOSSES[-1] == "Переделка"
