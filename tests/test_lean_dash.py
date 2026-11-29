@@ -417,3 +417,16 @@ def test_pending_base_advance_is_shown_next_to_the_base(dash, lean, project, tmp
     assert snap["base"]["pending"] == [{"task_id": "fixture-sha", "candidate": "bc572dbe"}]
     page = (Path(dash.__file__).parent / "lean_dash.html").read_text(encoding="utf-8")
     assert 'id="andon-base"' in page and "base.pending" in page
+
+
+def test_gate_andon_stops_the_dashboard_with_the_lean_line(dash, lean, project):
+    from types import SimpleNamespace
+    line = "АНДОН: выпуск ждёт стратега — лимит 48 запусков за сутки исчерпан, ждут сверки 3: a, b, c (с 07:02)"
+    a = SimpleNamespace(metrics={"andon_gate": True, "gate_andons": [line], "andon_release": True},
+                        violations=[line, "АНДОН: проверено, но не выпущено: a с 07:00 (60 мин, ждёт сверки со стратегией)"],
+                        queue=[], ready=[], awaiting=[])
+    out = dash.andon_state(lean, project, None, a, [], {"level": "green", "age_minutes": 1}, "", lean.now())
+    assert out["level"] == "stop" and out["text"] == "В" + line[len("АНДОН: в"):], out
+    a.metrics = {"andon_gate": False, "gate_andons": []}
+    a.violations = []
+    assert dash.andon_state(lean, project, None, a, [], {"level": "green", "age_minutes": 1}, "", lean.now())["level"] != "stop"

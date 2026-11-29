@@ -327,7 +327,7 @@ def load_config(path: Path) -> Config:
               "idle_minutes": 60, "escalate_hours": 24, "agent_quiet_minutes": 5, "agents_note_minutes": 2,
               "agents_recent_hours": 6, "release_wait_minutes": 60, "plan_cooldown_minutes": 120, "plan_per_day": 4,
               "plan_grace_minutes": 30, "target_releases_per_hour": 0, "release_slots": 1,
-              "decide_cooldown_minutes": 20, "decide_per_day": 24}
+              "decide_cooldown_minutes": 20}
     limits.update(raw.get("limits", {}))
     limits.setdefault("plan_after_minutes", limits["idle_minutes"])  # default: plan as soon as the idle andon fires
     for key in ("idle_minutes", "escalate_hours", "agent_quiet_minutes", "agents_recent_hours", "release_wait_minutes",
@@ -339,13 +339,14 @@ def load_config(path: Path) -> Config:
         value = limits[key]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
             raise LeanError(f"limits.{key} должен быть неотрицательным числом, сейчас {value!r}", 2)
+    value = limits["decide_cooldown_minutes"]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not value > 0:
+        raise LeanError(f"limits.decide_cooldown_minutes должен быть положительным числом, сейчас {value!r}", 2)
+    limits.setdefault("decide_per_day", per_day_for(value))  # a gate role is never capped below its own cooldown
     for key in ("plan_per_day", "release_slots", "decide_per_day"):
         value = limits[key]
         if type(value) is not int or value < 1:
             raise LeanError(f"limits.{key} должен быть целым числом от 1, сейчас {value!r}", 2)
-    value = limits["decide_cooldown_minutes"]
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not value > 0:
-        raise LeanError(f"limits.decide_cooldown_minutes должен быть положительным числом, сейчас {value!r}", 2)
     aliases = board.get("executor_aliases", [])
     if not isinstance(aliases, list) or not all(isinstance(x, str) and x.strip() for x in aliases):
         raise LeanError(f"board.executor_aliases должен быть списком непустых строк, сейчас {aliases!r}", 2)
@@ -592,12 +593,23 @@ def load_decider(value: Any) -> dict:
     return out
 
 
-STRATEGY_DEFAULTS = {"enabled": False, "path": "", "batch": 5, "strategy_cooldown_minutes": 10, "strategy_per_day": 48,
-                     "exempt_sources": []}
+STRATEGY_DEFAULTS = {"enabled": False, "path": "", "batch": 5, "strategy_cooldown_minutes": 10, "strategy_per_day": None,
+                     "exempt_sources": []}  # strategy_per_day None = per_day_for(strategy_cooldown_minutes)
 STRATEGY_DOC_CHARS = 6000      # characters of the strategy document in a strategist brief
 STRATEGY_CARD_CHARS = 900      # characters of one card block in a strategist brief
 STRATEGY_TRIES = 2             # strategist runs without a verdict on one card version before the owner decides
 STRATEGY_AUDIT_CARDS = 30      # released cards listed in one strategy-audit brief (the rest are counted)
+
+
+def per_day_for(cooldown_minutes: float) -> int:
+    """Default daily cap of a gate role (strategist, decider): as many starts as its cooldown allows in 24 h, so the
+    cap never stops the line on its own — ceil(24*60 / cooldown) (144 at 10 min, 72 at 20 min). Float noise of a
+    fractional cooldown is rounded away before the ceiling (24*60/0.1 is 14400, not 14401)."""
+    if isinstance(cooldown_minutes, bool) or not isinstance(cooldown_minutes, (int, float)) or not cooldown_minutes > 0:
+        raise LeanError(f"пауза роли должна быть положительным числом, сейчас {cooldown_minutes!r}", 2)
+    out = max(1, math.ceil(round(24 * 60 / float(cooldown_minutes), 6)))
+    assert out * float(cooldown_minutes) >= 24 * 60 - 1e-6, (out, cooldown_minutes)
+    return out
 
 
 def load_strategy(value: Any) -> dict:
@@ -610,7 +622,8 @@ def load_strategy(value: Any) -> dict:
     integer from 1 and exempt_sources that is not a list of non-empty strings. A missing file or section is not an
     error here: doctor warns, and the running line stops the filter with a violation (fail closed)."""
     if value is None:
-        return {**STRATEGY_DEFAULTS, "exempt_sources": []}
+        return {**STRATEGY_DEFAULTS, "exempt_sources": [],
+                "strategy_per_day": per_day_for(STRATEGY_DEFAULTS["strategy_cooldown_minutes"])}
     if not isinstance(value, dict):
         raise LeanError(f"[strategy] должен быть таблицей, сейчас {value!r}", 2)
     unknown = set(value) - set(STRATEGY_DEFAULTS)
@@ -634,6 +647,8 @@ def load_strategy(value: Any) -> dict:
     cool = out["strategy_cooldown_minutes"]
     if isinstance(cool, bool) or not isinstance(cool, (int, float)) or not math.isfinite(cool) or not cool > 0:
         raise LeanError(f"strategy.strategy_cooldown_minutes должен быть положительным числом, сейчас {cool!r}", 2)
+    if out["strategy_per_day"] is None and "strategy_per_day" not in value:
+        out["strategy_per_day"] = per_day_for(cool)  # a gate role is never capped below its own cooldown
     if type(out["strategy_per_day"]) is not int or out["strategy_per_day"] < 1:
         raise LeanError(f"strategy.strategy_per_day должен быть целым числом от 1, сейчас {out['strategy_per_day']!r}", 2)
     names = out["exempt_sources"]
@@ -4027,6 +4042,19 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                             [f"выпуск {t['id']} ({c})" for t, c in outs] + [f"вход {t['id']}" for t in ins])})
     strat_moving = strat_on and not strat_broken and (strategist_why is None or strategist_why == "уже работает"
                                                        or str(strategist_why).startswith("пауза"))
+    # Gate andon: a gate role stopped by its daily cap or by paused accounts while work waits on it stops that work
+    # silently (no idle andon while other cards move): name the role, the cause, what waits and since when.
+    strat_waiting = list(dict.fromkeys([t["id"] for t, _ in strat_need_out] + [t["id"] for t in strat_need_in]))
+    gate_andons = [x for x in (
+        gate_andon(state, now_, "strategist",
+                   ("выпуск и очередь ждут" if strat_need_out and strat_need_in else "выпуск ждёт" if strat_need_out
+                    else "очередь ждёт") + " стратега",
+                   strategist_why if strat_on else None, strat_waiting, "ждут сверки",
+                   "strategy.strategy_per_day", cfg.strategy["strategy_cooldown_minutes"], "strategy.strategy_cooldown_minutes"),
+        gate_andon(state, now_, "decider", "вопросы владельцу ждут агента решений",
+                   decider_why if cfg.decider.get("enabled") else None, decide_ids, "ждут решения",
+                   "limits.decide_per_day", cfg.limits["decide_cooldown_minutes"], "limits.decide_cooldown_minutes"),
+    ) if x]
 
     # Andon: nothing flows (no card in work, no ready card the line still works on, nothing dispatchable, no live run)
     # for longer than idle_minutes. Ready cards waiting only for the owner, planner proposals in their grace window and
@@ -4059,7 +4087,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     release_wait = float(cfg.limits["release_wait_minutes"])
     overdue_release = [x for x in awaiting if now_ - parse_ts(x["since"]) > timedelta(minutes=release_wait) and not x.get("live")]
     andon_release = bool(overdue_release)
-    head = []
+    head = list(gate_andons)  # the most specific stop first: which gate role holds which cards
     if andon_release:
         why_wait = {"release": "попытки выпуска исчерпаны, решает владелец", "window": "ждёт окна выпуска"}
         head.append(("АНДОН: проверено, но не выпущено: " if auto_release else "АНДОН: проверено и ждёт решения о выпуске: ")
@@ -4111,6 +4139,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         "returns": len(state.data["returns"]), "executor_waits": len(executor_waits),
         "awaiting_release": len(awaiting), "awaiting_release_minutes": max((x["minutes"] for x in awaiting), default=None),
         "andon_release": andon_release, "awaiting_probes_decision": probe_waits, "proposed": len(proposed),
+        "andon_gate": bool(gate_andons), "gate_andons": gate_andons,
         "planner": planner_why or "запуск",
         "released_1h": released_1h, "target": target, "andon_pace": andon_pace,
         "closed_no_release_24h": len(closed_no_release), "closed_no_release_ids": closed_no_release[:10],
@@ -4174,6 +4203,39 @@ def is_owner_ask(cfg: Config, q: dict) -> bool:
         if name.casefold() in parts or re.search(rf"(?<!\w){body}(?!\w)", to, re.I):
             return True
     return False
+
+
+def gate_andon(state: State, now_: datetime, role: str, subject: str, why: str | None, waiting: list, waits_label: str,
+               per_day_key: str, cooldown: float, cooldown_key: str) -> str:
+    """The andon line of a gate role (strategist, decider) that cannot start while ``waiting`` (card ids) waits on it:
+    only for its daily cap (BUDGET_LIMIT_PREFIX) or paused accounts — a cooldown, a running run, a disabled role or
+    nothing waiting is not a stop. Remembers since when the role is blocked (state["gate_blocked"][role]), cleared
+    the first tick it is not; '' = no andon."""
+    blocked = state.data.get("gate_blocked")
+    if not isinstance(blocked, dict):
+        blocked = state.data["gate_blocked"] = {}
+    why = str(why or "")
+    limit = why.startswith(BUDGET_LIMIT_PREFIX)
+    if not waiting or not (limit or why == ACCOUNTS_PAUSED):
+        blocked.pop(role, None)
+        return ""
+    rec = blocked.get(role) if isinstance(blocked.get(role), dict) else None
+    since = parse_ts((rec or {}).get("since"))
+    if since is None or since > now_:
+        since = now_
+        blocked[role] = {"since": iso(now_)}
+    blocked[role]["reason"] = why
+    shown = ", ".join(map(str, waiting[:10])) + (f" и ещё {len(waiting) - 10}" if len(waiting) > 10 else "")
+    if limit:
+        n = why[len(BUDGET_LIMIT_PREFIX):].split()[0] if why[len(BUDGET_LIMIT_PREFIX):].split() else "?"
+        cause = f"лимит {n} запусков за сутки исчерпан"
+        hint = (f"; поднимите {per_day_key} в lean.toml (пауза {cooldown_key} = {float(cooldown):g} мин позволяет "
+                f"{per_day_for(cooldown)} за сутки)")
+    else:
+        cause, hint = "все аккаунты на паузе", ""
+    line = f"АНДОН: {subject} — {cause}, {waits_label} {len(waiting)}: {shown} (с {local_hm(since, now_)}){hint}"
+    assert line.startswith("АНДОН: ") and str(len(waiting)) in line, line
+    return line
 
 
 def decider_gate(cfg: Config, state: State, now_: datetime, decide_ids: list, accounts_ok: bool) -> str | None:
@@ -6727,16 +6789,27 @@ def stale_release_fields(t: dict) -> dict:
     return {k: "" for k in RELEASE_FIELDS if str(t.get(k) or "").strip()}
 
 
+BUDGET_LIMIT_PREFIX = "исчерпан лимит"   # run_budget: the daily cap (an andon for gate roles), not a cooldown
+ACCOUNTS_PAUSED = "аккаунты на паузе"     # gate reason: every account is cooling down (an andon for gate roles)
+
+
 def run_budget(state: State, role: str, failures_key: str, cooldown_minutes: float, per_day: int, now_: datetime) -> str | None:
     """Cooldown and daily cap shared by the one-off planner and decider: starts of ``role`` runs plus failed starts
     (state[failures_key]) within 24 h. None = a run may start."""
     runs = [r for r in state.data["runs"].values() if isinstance(r, dict) and r.get("role") == role]
     failures = state.data.get(failures_key) if isinstance(state.data.get(failures_key), list) else []
     starts = [s for s in [parse_ts(r.get("started_at")) for r in runs] + [parse_ts(f) for f in failures] if s is not None]
-    if starts and now_ - max(starts) < timedelta(minutes=float(cooldown_minutes)):
+    cool_ends = max(starts) + timedelta(minutes=float(cooldown_minutes)) if starts else None
+    window = sorted(s for s in starts if now_ - s < timedelta(hours=24))
+    # The daily cap first: a cooldown after the last allowed start would hide the cap (and its andon) for minutes —
+    # unless the cap frees itself before the running cooldown ends (back-to-back starts at the derived cap): then the
+    # cooldown is the only wait, not an andon.
+    if len(window) >= int(per_day):
+        cap_frees = window[len(window) - int(per_day)] + timedelta(hours=24)
+        if cool_ends is None or not (now_ < cool_ends and cap_frees <= cool_ends):
+            return f"{BUDGET_LIMIT_PREFIX} {per_day} запусков за сутки"
+    if cool_ends is not None and now_ < cool_ends:
         return f"пауза после запуска {local_hm(max(starts), now_)}"
-    if sum(1 for s in starts if now_ - s < timedelta(hours=24)) >= int(per_day):
-        return f"исчерпан лимит {per_day} запусков за сутки"
     return None
 
 
@@ -7415,6 +7488,7 @@ def write_notes(cfg: Config, state: State, board: Board, a: Assessment, done: li
     mode = "режим: исполнение" if cfg.enforce else "режим: наблюдение (без вмешательства)"
     status_lines = [
         f"{mode} · {iso()[:16]}",
+        *(m.get("gate_andons") or []),  # a gate role stopped by its cap: first, so the clipped note body keeps it
         f"В работе {m['in_progress']}/{cfg.limits['in_progress']} · проверка {m['ready']}/{cfg.limits['ready']} · очередь {m['queue']} · удержание {m['holds']} (ждут людей {m['holds_external']}, на себя {m['self_holds']}) · отложено {m['deferred']}",
         *standing_lines(cfg, a, state),
         "Выпуски по доске: " + (f"1 ч — {m['released_1h']} (темп: {m['pace']}), " if m.get("target") else "")
@@ -7457,7 +7531,7 @@ def write_notes(cfg: Config, state: State, board: Board, a: Assessment, done: li
     body_asks = clip(f"Кому: {who or 'никому'}. " + asks_short, 500)
     title = f"Конвейер · {mode.split(': ')[1]}"
     notes = {
-        "lean-status": {"title": ("АНДОН · " + title) if m.get("andon") or m.get("andon_release") or m.get("andon_pace") else title, "timing": iso()[:16], "body": body_status,
+        "lean-status": {"title": ("АНДОН · " + title) if m.get("andon") or m.get("andon_release") or m.get("andon_pace") or m.get("andon_gate") else title, "timing": iso()[:16], "body": body_status,
                         "result": result_status, "next": clip(" | ".join(a.violations[:2]) or "Нарушений нет.", 320),
                         "evidence": ["outputs/lean/status.md"]},
         "lean-asks": {"title": f"Вопросы людям · {len(a.asks)} (просрочено {m['asks_overdue']})", "timing": iso()[:16], "body": body_asks,
@@ -7807,7 +7881,7 @@ plan_grace_minutes = 30          # предложенная карточка ж�
 # target_releases_per_hour = 0   # цель темпа: меньше выпусков за час (после часа работы технолога) — «АНДОН темпа»; 0 = выключено
 # release_slots = 1              # одновременных выпусков в рабочую среду (выпуски по одному)
 # decide_cooldown_minutes = 20   # пауза между запусками агента решений
-# decide_per_day = 24            # не больше стольких запусков агента решений за сутки
+# decide_per_day = 72            # не больше стольких запусков за сутки; по умолчанию 24*60 / decide_cooldown_minutes
 
 [executors]
 kind = "codex"                   # codex | claude | custom
@@ -7891,7 +7965,7 @@ rules = []                       # постоянные решения влад�
 # path = "docs/STRATEGY.md"      # от корня проекта; разделы «Миссия», «Видение», «Стратегия» (нет раздела — предупреждение doctor)
 # batch = 5                      # 1..10 карточек за одну сверку
 # strategy_cooldown_minutes = 10 # пауза между запусками стратега
-# strategy_per_day = 48          # не больше стольких запусков стратега за сутки
+# strategy_per_day = 144         # не больше стольких запусков за сутки; по умолчанию 24*60 / strategy_cooldown_minutes
 # exempt_sources = []            # proposed_by / actor, чьи карточки не фильтруются (например, ["владелец"])
 
 # [[agents.watch]]               # интерактивные сеансы Codex, чьё здоровье показывать в lean-agents и outputs/lean/agents.md
@@ -8174,6 +8248,16 @@ def doctor(cfg: Config) -> int:
     if cfg.news["enabled"] and cfg.news["mode"] == "in_release" and not news_verifier(cfg):
         warnings.append("news.mode = in_release без проверки на проде (release.mode не executor, нет verify_url и publish_cmd): "
                         "новость считается выпущенной вместе с версией, где её подтвердили пробы")
+    for sec, key, cool_key, cool, label in (
+            ("strategy", "strategy_per_day", "strategy_cooldown_minutes", cfg.strategy["strategy_cooldown_minutes"], "стратег"),
+            ("limits", "decide_per_day", "decide_cooldown_minutes", cfg.limits["decide_cooldown_minutes"], "агент решений")):
+        written = (cfg.raw.get(sec) or {}).get(key) if isinstance(cfg.raw.get(sec), dict) else None
+        allowed = per_day_for(cool)
+        role_on = cfg.strategy["enabled"] if sec == "strategy" else cfg.decider["enabled"]
+        if role_on and isinstance(written, int) and not isinstance(written, bool) and written < allowed:
+            warnings.append(f"{sec}.{key} = {written} меньше, чем позволяет пауза {sec}.{cool_key} = {float(cool):g} мин "
+                            f"({allowed} за сутки): после {written} запусков {label} встанет до конца суток и линия будет "
+                            f"ждать с АНДОН — поднимите до {allowed} или удалите ключ (по умолчанию столько, сколько позволяет пауза)")
     st = cfg.strategy
     report["strategy"] = {"enabled": st["enabled"], "path": st["path"], "batch": st["batch"], "exempt_sources": st["exempt_sources"]}
     if st["path"]:

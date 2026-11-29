@@ -676,3 +676,40 @@ def test_shared_resources_function_writes_and_removes_the_resources_tables(ls, s
     res = setup.apply({"resources": {"on": False}})
     assert res["ok"] and "[[resources]]" not in cfg_path.read_text(encoding="utf-8")
     assert "resources" not in tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+
+
+def test_sub_minute_strategy_cooldown_does_not_lock_later_strategist_edits(setup, cfg_path):
+    req = {"on": True, "params": {"path": "docs/strategy.md", "strategy_cooldown_minutes": 0.5}}
+    assert setup.apply({"strategy": req})["ok"]
+    snap = setup.snapshot()
+    p = next(x for st in snap["stations"] for f in st["functions"] if f["id"] == "strategy" for x in f["params"]
+             if x["key"] == "strategy.strategy_per_day")
+    assert p["value"] == 2880 and p["derived"]
+    # the panel round-trip sends the shown derived value back unchanged: accepted, not written
+    res = setup.apply({"strategy": {"params": {"batch": 3, "strategy_per_day": 2880}}})
+    assert res["ok"] and "strategy_per_day" not in cfg_path.read_text(encoding="utf-8"), res
+    # an explicit value over the field maximum is still refused
+    res = setup.apply({"strategy": {"params": {"strategy_per_day": 2000}}})
+    assert not res["ok"] and "не больше 1440" in res["errors"][0]["message"], res
+
+
+def test_strategy_per_day_shows_the_cooldown_default_and_is_not_frozen_by_other_edits(setup, cfg_path):
+    snap = setup.snapshot()
+    f = next(x for st in snap["stations"] for x in st["functions"] if x["id"] == "strategy")
+    p = next(x for x in f["params"] if x["key"] == "strategy.strategy_per_day")
+    assert "strategy.strategy_per_day" not in snap["explicit"]
+    assert p["value"] == 144 and p["derived"] and p["hint"] == "не задано — по паузе: 24·60 / 10 = 144 за сутки", p
+    req = {"on": True, "params": {"path": "docs/strategy.md", "strategy_cooldown_minutes": 20, "strategy_per_day": 144}}
+    res = setup.apply({"strategy": req})  # the panel sends the shown (derived) value back unchanged: not written
+    assert res["ok"] and "strategy.strategy_per_day" not in [c["key"] for c in res["changes"]], res
+    assert "strategy.strategy_cooldown_minutes" in [c["key"] for c in res["changes"]], res
+    assert "strategy_per_day" not in cfg_path.read_text(encoding="utf-8")
+    snap = setup.snapshot()
+    p = next(x for st in snap["stations"] for f in st["functions"] if f["id"] == "strategy" for x in f["params"]
+             if x["key"] == "strategy.strategy_per_day")
+    assert p["value"] == 72 and p["derived"]
+    assert setup.apply({"strategy": {"params": {"strategy_per_day": 100}}})["ok"]
+    snap = setup.snapshot()
+    p = next(x for st in snap["stations"] for f in st["functions"] if f["id"] == "strategy" for x in f["params"]
+             if x["key"] == "strategy.strategy_per_day")
+    assert p["value"] == 100 and not p.get("derived") and "strategy.strategy_per_day" in snap["explicit"]

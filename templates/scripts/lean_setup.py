@@ -219,8 +219,9 @@ FUNCTIONS: list[dict] = [
           "hint": "proposed_by или actor карточки, по одному в строке (например, владелец)"},
          {"name": "strategy_cooldown_minutes", "key": "strategy.strategy_cooldown_minutes", "type": "number",
           "positive": True, "max": 1440, "label": "Минут между сверками"},
-         {"name": "strategy_per_day", "key": "strategy.strategy_per_day", "type": "int", "min": 1, "max": 500,
-          "label": "Сверок в сутки, не больше"},
+         {"name": "strategy_per_day", "key": "strategy.strategy_per_day", "type": "int", "min": 1, "max": 1440,
+          "label": "Сверок в сутки, не больше", "derived_from": "strategy.strategy_cooldown_minutes",
+          "hint": "по умолчанию столько, сколько позволяет пауза: 24·60 / минут между сверками"},
      ],
      "requires": [{"if": {"strategy.enabled": [True]}, "need": {"strategy.path": "nonempty"},
                    "msg": "Стратегу нужен документ проекта с миссией, видением и стратегией"}]},
@@ -790,7 +791,14 @@ def plan_changes(funcs: list[dict], vals: dict, request: dict) -> dict:
                 if not same(coerce(p, value, f["id"]), vals.get(p["key"])):
                     raise SetupError(f"{f['title']}: «{p.get('label', name)}» здесь не меняется — правьте lean.toml", f["id"])
                 continue
-            params[p["key"]] = coerce(p, value, f["id"])
+            try:
+                params[p["key"]] = coerce(p, value, f["id"])
+            except SetupError:
+                # A derived value (not in the file, computed from its cooldown) sent back unchanged is not an edit: a
+                # cooldown under a minute derives more than the field's own maximum, which must not lock the function.
+                if p.get("derived_from") and _num(value) and _num(vals.get(p["key"])) and value == vals.get(p["key"]):
+                    continue
+                raise
         ctl = f["control"]
         on = r.get("on")
         if ctl == "always":
@@ -1236,21 +1244,27 @@ class Setup:
 
     def snapshot(self) -> dict:
         text, raw, cfg, vals = self.read()
+        explicit = [k for k in catalogue_keys() if _present(raw, k)]
         stations = []
         for st in STATIONS:
-            stations.append({**st, "functions": [self._fview(f, vals) for f in self.funcs if f["station"] == st["id"]]})
-        master = next((self._fview(f, vals) for f in self.funcs if f["station"] == "master"), None)
-        explicit = [k for k in catalogue_keys() if _present(raw, k)]
+            stations.append({**st, "functions": [self._fview(f, vals, explicit) for f in self.funcs if f["station"] == st["id"]]})
+        master = next((self._fview(f, vals, explicit) for f in self.funcs if f["station"] == "master"), None)
         return {"project": cfg.name, "config": str(self.path), "base_sha": sha(text), "features": self.features,
                 "master": master, "stations": stations, "values": vals, "explicit": explicit,
                 "issues": dependency_issues(self.funcs, vals)}
 
-    def _fview(self, f: dict, vals: dict) -> dict:
+    def _fview(self, f: dict, vals: dict, explicit: list | None = None) -> dict:
         view = {k: copy.deepcopy(v) for k, v in f.items() if k not in ("requires",)}
         view.update(function_state(f, vals))
         view["values"] = {p["key"]: vals.get(p["key"]) for p in f.get("params", [])}
         for p in view.get("params", []):
             p["value"] = vals.get(p["key"])
+            if p.get("derived_from") and explicit is not None and p["key"] not in explicit:
+                # Not written in the file: the technologist derives it from the cooldown, the panel says so.
+                cool = vals.get(p["derived_from"])
+                p["derived"] = True
+                p["hint"] = (f"не задано — по паузе: 24·60 / {cool:g} = {p['value']} за сутки" if _num(cool)
+                             else p.get("hint", ""))
         view["requires"] = [{"if": r.get("if", {}), "need": r["need"], "unless": r.get("unless") or {},
                              "hint": r.get("hint") or r["msg"]}
                             for r in f.get("requires", [])]

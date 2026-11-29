@@ -5049,7 +5049,7 @@ def test_strategy_config_validation(tmp_path, toml, needle):
 
 def test_strategy_config_defaults_and_values(tmp_path):
     mod, cfg, _ = _offline(tmp_path)
-    assert cfg.strategy == {"enabled": False, "path": "", "batch": 5, "strategy_cooldown_minutes": 10, "strategy_per_day": 48,
+    assert cfg.strategy == {"enabled": False, "path": "", "batch": 5, "strategy_cooldown_minutes": 10, "strategy_per_day": 144,
                             "exempt_sources": []}
     with pytest.raises(mod.LeanError, match="таблицей"):
         mod.load_strategy(1)
@@ -5147,6 +5147,116 @@ def test_strategy_waiting_cards_keep_the_planner_off_and_are_named_by_the_andon(
     a = mod.assess({"tasks": [_open_card("c1")], "entries": []}, cfg, state)
     head = next(v for v in a.violations if v.startswith("АНДОН: линия стоит"))
     assert "очередь ждёт сверки со стратегией" in head and "ждут стратега 1 (стратег: исчерпан лимит 1" in head, head
+
+
+def _strategist_runs(mod, state, tmp_path, minutes_ago):
+    for i, m in enumerate(minutes_ago):
+        state.data["runs"][f"strategist-{i}"] = {"role": "strategist", "task_id": "", "status": "exited", "dir": str(tmp_path),
+                                                 "started_at": mod.iso(mod.now() - mod.timedelta(minutes=m))}
+
+
+def test_gate_andon_strategist_daily_cap_with_waiting_release_and_input(tmp_path, capsys):
+    mod, cfg, state = _strategy(tmp_path, STRATEGY_ON + "\nstrategy_per_day = 2")
+    state.data["strategy_tries"] = {}
+    _strategist_runs(mod, state, tmp_path, [1, 300])  # the cap is reached 1 min after the last start: not hidden by the cooldown
+    cards = [{"id": c, "version": 1, "status": "ready", "title": c, "candidate": "v1", "criterion": "крит"} for c in ("a", "b")]
+    audits = _probe_audits("a", "v1") + _probe_audits("b", "v1")
+    data = {"tasks": cards + [_open_card("c")], "entries": audits}
+    a = mod.assess(data, cfg, state)
+    assert a.metrics["strategist"] == "исчерпан лимит 2 запусков за сутки" and not _types(a, "strategize")
+    line = a.violations[0]
+    assert line.startswith("АНДОН: выпуск и очередь ждут стратега — лимит 2 запусков за сутки исчерпан, ждут сверки 3: a, b, c (с "), line
+    assert "поднимите strategy.strategy_per_day" in line and "позволяет 144 за сутки" in line, line
+    assert a.metrics["andon_gate"] and a.metrics["gate_andons"] == [line]
+    since = state.data["gate_blocked"]["strategist"]["since"]
+    a = mod.assess({"tasks": cards, "entries": audits}, cfg, state)  # still blocked: the clock keeps its start
+    assert a.violations[0].startswith("АНДОН: выпуск ждёт стратега — лимит 2") and state.data["gate_blocked"]["strategist"]["since"] == since
+    # lean-status carries the same line, first in the body, and the АНДОН title
+    notes = {}
+    monkeypatch_note = lambda st, board, nid, fields, minutes: notes.__setitem__(nid, fields)  # noqa: E731
+    real, mod.upsert_note = mod.upsert_note, monkeypatch_note
+    try:
+        mod.write_notes(cfg, state, None, a, [])
+    finally:
+        mod.upsert_note = real
+    assert notes["lean-status"]["title"].startswith("АНДОН · ")
+    assert notes["lean-status"]["body"].startswith(a.violations[0][:80]) and a.violations[0][:80] in notes["lean-status"]["next"]
+
+
+def test_gate_andon_not_raised_without_waiting_work_or_on_cooldown(tmp_path):
+    mod, cfg, state = _strategy(tmp_path, STRATEGY_ON + "\nstrategy_per_day = 2")
+    state.data["strategy_tries"] = {}
+    _strategist_runs(mod, state, tmp_path, [1, 300])
+    a = mod.assess({"tasks": [], "entries": []}, cfg, state)  # cap reached, nothing waits: not a stop
+    assert a.metrics["strategist"] == "нечего сверять" and not a.metrics["andon_gate"]
+    assert not any(v.startswith("АНДОН") for v in a.violations), a.violations
+    mod2, cfg2, state2 = _strategy(tmp_path / "cool", STRATEGY_ON)
+    state2.data["strategy_tries"] = {}
+    _strategist_runs(mod2, state2, tmp_path, [1])  # cooldown (minutes) with a waiting card: flow, not an andon
+    a = mod2.assess({"tasks": [_open_card("c1")], "entries": []}, cfg2, state2)
+    assert a.metrics["strategist"].startswith("пауза после запуска") and not a.metrics["andon_gate"]
+    assert not any(v.startswith("АНДОН") for v in a.violations), a.violations
+    state.data["gate_blocked"] = {"strategist": {"since": mod.iso()}}
+    mod.assess({"tasks": [], "entries": []}, cfg, state)
+    assert "strategist" not in state.data["gate_blocked"]  # unblocked: the clock is cleared
+
+
+def test_gate_andon_decider_daily_cap_names_owner_questions(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "decide_cooldown_minutes = 20\ndecide_per_day = 1",
+                               extra_toml='[decider]\nenabled = true\nowner_names = ["Иван Петров"]')
+    state.data["runs"]["decider-1"] = {"role": "decider", "task_id": "", "status": "exited", "dir": str(tmp_path),
+                                       "started_at": mod.iso(mod.now() - mod.timedelta(minutes=2))}
+    a = mod.assess({"tasks": _owner_holds(mod, 4), "entries": []}, cfg, state)
+    line = next(v for v in a.violations if v.startswith("АНДОН: вопросы владельцу"))
+    assert line.startswith("АНДОН: вопросы владельцу ждут агента решений — лимит 1 запусков за сутки исчерпан, ждут решения 4: "
+                           "q0, q1, q2, q3 (с "), line
+    assert "поднимите limits.decide_per_day" in line and "позволяет 72 за сутки" in line, line
+    assert not any(x["type"] == "decide" for x in a.actions)
+    a = mod.assess({"tasks": [], "entries": []}, cfg, state)
+    assert not a.metrics["andon_gate"]
+
+
+def test_gate_per_day_defaults_follow_the_cooldown_and_explicit_values_win(tmp_path, capsys):
+    assert mod_per_day(tmp_path) == (144, 72)
+    mod, cfg, _ = _strategy(tmp_path / "c", STRATEGY_ON + "\nstrategy_cooldown_minutes = 7", limits="decide_cooldown_minutes = 0.1")
+    assert cfg.strategy["strategy_per_day"] == 206 and cfg.limits["decide_per_day"] == 14400
+    assert mod.per_day_for(10) == 144 and mod.per_day_for(20) == 72 and mod.per_day_for(0.001) == 1440000
+    mod, cfg, _ = _strategy(tmp_path / "e", STRATEGY_ON + "\nstrategy_per_day = 48", limits="decide_per_day = 24",
+                            extra='[decider]\nenabled = true\nowner_names = ["Иван"]')
+    assert cfg.strategy["strategy_per_day"] == 48 and cfg.limits["decide_per_day"] == 24
+    mod.doctor(cfg)
+    warnings = json.loads(capsys.readouterr().out)["warnings"]
+    assert any(w.startswith("strategy.strategy_per_day = 48 меньше, чем позволяет пауза strategy.strategy_cooldown_minutes = 10 мин (144")
+               for w in warnings), warnings
+    assert any(w.startswith("limits.decide_per_day = 24 меньше, чем позволяет пауза limits.decide_cooldown_minutes = 20 мин (72")
+               for w in warnings), warnings
+    mod, cfg, _ = _strategy(tmp_path / "ok", STRATEGY_ON + "\nstrategy_per_day = 144")
+    mod.doctor(cfg)
+    assert not any("per_day" in w for w in json.loads(capsys.readouterr().out)["warnings"])
+    # a role switched off: its low cap stops nothing, no warning
+    mod, cfg, _ = _strategy(tmp_path / "off", "enabled = false\npath = \"docs/strategy.md\"\nstrategy_per_day = 48",
+                            limits="decide_per_day = 24")
+    mod.doctor(cfg)
+    assert not any("per_day" in w for w in json.loads(capsys.readouterr().out)["warnings"])
+
+
+def test_run_budget_at_the_derived_cap_reports_the_cooldown_not_an_andon(tmp_path):
+    mod, cfg, state = _strategy(tmp_path, STRATEGY_ON)
+    state.data["strategy_tries"] = {}
+    # 144 back-to-back starts, 10 min 3 s apart, the last 2 min ago: the derived cap is reached inside 24 h, but its
+    # oldest start ages out before the running cooldown ends — the wait is the cooldown, not a stop
+    _strategist_runs(mod, state, tmp_path, [2 + i * (10 + 3 / 60) for i in range(144)])
+    reason = mod.run_budget(state, "strategist", "strategy_failures", 10, 144, mod.now())
+    assert reason.startswith("пауза после запуска"), reason
+    a = mod.assess({"tasks": [_open_card("c1")], "entries": []}, cfg, state)
+    assert not a.metrics["andon_gate"] and not any(v.startswith("АНДОН") for v in a.violations), a.violations
+    # a real cap (an explicit lower value the cooldown does not free) is still the cap
+    assert mod.run_budget(state, "strategist", "strategy_failures", 10, 100, mod.now()).startswith("исчерпан лимит 100")
+
+
+def mod_per_day(tmp_path):
+    _, cfg, _ = _offline(tmp_path / "d")
+    return cfg.strategy["strategy_per_day"], cfg.limits["decide_per_day"]
 
 
 def test_strategy_no_verdict_twice_goes_to_the_owner(tmp_path):
@@ -6054,6 +6164,9 @@ def test_slot_reserve_keeps_a_place_for_the_release(tmp_path):
         procs.append(rel)
         st = _until(lambda: (lambda s: s if s["held"] == 2 else None)(_slot_status(cfg_path, env)), what="выпуск занял резерв")
         assert sorted(h["class"] for h in st["holders"]) == ["probe", "release"] and len(st["queue"]) == 1
+        # A holder takes its place before its command logs "start": wait for both starts before opening the gates, or
+        # the first probe can end before the release logs its start and the log shows a false peak of 1.
+        _until(lambda: (root / "run.log").exists() and (root / "run.log").read_text().count("start") >= 2, what="оба старта в журнале")
         for tag in ("p1", "p2", "r"):
             (root / f"gate-{tag}").touch()
         assert [p.wait(timeout=30) for p in procs] == [0, 0, 0]

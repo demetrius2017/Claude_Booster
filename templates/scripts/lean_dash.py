@@ -116,6 +116,7 @@ RESOLUTION_LABEL = {"criterion": "нет критерия", "not_verified": "п�
 # lean metric names the panel depends on, in one place (older saved ticks may lack some of them).
 M_RELEASED_1H, M_RELEASED_24H, M_IDLE, M_ANDON = "released_1h", "released_24h", "idle_minutes", "andon"
 M_ANDON_RELEASE, M_ANDON_PACE, M_AWAIT_MIN = "andon_release", "andon_pace", "awaiting_release_minutes"
+M_ANDON_GATE, M_GATE_ANDONS = "andon_gate", "gate_andons"
 
 
 # ───────────────────────────── lean import ───────────────────────────
@@ -487,6 +488,13 @@ def andon_state(lean, cfg, state, a, agents: list, tech: dict | None, error: str
     elif tech["level"] in {"red", "dead"} or (tech_minutes is not None and tech_minutes > gap_minutes):
         text = f"Линия без технолога: последний такт {lean.fmt_minutes(tech_minutes or 0)} назад, карточки никто не двигает"
         return {"level": "stop", "text": text, "minutes": tech_minutes, "causes": [text]}
+    gate = [v for v in (m.get(M_GATE_ANDONS) or []) if isinstance(v, str) and v.startswith("АНДОН: ")]
+    if m.get(M_ANDON_GATE) and gate:
+        # A gate role (strategist, decider) stopped by its daily cap or paused accounts holds named cards: the same line
+        # lean-status shows, first.
+        text = gate[0][len("АНДОН: "):]
+        return {"level": "stop", "text": text[:1].upper() + text[1:], "minutes": None,
+                "causes": [v for v in a.violations if v.startswith("АНДОН")]}
     if m.get(M_ANDON):
         idle = m.get(M_IDLE) or 0
         cause = _andon_cause(a.violations, "АНДОН: линия стоит")
