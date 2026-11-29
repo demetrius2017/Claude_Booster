@@ -8622,6 +8622,17 @@ def test_kaizen_brief_carries_the_exact_evidence(tmp_path):
     assert "- returns:other:aa · 2026-11-29T15:00 · 5 возвратов, последний: probe-ui-ot-v1 · FAIL (1):" in tail and "чужой" in tail
     assert "- stopped:x:bb · 2026-11-29T12:00 · тайм-аут" in tail and "FAIL" not in tail.split("stopped:x:bb")[1]
     assert "### returns:other" not in brief and "10. Сначала сравни все случаи" in brief
+    since = mod.parse_ts("2026-11-29T00:00:00+01:00")
+    news = [{"id": f"probe-ui-{t}-v1", "kind": "audit", "task_id": t, "verdict": "FAIL", "updated_at": f"2026-11-29T1{i}:00:00+01:00",
+             "result": f"Расчёт {i}/{i} совпал. Новость FAIL: лента показывает «Не удалось загрузить выпуск».", "next": "Повтор."}
+            for i, t in enumerate(("a1", "b2", "c3"))]
+    old = dict(news[0], task_id="d4", updated_at="2026-11-28T10:00:00+01:00")  # before the window: not counted
+    rec = mod.kaizen_recurring_fails({"entries": news + [old, dict(news[0], task_id="zz")]}, {"a1", "b2", "c3", "d4"}, since)
+    assert len(rec) == 1 and rec[0].startswith("- «Новость FAIL: лента показывает «Не удалось загрузить выпуск».» — 3 карточек, "), rec
+    assert rec[0].endswith(": a1, b2, c3") and "2026-11-29T10:00…2026-11-29T12:00" in rec[0]
+    assert mod.kaizen_recurring_fails({"entries": news[:2]}, {"a1", "b2"}, since) == []
+    brief = mod.brief_kaizen(cfg, state, {"tasks": [card], "entries": entries}, incs, rel, over, rec)
+    assert "## Повторяющиеся причины возвратов окна (FAIL-аудиты, одна фраза у ≥3 карточек)\n- «Новость FAIL" in brief
     # A root analysed earlier is listed for reuse (one root, one card).
     mod.kaizen_state(state)["roots"]["archive-workdir-lifecycle"] = {"card": "kaizen-archive", "title": "Владелец рабочих папок"}
     assert "- archive-workdir-lifecycle — Владелец рабочих папок (карточка kaizen-archive)" in mod.brief_kaizen(cfg, state, {"tasks": [card], "entries": []}, incs, rel)

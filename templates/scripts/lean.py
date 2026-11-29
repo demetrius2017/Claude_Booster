@@ -809,6 +809,8 @@ KAIZEN_REPLAY_MAX = 8         # incidents one replay run analyses (newest releas
 KAIZEN_OVERVIEW_MAX = 60      # incidents beyond --max listed one line each in a replay brief
 KAIZEN_OVERVIEW_LINE = 900    # characters of one overview line
 KAIZEN_OVERVIEW_FAILS = 8     # FAIL audits of a return series quoted in the overview (oldest dropped first)
+KAIZEN_RECURRING_MIN = 3      # cards a FAIL phrase must recur on to be listed as a shared return reason (replay)
+KAIZEN_RECURRING_MAX = 8      # shared return reasons listed in a replay brief
 KAIZEN_SETTLE_TRIES = 5      # ticks lean retries a refused countermeasure card write
 KAIZEN_LOSSES = ("ожидание", "переделка", "брак", "лишняя обработка", "перепроизводство", "перемещение", "запасы")
 CAPACITY_DEFAULTS = {"cmd": "", "every_minutes": 10, "timeout_seconds": 60}
@@ -8561,7 +8563,46 @@ def kaizen_overview_line(data: dict, inc: dict) -> str:
     return clip(line, KAIZEN_OVERVIEW_LINE)
 
 
-def brief_kaizen(cfg: Config, state: State, data: dict, incidents: list, report_rel: str, overview: list | None = None) -> str:
+def kaizen_recurring_fails(data: dict, tids: set, since: datetime) -> list:
+    """Return reasons shared by many cards (replay): word triples of FAIL audits (result + next) since ``since`` of
+    the window's cards, counted by distinct card; the triples found on ≥ KAIZEN_RECURRING_MIN cards, most cards first,
+    one line each with the shortest sentence that carries it and the cards. Numbers and short words are ignored, a
+    sentence already shown is not shown again. A cause repeated across cards is then visible at once even when each
+    card's own evidence names only its subject. Never raises."""
+    word = re.compile(r"[^\W\d_]{3,}", re.U)
+    grams: dict = {}
+    for e in data.get("entries", []):
+        if not (isinstance(e, dict) and e.get("kind", "audit") == "audit" and str(e.get("verdict") or "").upper() == "FAIL"
+                and str(e.get("task_id") or "") in tids):
+            continue
+        at = parse_ts(e.get("updated_at") or e.get("created_at"))
+        if at is None or at < since:
+            continue
+        text = " ".join(collapse(x) for x in (e.get("result"), e.get("next")) if collapse(x))
+        for sent in re.split(r"(?<=[.!?])\s+", text):
+            ws = [w.casefold() for w in word.findall(sent)]
+            for i in range(len(ws) - 2):
+                g = grams.setdefault(" ".join(ws[i:i + 3]), [set(), sent, []])
+                g[0].add(str(e["task_id"]))
+                g[2].append(at)
+                if len(sent) < len(g[1]):
+                    g[1] = sent
+    ranked = sorted(((len(c), g, c, sent, ts) for g, (c, sent, ts) in grams.items() if len(c) >= KAIZEN_RECURRING_MIN),
+                    key=lambda x: (-x[0], x[1]))
+    out, seen = [], set()
+    for n, g, cards, sent, ts in ranked:
+        if sent in seen:
+            continue
+        seen.add(sent)
+        span = f"{iso(min(ts))[:16]}…{iso(max(ts))[:16]}"
+        out.append(f"- «{clip(sent, 180)}» — {n} карточек, {span}: {clip(', '.join(sorted(cards)), 500)}")
+        if len(out) >= KAIZEN_RECURRING_MAX:
+            break
+    return out
+
+
+def brief_kaizen(cfg: Config, state: State, data: dict, incidents: list, report_rel: str, overview: list | None = None,
+                 recurring: list | None = None) -> str:
     """Brief of one loss analysis: each incident with its exact evidence, the roots already analysed (their keys are
     reused), where countermeasures live, and hard limits: read only, a report file, a JSON tail. ``overview`` (replay
     only): the window's other incidents, one line each (kaizen_overview_line); the analyst looks for roots shared
@@ -8569,11 +8610,14 @@ def brief_kaizen(cfg: Config, state: State, data: dict, incidents: list, report_
     events = kaizen_events(state.events, incidents)
     blocks = [kaizen_evidence(cfg, state, data, inc, events.get(inc["key"], [])) for inc in incidents]
     over = [kaizen_overview_line(data, inc) for inc in (overview or [])[:KAIZEN_OVERVIEW_MAX]]
+    rec_block = ("" if not recurring else
+                 f"\n## Повторяющиеся причины возвратов окна (FAIL-аудиты, одна фраза у ≥{KAIZEN_RECURRING_MIN} карточек)\n"
+                 + "\n".join(recurring[:KAIZEN_RECURRING_MAX]) + "\n")
     over_block = ("" if not over else
                   f"\n## Остальные случаи того же окна ({len(over)}; кратко, подробные факты — на доске и в журнале {state.events})\n"
                   + "\n".join(over) + "\n")
     over_rule = ("" if not over else
-                 "\n10. Сначала сравни все случаи — подробные и из обзора: одна и та же причина возврата или остановки у "
+                 "\n10. Сначала сравни все случаи — подробные, из обзора и повторяющиеся причины: одна и та же причина возврата или остановки у "
                  "нескольких карточек — это общий корень процесса (одно правило, одна проверка, один владелец), а не "
                  "особенность карточки. Серия, где каждая следующая проба находит ту же ошибку на новом примере, — тоже "
                  "корень процесса (чинят пример, а не класс), а не только предметная причина. Такой корень назови, даже "
@@ -8597,7 +8641,7 @@ def brief_kaizen(cfg: Config, state: State, data: dict, incidents: list, report_
 
 ## Случаи ({keys})
 {chr(10).join(blocks)}
-{over_block}
+{over_block}{rec_block}
 ## Корни, уже разобранные раньше (тот же корень — тот же ключ root, новую карточку не предлагай)
 {chr(10).join(known) or "- нет"}
 
@@ -9022,7 +9066,8 @@ def kaizen_replay(cfg: Config, since_raw: str, dry_run: bool = False, brief_only
     keys = [x["key"] for x in incs]
     overview = found[limit:limit + KAIZEN_OVERVIEW_MAX]  # the rest of the window, one line each: shared roots stay visible
     rel = kaizen_report_rel(cfg, keys)
-    brief = brief_kaizen(cfg, state, data, incs, rel, overview)
+    recurring = kaizen_recurring_fails(data, {str(x["task_id"]) for x in found}, since)
+    brief = brief_kaizen(cfg, state, data, incs, rel, overview, recurring)
     if brief_only:
         print(brief)
         return 0
