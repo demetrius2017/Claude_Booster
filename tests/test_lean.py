@@ -717,6 +717,41 @@ def test_return_budget_restarts_when_the_criterion_is_rewritten(tmp_path):
         h.close()
 
 
+def test_repeated_fail_offers_a_slice_and_a_slice_needs_its_remainder(tmp_path):
+    # The first FAIL asks for a fix; a second FAIL on the same criterion offers a slice. Narrowing the criterion without
+    # a remainder card (sliced_from) is undone by lean; with the remainder the slice stands.
+    h = Harness(tmp_path, max_returns=3)
+    try:
+        h.post("task", "wide", {"title": "Широкая", "status": "ready", "candidate": "v1", "criterion": "виды 1, 2, 3"}, 0)
+        h.set_scenario(probe={"ui": "PASS", "api": "FAIL"}, executor="ready", candidate="v2")
+        h.tick(); h.wait_workers()
+        out = h.tick()                                     # return #1: a plain fix
+        assert any(a.startswith("сделано · return wide") for a in out["actions"]), out
+        assert h.task("wide")["next"].startswith("Устранить")
+        h.tick(); h.wait_workers()                         # executor -> ready v2
+        h.tick(); h.wait_workers()                         # probes on v2 -> FAIL
+        out = h.tick()                                     # return #2: a slice is offered
+        assert any(a.startswith("сделано · return wide") for a in out["actions"]), out
+        t = h.task("wide")
+        assert "нарежь" in t["next"] and "sliced_from" in t["next"] and len(t["next"]) <= 320, t["next"]
+        assert h.state()["dispatched"]["wide"]["slice"]["fields"]["criterion"] == "виды 1, 2, 3"
+        h.tick(); h.wait_workers()
+        t = h.task("wide")
+        h.post("task", "wide", {"criterion": "виды 1"}, t["version"])   # narrowed, no remainder
+        out = h.tick()
+        assert any(a.startswith("сделано · slice_revert wide") for a in out["actions"]), out
+        assert h.task("wide")["criterion"] == "виды 1, 2, 3"
+        t = h.task("wide")
+        h.post("task", "wide-rest", {"title": "Остаток", "status": "open", "criterion": "виды 2, 3", "sliced_from": "wide"}, 0)
+        h.post("task", "wide", {"criterion": "виды 1"}, t["version"])
+        out = h.tick()
+        assert not any("slice_revert wide" in a for a in out["actions"]), out
+        assert h.task("wide")["criterion"] == "виды 1"
+        assert "slice" not in h.state()["dispatched"]["wide"]
+    finally:
+        h.close()
+
+
 def test_card_without_criterion_is_a_question_not_work(h: Harness):
     h.post("task", "vague", {"title": "Сделать хорошо", "status": "open"}, 0)
     out = h.tick()
@@ -7047,6 +7082,25 @@ def _stop(proc):
 
 def _enforced_offline(tmp_path, extra=""):
     return _offline(tmp_path, "probe_slots = 4", extra_board="enforce = true", extra_toml=extra)
+
+
+def test_probe_started_before_a_criterion_change_is_cancelled(tmp_path):
+    # A probe judges the criterion it was briefed with: a criterion edited while it runs makes its verdict stale.
+    mod, cfg, state = _enforced_offline(tmp_path)
+    p = _probe_proc()
+    try:
+        r = _probe_run(mod, state, tmp_path, "probe-api-w-1", "w", "c1", role="probe-api", proc=p)
+        r["started_at"] = mod.iso(mod.now() - mod.timedelta(minutes=5))
+        card = {"id": "w", "version": 4, "status": "ready", "title": "Широкая", "candidate": "c1", "criterion": "виды 1, 2, 3",
+                "news_skip": "внутреннее"}
+        a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+        assert not any(x["type"] == "cancel" for x in a.actions), a.actions      # first sight: the probe is the judge
+        card = {**card, "version": 5, "criterion": "виды 1"}
+        a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+        cancels = [x for x in a.actions if x["type"] == "cancel"]
+        assert [(x["run_id"], x["why"].split(":")[0]) for x in cancels] == [("probe-api-w-1", "критерий сменился после запуска пробы")], a.actions
+    finally:
+        _stop(p)
 
 
 def test_stale_probe_cancelled_when_candidate_changes_and_current_probe_untouched(tmp_path):

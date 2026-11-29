@@ -1944,6 +1944,38 @@ def count_return(cfg: Config, state: State, t: dict, rec: dict) -> dict:
     return rec
 
 
+SLICE_AFTER_RETURNS = 1  # a FAIL on a criterion version that already had this many returns offers the executor a slice
+
+
+def slice_next(t: dict, audit: dict) -> str:
+    """`next` of a repeated return under the same criterion (fits the board's 320-character field): slice the card
+    instead of retrying the whole criterion."""
+    head = (f"Повторный FAIL. Если часть критерия доказана — нарежь: сузь критерий до неё и создай карточку-остаток "
+            f"(open, sliced_from {t['id']}); без неё критерий вернётся. Иначе: ")
+    return clip(head + str(audit.get("next") or "см. аудит"), 320)
+
+
+def slice_reverts(cfg: Config, state: State, data: dict, tasks: list) -> list:
+    """Cards offered a slice (dispatched[id]["slice"] = {crit, fields}) whose criterion changed while no board card
+    carries sliced_from = id: the narrowing dropped work silently — restore the criterion (action slice_revert). A
+    remainder card closes the record (the slice stands); a card that left work drops it."""
+    out = []
+    rest_of = {str(e.get("sliced_from") or "").strip() for e in data.get("tasks", [])}  # any status: a done rest counts
+    for t in tasks:
+        d = state.data["dispatched"].get(t["id"])
+        rec = d.get("slice") if isinstance(d, dict) else None
+        if not isinstance(rec, dict):
+            continue
+        if t["id"] in rest_of or t.get("status") not in {"in_progress", "ready"}:
+            d.pop("slice", None)
+            continue
+        if strategy_crit(cfg, t) == rec.get("crit"):
+            continue
+        out.append({"type": "slice_revert", "task_id": t["id"], "fields": dict(rec.get("fields") or {}),
+                    "why": "критерий сужен без карточки-остатка (sliced_from): возвращаю прежний"})
+    return out
+
+
 def shared_recombined(rel: Any) -> bool:
     """A release record of a card a release train returned on a combined version (rel["recombined"]) that is still shared
     with its mates. Once every mate has left that version (released or ready elsewhere, back in work) and none of their
@@ -3280,7 +3312,7 @@ def stale_probe_runs(state: State, by_id: dict) -> dict:
     """{run_id: reason} of running probes that judge nothing any more: the card left the check (open, in_progress,
     hold...) or its candidate is no longer the run's. A card missing from the tick's read is never judged stale (it may
     be out of view), and a probe on the card's current candidate while the card is ready/released/done is its only
-    judge — never cancelled. Only probe roles; a stale read shows the old status and version, so it errs on keeping."""
+    judge — never cancelled, unless the criterion changed after it started (probe_crit since): it judges the old one. Only probe roles; a stale read shows the old status and version, so it errs on keeping."""
     out: dict = {}
     for rid, r in state.data["runs"].items():
         if not isinstance(r, dict) or r.get("status") != "running" or not str(r.get("role", "")).startswith("probe-"):
@@ -3288,10 +3320,15 @@ def stale_probe_runs(state: State, by_id: dict) -> dict:
         t = by_id.get(r.get("task_id") or "")
         if not t:
             continue
-        if str(t.get("candidate") or "").strip() != str(r.get("candidate") or "").strip():
+        cand = str(r.get("candidate") or "").strip()
+        since = parse_ts(((state.data.get("probe_crit") or {}).get(f"{t['id']}:{cand}") or {}).get("since"))
+        started = parse_ts(r.get("started_at"))
+        if str(t.get("candidate") or "").strip() != cand:
             out[rid] = "версия сменилась"
         elif t.get("status") not in PROBE_JUDGING:
             out[rid] = "карточка ушла из проверки"
+        elif since and started and started < since:
+            out[rid] = "критерий сменился после запуска пробы"  # its verdict would judge the old criterion
     return out
 
 
@@ -3478,6 +3515,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                      "due_at": parse_ts(t.get("due")),
                      "due_unparsed": bool(str(t.get("due") or "").strip()) and parse_ts(t.get("due")) is None})
 
+    actions.extend(slice_reverts(cfg, state, data, tasks))  # a slice without its remainder card does not count
     # FAIL audits on ready/released cards -> return to work.
     fails = []
     owner_wait: dict = {}  # ready card id -> "release" (all probes PASS) | "probes" (ran, not confirmed): waits for the owner
@@ -7894,7 +7932,7 @@ def rnd_view(cfg: Config, state: State, metrics: dict | None = None) -> dict:
 
 # ───────────────────────────── actions ───────────────────────────────
 
-STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate", "release_exhausted", "fix_precheck", "fix_feed",
+STATUS_ACTIONS = {"park", "unpark", "return", "slice_revert", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate", "release_exhausted", "fix_precheck", "fix_feed",
                   "rebuild_alone", "fix_news", "news_catchup", "close_kind", "strategy_hold"}
 RELEASE_FIELDS = ("released_at", "release_evidence", "release_receipt", "release_not_before", "release_candidate", "released_candidate",
                   "rollback_check", "release_skip", *RELEASE_OUTCOME_FIELDS, *BASE_ADVANCE_FIELDS)
@@ -8111,7 +8149,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
         if (kind in STATUS_ACTIONS or kind == "probe") and tid in touched:
             done.append("отложено до следующего такта · " + label)  # one status write per card per tick
             continue
-        enforce = cfg.enforced({"dispatch": "dispatch", "redispatch": "dispatch", "probe": "probe", "return": "return",
+        enforce = cfg.enforced({"dispatch": "dispatch", "redispatch": "dispatch", "probe": "probe", "return": "return", "slice_revert": "return",
                                 "gate": "gate", "park": "park", "unpark": "park", "news": "news", "kill": "dispatch", "cancel": "probe",
                                 "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "fix_candidate": "return", "release_exhausted": "release", "fix_precheck": "return", "fix_feed": "return", "plan": "plan",
                                 "release": "release", "adopt_release": "release", "decide": "decide",
@@ -8139,16 +8177,30 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 state.data["parked"].pop(tid, None)
             elif kind == "return" and t:
                 audit = next((e for e in data.get("entries", []) if e.get("id") == act["audit_id"]), {})
+                sliceable = card_returns(cfg, state, t)[0] >= SLICE_AFTER_RETURNS
                 board.write("task", tid, {"status": "in_progress",
                                           "blocker": clip(f"Возврат по {act['audit_id']}: {audit.get('result') or audit.get('body')}", 500),
-                                          "next": clip(f"Устранить: {audit.get('next') or 'см. аудит'}", 320),
+                                          "next": slice_next(t, audit) if sliceable else
+                                                  clip(f"Устранить: {audit.get('next') or 'см. аудит'}", 320),
                                           **stale_release_fields(t)}, t["version"])
-                count_return(cfg, state, t, {"retries": 0, "at": iso(), "needs_retry": True, "returned": act["audit_id"]})
+                rec_ret = count_return(cfg, state, t, {"retries": 0, "at": iso(), "needs_retry": True, "returned": act["audit_id"]})
+                if sliceable:
+                    rec_ret["slice"] = {"crit": strategy_crit(cfg, t), "at": iso(),
+                                        "fields": {f: t.get(f) for f in cfg.raw["board"]["criterion_fields"]}}
                 state.data["returns"][act["key"]] = iso()  # after the count: a legacy counter is judged on older stamps
                 board.write("journal", f"lean-return-{tid}-{now().strftime('%m%d%H%M')}"[:96], {
                     "title": f"Возврат · {clip(t.get('title',''),60)}", "task_id": tid, "timing": iso()[:16],
                     "result": clip(f"Проба {act['audit_id']} дала FAIL. Карточка возвращена в работу.", 600),
                     "next": clip(audit.get("next") or "", 320), "evidence": list(audit.get("evidence") or [])[:5]})
+            elif kind == "slice_revert" and t:
+                board.write("task", tid, {**act["fields"], "lean_note": clip("Конвейер: " + act["why"] + ". Нарезка — "
+                            "только вместе с карточкой-остатком sliced_from.", 320)}, t["version"])
+                d_rec = state.data["dispatched"].get(tid)
+                if isinstance(d_rec, dict) and isinstance(d_rec.get("slice"), dict):
+                    d_rec["slice"]["reverted_at"] = iso()
+                board.write("journal", f"lean-slice-revert-{tid}-{now().strftime('%m%d%H%M')}"[:96], {
+                    "title": f"Критерий восстановлен · {clip(t.get('title',''),60)}", "task_id": tid, "timing": iso()[:16],
+                    "result": clip(act["why"], 600), "next": "Сузить критерий можно только с карточкой-остатком sliced_from."})
             elif kind == "gate" and t:
                 board.write("task", tid, {"status": "ready", "lean_note": clip("Конвейер: выпуск без PASS проб. " + act["why"] + ". Статус возвращён в ready до прохождения проб.", 320),
                                           **stale_release_fields(t)}, t["version"])
