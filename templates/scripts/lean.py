@@ -20,7 +20,9 @@ line stands idle longer than ``limits.idle_minutes`` (and a pace andon below
 ``[authorizations]``, refills the queue through a planner (idle, or below
 ``planner.min_queue``), and makes news part of done (``[news] mode``: ``in_release`` — the news entry ships
 inside the released version and the probes check it; ``after_release`` — a news text published after the release
-by the release run or ``news.publish_cmd`` with retries and an andon; ``draft`` — the legacy draft file only). A
+by the release run or ``news.publish_cmd`` with retries and an andon; ``draft`` — the legacy draft file only); with
+``[news] feed_path`` (a feed file in git) a candidate that drops or rewrites an entry production published is never
+probed or released (feed_guard: back to work once, then the owner). A
 card released through the line without news gets a violation and one catch-up card ``news-<id>``. Executors start
 from the production version (``[release] base_cmd``, else the newest released card); a release run whose candidate
 lacks it rebuilds on top and returns the card for probes (bounded per base) instead of holding. The kind of work is
@@ -1406,6 +1408,300 @@ def base_advanced(t: dict, state: "State | None" = None) -> bool:
         return True
     rec = (state.data.get("base_advance") or {}).get(str(t.get("id")))
     return isinstance(rec, dict) and rec.get("stamped") and rec.get("candidate") == str(t.get("candidate") or "").strip()
+
+
+# ───────────────────────────── published news guard ──────────────────
+# [news] feed_path (a text feed file in the repository): an entry production already published must survive every
+# candidate. A candidate built before the previous release can drop it in a merge (Электросмета 29.11: a card added
+# its own entry and deleted the one production had published minutes earlier). Published = the news ids (news_title,
+# news_id, news_slug, the anchor of news_path) of released cards present in <base>:<feed_path>, plus every line of
+# that base feed containing one of them. A ready card (before probes) and a release (before the switch) whose
+# <candidate>:<feed_path> lacks such an id or such a line is refused: back to work once per card and candidate with
+# the exact entries (counted as a return), owner hold on repeat. A candidate that only adds entries always passes.
+# Only an entry the candidate's history had (in merge-base(base, candidate)) can be dropped: one production published
+# after the candidate branched is a stale base, rebuilt on the base before the release (per-base budget). A reflowed
+# line is the same entry; a card may rewrite its own entries and those of the card it corrects (news_for).
+FEED_ID_FIELDS = ("news_title", "news_id", "news_slug")
+FEED_ID_MIN_CHARS = 4
+FEED_GUARD_TIMEOUT = 10
+FEED_GUARD_SHOW = 3      # entries named in a lean_note / blocker
+FEED_GUARD_STATUS_HOURS = 24
+FEED_FIELD_DELIMS = "\"'`<>[]{}|,;"  # where an entry's field ends inside a feed line (JSON, HTML, tables)
+FEED_GUARD_FINAL = ("не задан", "папка", "не git-коммит", "неизвестна")  # unchecked reasons git cannot change
+
+
+def feed_ids(t: dict) -> list:
+    """The news ids a released card recorded: news_title / news_id / news_slug, the #anchor of news_path and its
+    news_text (an entry body kept verbatim in the feed is checked too; a body the feed words otherwise is skipped)."""
+    out = [collapse(t.get(k)) for k in FEED_ID_FIELDS]
+    anchor = str(t.get("news_path") or "").partition("#")[2].strip()
+    out.append(anchor)
+    out.append(collapse(t.get("news_text")))
+    return [x for i, x in enumerate(out) if len(x) >= FEED_ID_MIN_CHARS and x not in out[:i]]
+
+
+def published_feed_ids(tasks: list) -> list:
+    """(card id, news id) of every released card (released / done with a release, not «нечего выпускать»)."""
+    return [(str(t.get("id")), i) for t in tasks if isinstance(t, dict) and t.get("status") in {"released", "done"}
+            and not release_skipped(t) for i in feed_ids(t)]
+
+
+def feed_owned_ids(t: dict | None) -> set:
+    """Released cards whose feed entries card ``t`` may rewrite: its own and the one it corrects (news_for)."""
+    if not isinstance(t, dict):
+        return set()
+    return {x for x in (str(t.get("id") or "").strip(), str(t.get("news_for") or "").strip()) if x}
+
+
+def feed_id_forms(ident: str) -> list:
+    """The forms a news id takes in a text feed: as written, JSON-escaped (quotes, \\uXXXX of ensure_ascii), HTML-escaped."""
+    forms = [ident, json.dumps(ident, ensure_ascii=False)[1:-1], json.dumps(ident)[1:-1], html.escape(ident, quote=True),
+             html.escape(ident, quote=False)]
+    return [x for i, x in enumerate(forms) if x not in forms[:i]]
+
+
+def git_show_text(root: Path, version: str, path: str) -> tuple[str | None, str]:
+    """(text, "") of <commit>:<path> in ``root``; (None, "") when the path is absent at that commit; (None, why) when
+    git cannot answer (not a commit id, no repository, unknown commit)."""
+    c = norm_candidate(version).split("/")[0].lower()
+    if not COMMIT_RE.fullmatch(c):
+        return None, f"версия {clip(version, 40)} — не git-коммит"
+    try:
+        known = subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"{c}^{{commit}}"], capture_output=True,
+                               text=True, timeout=FEED_GUARD_TIMEOUT)
+        if known.returncode != 0:
+            return None, f"git не знает коммит {c}"
+        proc = subprocess.run(["git", "-C", str(root), "show", f"{c}:{path}"], capture_output=True, timeout=FEED_GUARD_TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as error:
+        return None, f"git не ответил: {clip(error, 60)}"
+    if proc.returncode != 0:
+        return None, ""
+    return proc.stdout.decode("utf-8", errors="replace"), ""
+
+
+def git_merge_base(root: Path, a: str, b: str) -> tuple[str, str]:
+    """(merge base, "") of commits ``a`` and ``b`` in ``root``; ("", "") when they share no history; ("", why) when
+    git cannot answer."""
+    a, b = (norm_candidate(x).split("/")[0].lower() for x in (a, b))
+    if not (COMMIT_RE.fullmatch(a) and COMMIT_RE.fullmatch(b)):
+        return "", "не git-коммит"
+    try:
+        proc = subprocess.run(["git", "-C", str(root), "merge-base", a, b], capture_output=True, text=True,
+                              timeout=FEED_GUARD_TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as error:
+        return "", f"git merge-base не ответил: {clip(error, 60)}"
+    out = proc.stdout.strip()
+    if proc.returncode == 0 and COMMIT_RE.fullmatch(out.lower()):
+        return out, ""
+    return ("", "") if proc.returncode == 1 else ("", f"git merge-base: код {proc.returncode}")
+
+
+def _feed_line(line: str) -> str:
+    return collapse(line.strip().rstrip(",").strip())
+
+
+def feed_line_kept(line: str, lines: list, line_set: set) -> bool:
+    """The feed line (normalized) is in ``lines`` as is, or reflowed over consecutive non-blank lines (a formatter
+    rewrapping the entry keeps it; a changed word does not)."""
+    n = _feed_line(line)
+    if not n or n in line_set:
+        return True
+    for i, x in enumerate(lines):
+        if not x or not n.startswith(x):
+            continue
+        acc, j = x, i
+        while len(acc) < len(n) and j + 1 < len(lines) and lines[j + 1]:
+            j += 1
+            acc = f"{acc} {lines[j]}"
+        if acc == n:
+            return True
+    return False
+
+
+def feed_field(line: str, form: str) -> str:
+    """The field of ``line`` holding ``form``: from the nearest FEED_FIELD_DELIMS sign (or the line edge) before it to
+    the nearest one after it, trimmed («## Заголовок», the "title" value of a JSON line, a table cell)."""
+    i = line.find(form)
+    lo = max(line.rfind(d, 0, i) for d in FEED_FIELD_DELIMS) + 1
+    ends = [j for j in (line.find(d, i + len(form)) for d in FEED_FIELD_DELIMS) if j >= 0]
+    return line[lo:min(ends) if ends else len(line)].strip()
+
+
+def feed_field_kept(line: str, form: str, new_lines: list) -> bool:
+    """The field holding ``form`` survives as a whole field in some candidate line (a line that holds several entries
+    — a one-line JSON feed — changes when an entry is added, the field does not; a renamed title changes the field)."""
+    field = feed_field(line, form)
+    if not field:
+        return False
+    d = re.escape(FEED_FIELD_DELIMS)
+    rx = re.compile(rf"(?:^|[{d}])\s*{re.escape(field)}\s*(?:$|[{d}])")
+    return any(rx.search(x.strip()) for x in new_lines)
+
+
+def feed_guard_check(cfg: Config, tasks: list, cand: str, base: str, t: dict | None = None) -> dict:
+    """{"checked", "why", "missing", "changed", "stale"} for one candidate against the production base (see the section
+    comment). Not checked (recorded why): no feed_path, a feed folder, no base, a version that is not a git commit, a
+    commit git does not know. Nothing published at base (no feed file there, no released card's id in it) passes.
+    An entry is dropped («missing» / «changed») only when it was already in the candidate's history (in
+    merge-base(base, candidate)); one production published after the candidate branched is «stale»: a rebuild on the
+    base cures it, never a rework return. Entries of card ``t`` itself and of the card it corrects (news_for) may change."""
+    feed = str(cfg.news.get("feed_path") or "").strip()
+    out = {"checked": False, "why": "", "missing": [], "changed": [], "stale": []}
+    if not feed:
+        out["why"] = "news.feed_path не задан"
+        return out
+    if (cfg.root / feed).is_dir() or feed.endswith("/"):
+        out["why"] = f"news.feed_path {feed} — папка, сверяю только файл ленты"
+        return out
+    if not str(base or "").strip():
+        out["why"] = "рабочая версия неизвестна"
+        return out
+    if same_version_key(base) == same_version_key(cand):
+        out.update(checked=True, why="кандидат равен рабочей версии")
+        return out
+    old, why = git_show_text(cfg.root, base, feed)
+    if why:
+        out["why"] = f"рабочая версия: {why}"
+        return out
+    new, why = git_show_text(cfg.root, cand, feed)
+    if why:
+        out["why"] = f"кандидат: {why}"
+        return out
+    if old is None:
+        out.update(checked=True, why=f"в рабочей версии нет {feed}")
+        return out
+    # History the candidate shares with production: what was not there yet, the candidate never had to keep.
+    mb, why = git_merge_base(cfg.root, base, cand)
+    if why:
+        out["why"] = f"общая основа: {why}"  # not final: checked again next time
+        return out
+    if mb and same_version_key(mb) != same_version_key(base):
+        shared, why = git_show_text(cfg.root, mb, feed)
+        if why:
+            out["why"] = f"общая основа {mb[:7]}: {why}"
+            return out
+    else:
+        shared = old if mb else ""  # no shared history at all: nothing the candidate had to keep
+    out["checked"] = True
+    shared = shared or ""
+    new = new or ""
+    new_lines = [_feed_line(x) for x in new.splitlines()]
+    sh_lines = [_feed_line(x) for x in shared.splitlines()]
+    new_set, sh_set = set(new_lines), set(sh_lines)
+    old_flat, new_flat, sh_flat = collapse(old), collapse(new), collapse(shared)
+    owned = feed_owned_ids(t)
+    ids = [(tid, i) for tid, i in published_feed_ids(tasks) if tid not in owned]
+    found = 0
+    for tid, ident in ids:
+        forms = feed_id_forms(ident)
+        form = next((f for f in forms if f in old_flat), "")
+        if not form:
+            continue  # not published in production's feed (yet), or worded otherwise there: nothing to keep
+        found += 1
+        if not any(f in new_flat for f in forms):  # a re-encoded feed (\\uXXXX ↔ plain) keeps the entry
+            (out["missing"] if any(f in sh_flat for f in forms) else out["stale"]).append(f"«{clip(ident, 80)}» ({tid})")
+            continue
+        if form not in new_flat:
+            continue  # the feed was re-encoded (\\uXXXX ↔ plain): the entry is there, its lines are not comparable
+        for line in old.splitlines():
+            if form in line and not feed_line_kept(line, new_lines, new_set) \
+                    and not feed_field_kept(line, form, new.splitlines()):
+                key = "changed" if feed_line_kept(line, sh_lines, sh_set) else "stale"
+                out[key].append(f"«{clip(_feed_line(line), 80)}» ({tid})")
+    for k in ("missing", "changed", "stale"):
+        out[k] = list(dict.fromkeys(out[k]))
+    if ids and not found:
+        out["why"] = (f"ни одной записи выпущенных карточек ({len(ids)} id) нет в {feed} рабочей версии — "
+                      "сверять нечего, проверь news_title / news_id карточек")
+    elif out["stale"] and not (out["missing"] or out["changed"]):
+        out["why"] = f"кандидат собран до публикации записей ({mb[:7] or '?'} — общая основа), нужна пересборка на {base}"
+    return out
+
+
+def feed_guard_entries(res: dict) -> str:
+    """«удалены: …; изменены: …» of a refused check, at most FEED_GUARD_SHOW entries each."""
+    parts = []
+    for label, key in (("удалены", "missing"), ("изменены строки", "changed")):
+        xs = res.get(key) or []
+        if xs:
+            parts.append(f"{label}: " + ", ".join(xs[:FEED_GUARD_SHOW]) + (f" и ещё {len(xs) - FEED_GUARD_SHOW}" if len(xs) > FEED_GUARD_SHOW else ""))
+    return "; ".join(parts)
+
+
+def feed_guard(cfg: Config, state: State, tasks: list, t: dict, cand: str, base: str, stage: str) -> dict:
+    """feed_guard_check() for card ``t`` remembered in state["feed_guard"][<id>] (no git re-run while the candidate,
+    the base and the published ids stay the same); a refusal adds "entries" and is logged once."""
+    if not str(cfg.news.get("feed_path") or "").strip():
+        return {"checked": False, "why": "news.feed_path не задан", "missing": [], "changed": []}
+    store = state.data.setdefault("feed_guard", {})
+    fp = sha(json.dumps([cfg.news.get("feed_path"), published_feed_ids(tasks), sorted(feed_owned_ids(t))], ensure_ascii=False))
+    rec = store.get(t["id"]) if isinstance(store.get(t["id"]), dict) else {}
+    old = rec.get("result") if isinstance(rec.get("result"), dict) else None
+    same = rec.get("candidate") == cand and rec.get("base") == base and rec.get("fp") == fp
+    if same and old is not None and (old.get("checked") or old.get("final")):
+        res = old
+    else:
+        # An unchecked verdict git might still give (the commit not fetched yet, a git timeout) is never reused: the
+        # release-time check must not inherit a skip from the ready-time one.
+        res = feed_guard_check(cfg, tasks, cand, base, t)
+        res["final"] = not res["checked"] and any(m in res["why"] for m in FEED_GUARD_FINAL)
+        if res["missing"] or res["changed"]:
+            res["entries"] = feed_guard_entries(res)
+            state.event("feed_guard", task_id=t["id"], candidate=cand, base=base, stage=stage, refused=res["entries"])
+        elif res["stale"]:
+            state.event("feed_guard", task_id=t["id"], candidate=cand, base=base, stage=stage, stale=res["stale"])
+        elif not res["checked"] and not (same and old is not None and old.get("why") == res["why"]):
+            state.event("feed_guard", task_id=t["id"], candidate=cand, base=base, stage=stage, unchecked=res["why"])
+        rec = {"candidate": cand, "base": base, "fp": fp, "result": res, "at": iso()}
+        store[t["id"]] = rec
+    if res.get("missing") or res.get("changed") or (res.get("stale") and stage == "release"):
+        rec.setdefault("refused_at", iso())
+        rec["stage"] = stage
+    return res
+
+
+def feed_guard_recipe(cfg: Config, base: str, res: dict) -> str:
+    """The exact rework of a refused candidate."""
+    return (f"влей production {base} (merge) и сохрани записи ленты {cfg.news.get('feed_path')}: {res.get('entries') or feed_guard_entries(res)}; "
+            "опубликованные записи не удаляй и не переписывай, конфликт в ленте решай, оставив обе стороны")
+
+
+def feed_guard_return_due(cfg: Config, state: State, t: dict, cand: str) -> bool:
+    """Back to work once per card and candidate (state["returns"] feed-guard:<id>:<cand>), within the card's return
+    budget (limits.max_returns per criterion version, returns_cap in total); otherwise the owner decides."""
+    if f"feed-guard:{t['id']}:{cand}" in state.data["returns"]:
+        return False
+    n, total, _ = card_returns(cfg, state, t)
+    return n < int(cfg.limits["max_returns"]) and total < returns_cap(cfg)
+
+
+def feed_guard_line(cfg: Config) -> str:
+    """Brief line (executor, release) when [news] feed_path is set."""
+    feed = str(cfg.news.get("feed_path") or "").strip()
+    if not feed:
+        return ""
+    return (f"\n\nЛента новостей {feed}: никогда не удаляй и не переписывай опубликованные записи; конфликт слияния в ленте "
+            "решай, оставив обе стороны. Конвейер сверяет ленту кандидата с рабочей версией и не пропускает версию без них.")
+
+
+def feed_guard_status(state: State | None) -> list:
+    """lean-status lines of candidates refused for dropping or rewriting published feed entries (last 24 h)."""
+    if state is None or not isinstance(state.data.get("feed_guard"), dict):
+        return []
+    cutoff = now() - timedelta(hours=FEED_GUARD_STATUS_HOURS)
+    out = []
+    for tid, rec in state.data["feed_guard"].items():
+        res = rec.get("result") if isinstance(rec, dict) else None
+        at = parse_ts(str((rec or {}).get("refused_at") or ""))
+        if isinstance(res, dict) and not res.get("entries") and res.get("stale") and rec.get("stage") == "release" \
+                and at and at > cutoff:
+            out.append(f"⚠ Лента новостей: {tid} ({rec.get('candidate')}) не выпущен — собран до публикации записей рабочей "
+                       f"версии {rec.get('base')}: {clip(', '.join(res['stale']), 200)}; пересборка на основе")
+        elif isinstance(res, dict) and res.get("entries") and at and at > cutoff:
+            where = "перед выпуском" if rec.get("stage") == "release" else "перед пробами"
+            out.append(f"⚠ Лента новостей: {tid} ({rec.get('candidate')}) не пропущен {where} — теряет опубликованные записи "
+                       f"рабочей версии {rec.get('base')}: {clip(res['entries'], 200)}")
+    return out
 
 
 # ───────────────────────────── strategy filter ───────────────────────
@@ -3178,6 +3474,11 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     eligible: list = []  # (card, candidate, key, awaiting record): checked cards a free release slot may take
     news_due: list = []  # cards whose news lean publishes or verifies this tick (publish_news)
     news_counts = {"missing": 0, "publishing": 0, "skips": 0}
+    feed_on = bool(str(cfg.news.get("feed_path") or "").strip())  # published news guard (feed_guard)
+    prod_version = str((state.data.get("base") or {}).get("version") or "") if isinstance(state.data.get("base"), dict) else ""
+    if isinstance(state.data.get("feed_guard"), dict):
+        for gone in [k for k in state.data["feed_guard"] if k not in by_id]:
+            state.data["feed_guard"].pop(gone, None)
     for t in sorted(ready, key=prio_key):
         cand = str(t.get("candidate") or "").strip()
         by_result = result_kind(cfg, t)  # check / doc / ops: one verification of the result, then done; never released
@@ -3266,6 +3567,31 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                                                         f"(проверка допуска проекта: {cfg.release['precheck_cmd']}; поле precheck_candidate "
                                                         "не равно candidate). Решить: что мешает допуску и меняется ли процедура выпуска.", 500)})
                 continue
+        if feed_on and not (by_result or t["id"] in releasing or news_text_card(cfg, t)):
+            fg = feed_guard(cfg, state, tasks, t, cand, prod_version, "probe")
+            if fg.get("entries"):
+                head_fg = f"{t['id']}: кандидат {cand} теряет опубликованные записи ленты {cfg.news['feed_path']} ({fg['entries']})"
+                if cfg.enforced("probe") and not cfg.enforced("return"):
+                    violations.append(f"{head_fg} — [enforce] return выключен, пробы идут")
+                else:
+                    # A published entry is never dropped: no probes and no release on this version.
+                    key = f"feed-guard:{t['id']}:{cand}"
+                    if feed_guard_return_due(cfg, state, t, cand):
+                        actions.append({"type": "fix_feed", "task_id": t["id"], "key": key, "candidate": cand,
+                                        "base": prod_version, "entries": fg["entries"],
+                                        "why": f"{head_fg} — возврат исполнителю"})
+                    else:
+                        owner_wait[t["id"]] = "probes"
+                        bkey = f"feed-guard-blocked:{t['id']}:{cand}"
+                        why = "возврат уже был" if key in state.data["returns"] else "возвратов не осталось"
+                        violations.append(f"{head_fg}; {why} — нужен владелец")
+                        if bkey not in state.data["returns"]:
+                            actions.append({"type": "probe_blocked", "task_id": t["id"], "key": bkey, "candidate": cand,
+                                            "why": "кандидат снова теряет опубликованные записи ленты",
+                                            "blocker": clip(f"Конвейер: кандидат {cand} теряет опубликованные записи ленты "
+                                                            f"{cfg.news['feed_path']} ({fg['entries']}); {why}. Решить: "
+                                                            f"{feed_guard_recipe(cfg, prod_version, fg)} — или снять карточку.", 500)})
+                    continue
         pending = [k for k in req if k not in have]
         running = [r for r in running_probes if r.get("task_id") == t["id"] and r.get("candidate") == cand]
         attempted = state.data["probes"].get(f"{t['id']}:{cand}", [])
@@ -4517,7 +4843,7 @@ def brief_executor(cfg: Config, t: dict, actor: str, base: dict | None = None) -
 {card_block(t, kind_field(cfg))}
 
 ## Основа
-{base_line(base)} Начинай от неё: ветка, сборка или образ поверх рабочей версии. Начал от другой точки — запиши причину в lean_note. Версию, от которой начал, запиши в поле base карточки.
+{base_line(base)} Начинай от неё: ветка, сборка или образ поверх рабочей версии. Начал от другой точки — запиши причину в lean_note. Версию, от которой начал, запиши в поле base карточки.{feed_guard_line(cfg)}
 
 {strategy_rework_section(t)}## Время
 Лимит запуска {cfg.limits['max_minutes']} мин. Если {cfg.limits['stall_minutes']} мин нет ни записи на доску, ни вывода, запуск снимается. Записывай промежуточный итог в поле timing карточки при долгих шагах.
@@ -4774,7 +5100,7 @@ def brief_release(cfg: Config, t: dict, candidate: str, actor: str, base: dict |
 {card_block(t)}
 
 ## Основа
-{base_line(base)}{news_limit}
+{base_line(base)}{news_limit}{feed_guard_line(cfg)}
 
 ## Окно выпуска
 {window}
@@ -4833,7 +5159,7 @@ def brief_release_batch(cfg: Config, cards: list, probes: dict, actor: str, base
 {chr(10).join(rows)}{news_limit}
 
 ## Основа
-{base_line(base)}{" Версия V обязана содержать все записи новостей выпускаемых карточек." if news_on(cfg) and cfg.news["mode"] == "in_release" else ""}
+{base_line(base)}{" Версия V обязана содержать все записи новостей выпускаемых карточек." if news_on(cfg) and cfg.news["mode"] == "in_release" else ""}{feed_guard_line(cfg)}
 
 ## Окно выпуска
 {window}
@@ -6858,7 +7184,7 @@ def planner_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
 
 # ───────────────────────────── actions ───────────────────────────────
 
-STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate", "release_exhausted", "fix_precheck",
+STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate", "release_exhausted", "fix_precheck", "fix_feed",
                   "rebuild_alone", "fix_news", "news_catchup", "close_kind", "strategy_hold"}
 RELEASE_FIELDS = ("released_at", "release_evidence", "release_receipt", "release_not_before", "release_candidate", "released_candidate",
                   "rollback_check", "release_skip", *RELEASE_OUTCOME_FIELDS, *BASE_ADVANCE_FIELDS)
@@ -6999,10 +7325,12 @@ def apply_base_advance(cfg: Config, state: State, board: Any, data: dict, a: Ass
     return base
 
 
-def release_base_check(cfg: Config, state: State, board: Any, t: dict, cand: str, rel: dict, base: dict) -> str:
-    """lean's own check before a release: the candidate lacks a pending base advance (git) — returned for a rebuild on
-    the base like exit 76 (base_rebuild_return), never shipped as the new base. Returns the effect text."""
-    missing = missing_advances(cfg, cand, base)
+def release_base_check(cfg: Config, state: State, board: Any, t: dict, cand: str, rel: dict, base: dict,
+                       cause: str = "") -> str:
+    """lean's own check before a release: the candidate lacks a pending base advance (git) or (``cause``) feed entries
+    production published after it branched — returned for a rebuild on the base like exit 76 (base_rebuild_return),
+    never shipped as the new base. Returns the effect text."""
+    missing = [] if cause else missing_advances(cfg, cand, base)
 
     def put(fields: dict) -> None:
         rec = board.write("task", t["id"], fields, t.get("version"))
@@ -7017,10 +7345,44 @@ def release_base_check(cfg: Config, state: State, board: Any, t: dict, cand: str
         except LeanError as error:
             state.event("error", what=what, task_id=t["id"], error=str(error))
             return f" · удержание не записано ({clip(error, 80)})"
-    state.event("release_base_check", task_id=t["id"], candidate=cand, missing=[p["candidate"] for p in missing])
-    return base_rebuild_return(cfg, state, t, cand, base, rel, put, hold, True,
-                               "проверка конвейера перед выпуском (git): нет " + ", ".join(
-                                   f"{p['candidate']} ({p['task_id']})" for p in missing))
+    state.event("release_base_check", task_id=t["id"], candidate=cand, missing=[p["candidate"] for p in missing],
+                **({"cause": cause} if cause else {}))
+    return base_rebuild_return(cfg, state, t, cand, base, rel, put, hold, True, cause or (
+        "проверка конвейера перед выпуском (git): нет " + ", ".join(f"{p['candidate']} ({p['task_id']})" for p in missing)))
+
+
+def release_feed_check(cfg: Config, state: State, board: Any, tasks: list, t: dict, cand: str, base: dict,
+                       rel: dict | None = None) -> str:
+    """lean's own check right before a release (news.feed_path set): the candidate's feed must keep every entry the
+    production base published (feed_guard). "" = may ship. A dropped or rewritten entry sends the card back to work
+    once per card and candidate (the ready check's key, counted as a return), or holds it for the owner; an entry
+    published after the candidate branched (stale) is a rebuild on the base (release_base_check, per base budget).
+    The effect text is returned."""
+    bver = str((base or {}).get("version") or "")
+    res = feed_guard(cfg, state, tasks, t, cand, bver, "release")
+    if not res.get("entries"):
+        if not res.get("stale"):
+            return ""
+        lost = ", ".join(res["stale"][:FEED_GUARD_SHOW])
+        return f"не выпущено: в ленте {cfg.news['feed_path']} кандидата {cand} нет записей, опубликованных после его основы ({lost}); " + \
+            release_base_check(cfg, state, board, t, cand, rel if rel is not None else {}, base,
+                               f"лента {cfg.news['feed_path']}: кандидат {cand} собран до публикации {lost}")
+    key = f"feed-guard:{t['id']}:{cand}"
+    lost = f"кандидат {cand} теряет опубликованные записи ленты {cfg.news['feed_path']} ({res['entries']})"
+    if feed_guard_return_due(cfg, state, t, cand):
+        board.write("task", t["id"], {"status": "open", **stale_release_fields(t), "lean_note": clip(
+            f"Конвейер: перед выпуском — {lost}. Не выпускаю.", 320),
+            "next": clip(f"Пересобери: {feed_guard_recipe(cfg, bver, res)}; верни карточку в ready.", 320)}, t["version"])
+        count_return(cfg, state, t, {"retries": 0, "at": iso(), "returned": "feed-guard"})
+        state.data["returns"][key] = iso()
+        return f"не выпущено: {lost}; возврат исполнителю"
+    why = "возврат уже был" if key in state.data["returns"] else "возвратов не осталось"
+    board.write("task", t["id"], {"status": "hold", "blocker_owner": "владелец", "due": iso(now() + timedelta(days=1)),
+                                  "hold_resolution": "mixed", "blocker": clip(f"Конвейер: перед выпуском — {lost}; {why}.", 500),
+                                  "next": clip(f"Решить: {feed_guard_recipe(cfg, bver, res)} — или снять карточку.", 320)},
+                t["version"])
+    state.data["returns"][f"feed-guard-blocked:{t['id']}:{cand}"] = iso()
+    return f"не выпущено: {lost}; {why} — удержание у владельца"
 
 
 def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) -> list[str]:
@@ -7041,7 +7403,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
             continue
         enforce = cfg.enforced({"dispatch": "dispatch", "redispatch": "dispatch", "probe": "probe", "return": "return",
                                 "gate": "gate", "park": "park", "unpark": "park", "news": "news", "kill": "dispatch", "cancel": "probe",
-                                "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "fix_candidate": "return", "release_exhausted": "release", "fix_precheck": "return", "plan": "plan",
+                                "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "fix_candidate": "return", "release_exhausted": "release", "fix_precheck": "return", "fix_feed": "return", "plan": "plan",
                                 "release": "release", "adopt_release": "release", "decide": "decide",
                                 "fix_news": "news", "news_catchup": "news", "news_link": "news", "close_kind": "close",
                                 "strategize": "strategy", "strategy_hold": "strategy", "base_advance": "release",
@@ -7135,6 +7497,14 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                     f"({cfg.release['precheck_cmd']}) на этой версии, приложи квитанцию в evidence и запиши precheck_candidate "
                     "равным candidate; отказ — измени работу или hold с причиной контроллера. Затем верни карточку в ready.", 320),
                     **stale_release_fields(t)}, t["version"])
+                state.data["returns"][act["key"]] = iso()
+            elif kind == "fix_feed" and t:
+                board.write("task", tid, {"status": "open", **stale_release_fields(t), "lean_note": clip(
+                    f"Конвейер: кандидат {act['candidate']} теряет опубликованные записи ленты {cfg.news['feed_path']} "
+                    f"({act['entries']}). Пробы и выпуск не запускаю.", 320),
+                    "next": clip(f"Пересобери: {feed_guard_recipe(cfg, act.get('base') or '', {'entries': act['entries']})}; "
+                                 "верни карточку в ready.", 320)}, t["version"])
+                count_return(cfg, state, t, {"retries": 0, "at": iso(), "returned": "feed-guard"})
                 state.data["returns"][act["key"]] = iso()
             elif kind == "rebuild_alone" and t:
                 # A combined version no mate shares any more carries a mate's unverified change: rebuild only this card's
@@ -7253,6 +7623,15 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                     done.append("сделано · " + label + " → поезд не запущен: " + "; ".join(notes))
                     state.save()
                     continue
+                if cfg.news.get("feed_path"):  # a version that drops a published feed entry never ships: the train waits
+                    notes = [f"{c['task_id']}: {x}" for c in cards
+                             for x in [release_feed_check(cfg, state, board, data.get("tasks", []), by_id[c["task_id"]], c["candidate"], base,
+                                                state.data["releases"].setdefault(c["key"], {}))] if x]
+                    if notes:
+                        touched.update(c["task_id"] for c in cards)
+                        done.append("сделано · " + label + " → поезд не запущен: " + "; ".join(notes))
+                        state.save()
+                        continue
                 rels = [state.data["releases"].setdefault(c["key"], {}) for c in cards]
                 try:
                     if len(cards) != len(act["cards"]):
@@ -7284,6 +7663,12 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 if missing_advances(cfg, cand, base):  # like a candidate without the base: an executor rebuilds, never shipped
                     touched.add(tid)
                     done.append("сделано · " + label + " → " + release_base_check(cfg, state, board, t, cand, rel, base))
+                    state.save()
+                    continue
+                feed_note = release_feed_check(cfg, state, board, data.get("tasks", []), t, cand, base, rel) if cfg.news.get("feed_path") else ""
+                if feed_note:
+                    touched.add(tid)
+                    done.append("сделано · " + label + " → " + feed_note)
                     state.save()
                     continue
                 try:
@@ -7581,6 +7966,7 @@ def standing_lines(cfg: Config, a: Assessment, state: State | None = None) -> li
                    f"на доработку {m.get('strategy_reworked_24h', 0)}")
     if news_line(cfg, a):
         out.append(news_line(cfg, a))
+    out.extend(feed_guard_status(state))
     if state is not None and isinstance(state.data.get("base"), dict) and state.data["base"]:
         out.append(base_status(state.data["base"]))
     return out

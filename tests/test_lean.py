@@ -7347,3 +7347,364 @@ def test_no_pending_advances_leave_briefs_and_env_unchanged(tmp_path):
     assert "LEAN_REQUIRED" not in mod.brief_release_cmd(cfg, prod, "v1", base)
     assert "LEAN_REQUIRED" not in mod.precheck_env(cfg, "t", "V", base) and "LEAN_BASE=b1" in mod.precheck_env(cfg, "t", "V", base)
     assert "продвижени" not in mod.preflight_step(base, "2b", cfg=cfg)
+
+
+# ── published news guard ([news] feed_path): a candidate never drops or rewrites an entry production published ──────
+
+FEED = "[news]\nmode = \"in_release\"\nfeed_path = \"NEWS.md\"\n[release]\nmode = \"executor\""
+
+
+def _feed_repo(root, base_text, variants):
+    """A repository with NEWS.md = base_text at commit "base" and one child commit of base per variant name."""
+    def git(*args):
+        return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True).stdout.strip()
+    git("init", "-q")
+    git("config", "user.email", "t@example.test")
+    git("config", "user.name", "t")
+    (root / "NEWS.md").write_text(base_text, encoding="utf-8")
+    git("add", "NEWS.md")
+    git("commit", "-q", "-m", "base")
+    commits = {"base": git("rev-parse", "HEAD")}
+    for name, text in variants.items():
+        git("checkout", "-q", commits["base"])
+        (root / "NEWS.md").write_text(text, encoding="utf-8")
+        git("commit", "-q", "-am", name)
+        commits[name] = git("rev-parse", "HEAD")
+    git("checkout", "-q", commits["base"])
+    return commits
+
+
+BASE_FEED = "# Новости\n\n## Отходящие автоматы в смете\nТекст про автоматы.\n\n## Шины в щите\nТекст про шины.\n"
+
+
+def _feed_setup(tmp_path, **variants):
+    mod, cfg, state = _offline(tmp_path, extra_toml=FEED)
+    cfg.enforce = True
+    commits = _feed_repo(cfg.root, BASE_FEED, variants)
+    state.data["base"] = {"version": commits["base"][:7], "source": "доска"}
+    released = [{"id": "breakers", "version": 4, "status": "released", "title": "Автоматы", "candidate": commits["base"],
+                 "news_title": "Отходящие автоматы в смете", "news_path": "NEWS.md", "released_at": _at(mod, -0.1)},
+                {"id": "old", "version": 2, "status": "done", "title": "Старое", "news_title": "Запись, которой нет в ленте",
+                 "released_at": _at(mod, -30)}]
+    return mod, cfg, state, commits, released
+
+
+def _ready(cand, **kw):
+    return {"id": "export", "version": 3, "status": "ready", "title": "Экспорт", "candidate": cand, "criterion": "к",
+            "news_title": "Экспорт класса точности", **kw}
+
+
+def test_feed_guard_refuses_a_candidate_that_drops_a_published_entry_then_owner(tmp_path):
+    dropped = "# Новости\n\n## Экспорт класса точности\nНовое.\n\n## Шины в щите\nТекст про шины.\n"
+    mod, cfg, state, c, released = _feed_setup(tmp_path, dropped=dropped)
+    card = _ready(c["dropped"])
+    data = {"tasks": [*released, card], "entries": []}
+    a = mod.assess(data, cfg, state)
+    acts = [x for x in a.actions if x["task_id"] == "export"]
+    assert [x["type"] for x in acts] == ["fix_feed"], a.actions  # no probes on a version that loses a published entry
+    assert "«Отходящие автоматы в смете» (breakers)" in acts[0]["entries"]
+    assert "Запись, которой нет в ленте" not in acts[0]["entries"]  # not published at base: nothing to keep
+    board = _Writes()
+    done = mod.apply(cfg, state, board, data, a)
+    assert any(d.startswith("сделано · fix_feed export") for d in done), done
+    fields = next(f for _, k, f, _ in board.writes if k == "export")
+    assert fields["status"] == "open" and "Отходящие автоматы в смете" in fields["lean_note"]
+    assert f"влей production {c['base'][:7]} (merge) и сохрани записи ленты NEWS.md" in fields["next"]
+    assert state.data["dispatched"]["export"]["returns"] == 1  # counted against the card's return budget
+    assert any("Лента новостей: export" in x and "перед пробами" in x for x in mod.standing_lines(cfg, a, state))
+    # Back in ready on the same candidate: the owner decides, not a loop.
+    a = mod.assess(data, cfg, state)
+    acts = [x for x in a.actions if x["task_id"] == "export"]
+    assert [x["type"] for x in acts] == ["probe_blocked"] and "Отходящие автоматы в смете" in acts[0]["blocker"], acts
+    assert any(v.startswith("export: кандидат") and "нужен владелец" in v for v in a.violations), a.violations
+
+
+def test_feed_guard_passes_a_candidate_that_only_adds_entries(tmp_path):
+    added = "# Новости\n\n## Экспорт класса точности\nНовое.\n\n" + BASE_FEED.split("\n\n", 1)[1]
+    mod, cfg, state, c, released = _feed_setup(tmp_path, added=added)
+    a = mod.assess({"tasks": [*released, _ready(c["added"])], "entries": []}, cfg, state)
+    assert sorted(x["type"] for x in a.actions if x["task_id"] == "export") == ["probe", "probe"], a.actions
+    assert state.data["feed_guard"]["export"]["result"]["checked"] is True
+    assert not mod.feed_guard_status(state)
+
+
+def test_feed_guard_refuses_a_renamed_published_title(tmp_path):
+    renamed = BASE_FEED.replace("## Отходящие автоматы в смете", "## Отходящие автоматы в смете и шинах")
+    mod, cfg, state, c, released = _feed_setup(tmp_path, renamed=renamed)
+    a = mod.assess({"tasks": [*released, _ready(c["renamed"])], "entries": []}, cfg, state)
+    acts = [x for x in a.actions if x["task_id"] == "export"]
+    assert [x["type"] for x in acts] == ["fix_feed"] and "изменены строки" in acts[0]["entries"], acts
+
+
+def test_feed_guard_rechecks_before_the_release(tmp_path):
+    dropped = BASE_FEED.replace("## Отходящие автоматы в смете\nТекст про автоматы.\n\n", "")
+    mod, cfg, state, c, released = _feed_setup(tmp_path, dropped=dropped)
+    card = _ready(c["dropped"])
+    board = _Writes()
+    note = mod.release_feed_check(cfg, state, board, [*released, card], card, c["dropped"], state.data["base"])
+    assert "не выпущено" in note and "возврат исполнителю" in note
+    assert board.writes[-1][2]["status"] == "open"
+    note = mod.release_feed_check(cfg, state, board, [*released, card], card, c["dropped"], state.data["base"])
+    assert "удержание у владельца" in note and board.writes[-1][2]["status"] == "hold"
+    assert any("перед выпуском" in x for x in mod.feed_guard_status(state))
+
+
+def test_feed_guard_off_without_feed_path_and_unchecked_for_non_git_versions(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[release]\nmode = "executor"')
+    released = [{"id": "b", "version": 1, "status": "released", "news_title": "Отходящие автоматы"}]
+    a = mod.assess({"tasks": [*released, _ready("v2")], "entries": []}, cfg, state)
+    assert sorted(x["type"] for x in a.actions if x["task_id"] == "export") == ["probe", "probe"]
+    assert "feed_guard" not in state.data and "Лента новостей" not in mod.brief_executor(cfg, _ready("v2"), "e")
+    mod, cfg, state = _offline(tmp_path / "img", extra_toml=FEED)
+    state.data["base"] = {"version": "img:1"}
+    a = mod.assess({"tasks": [*released, _ready("img:2")], "entries": []}, cfg, state)
+    assert sorted(x["type"] for x in a.actions if x["task_id"] == "export") == ["probe", "probe"]
+    rec = state.data["feed_guard"]["export"]["result"]
+    assert rec["checked"] is False and "не git-коммит" in rec["why"]  # recorded why it was not checked
+
+
+def test_feed_guard_brief_lines(tmp_path):
+    mod, cfg, _ = _offline(tmp_path, extra_toml=FEED + "\nbatch = 2")
+    card = _ready("v1")
+    line = "никогда не удаляй и не переписывай опубликованные записи"
+    assert line in mod.brief_executor(cfg, card, "e") and "оставив обе стороны" in mod.brief_executor(cfg, card, "e")
+    assert line in mod.brief_release(cfg, card, "v1", "r", {"version": "b1"})
+    assert line in mod.brief_release_batch(cfg, [(card, "v1"), (dict(card, id="b2"), "v2")], {}, "r", {"version": "b1"})
+
+
+def test_feed_guard_release_action_never_ships_a_version_without_a_published_entry(tmp_path):
+    dropped = BASE_FEED.replace("## Отходящие автоматы в смете\nТекст про автоматы.\n\n", "")
+    mod, cfg, state, c, released = _feed_setup(tmp_path, dropped=dropped)
+    card = _ready(c["dropped"])
+    data = {"tasks": [*released, card], "entries": _probe_audits("export", c["dropped"])}
+    a = mod.assess(data, cfg, state)
+    act = {"type": "release", "task_id": "export", "candidate": c["dropped"], "key": f"export:{c['dropped']}", "why": "тест"}
+    a = dataclasses.replace(a, actions=[act])
+    board = _Writes()
+    done = mod.apply(cfg, state, board, data, a)
+    assert any("не выпущено" in d and "Отходящие автоматы в смете" in d for d in done), done
+    assert not any(r.get("role") == "release" for r in state.data["runs"].values())
+    assert board.writes[-1][2]["status"] == "open"
+
+
+def test_feed_guard_appended_entry_passes_and_unchecked_verdict_is_rechecked(tmp_path):
+    appended = BASE_FEED + "\n## Экспорт класса точности\nНовое.\n"
+    mod, cfg, state, c, released = _feed_setup(tmp_path, appended=appended)
+    a = mod.assess({"tasks": [*released, _ready(c["appended"])], "entries": []}, cfg, state)
+    assert sorted(x["type"] for x in a.actions if x["task_id"] == "export") == ["probe", "probe"], a.actions
+    # A commit git does not know yet (not fetched) is unchecked now, but checked again next time, never cached as a pass.
+    ghost = "f" * 40
+    card = _ready(ghost)
+    res = mod.feed_guard(cfg, state, [*released, card], card, ghost, c["base"][:7], "probe")
+    assert res["checked"] is False and "git не знает" in res["why"] and not res["final"]
+    calls = []
+    real = mod.feed_guard_check
+    mod.feed_guard_check = lambda *args: calls.append(1) or real(*args)
+    try:
+        mod.feed_guard(cfg, state, [*released, card], card, ghost, c["base"][:7], "release")
+    finally:
+        mod.feed_guard_check = real
+    assert calls == [1]
+
+
+def test_feed_guard_release_check_uses_the_fresh_base(tmp_path):
+    # The ready check reads the previous tick's base (assess runs before resolve_base); the check before the release
+    # is the authoritative one: production publishes an entry between the two, the candidate built before lacks it.
+    mod, cfg, state = _offline(tmp_path, extra_toml=FEED)
+    cfg.enforce = True
+    old_feed = "# Новости\n\n## Шины в щите\nТекст.\n"
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(cfg.root), *args], check=True, capture_output=True, text=True).stdout.strip()
+    git("init", "-q"); git("config", "user.email", "t@example.test"); git("config", "user.name", "t")
+    (cfg.root / "NEWS.md").write_text(old_feed, encoding="utf-8")
+    git("add", "NEWS.md"); git("commit", "-q", "-m", "c0")
+    c0 = git("rev-parse", "HEAD")
+    (cfg.root / "NEWS.md").write_text(old_feed + "\n## Отходящие автоматы в смете\nТекст.\n", encoding="utf-8")
+    git("commit", "-q", "-am", "published")
+    pub = git("rev-parse", "HEAD")
+    git("checkout", "-q", c0)
+    (cfg.root / "NEWS.md").write_text("# Новости\n\n## Экспорт класса точности\nНовое.\n\n## Шины в щите\nТекст.\n", encoding="utf-8")
+    git("commit", "-q", "-am", "cand")
+    cand = git("rev-parse", "HEAD")
+    released = [{"id": "breakers", "version": 4, "status": "released", "candidate": pub,
+                 "news_title": "Отходящие автоматы в смете", "released_at": _at(mod, -0.1)}]
+    card = _ready(cand)
+    data = {"tasks": [*released, card], "entries": _probe_audits("export", cand)}
+    state.data["base"] = {"version": c0}
+    a = mod.assess(data, cfg, state)
+    assert "release" in [x["type"] for x in a.actions if x["task_id"] == "export"], a.actions  # stale base: passes
+    state.data["base"] = {"version": pub}  # resolve_base moved production before apply
+    board = _Writes()
+    done = mod.apply(cfg, state, board, data, a)
+    assert any("не выпущено" in d and "Отходящие автоматы в смете" in d for d in done), done
+    assert not any(r.get("role") == "release" for r in state.data["runs"].values())
+    assert board.writes[-1][2]["status"] == "open"
+
+
+def _git(root, *args):
+    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_feed_guard_stale_candidate_is_a_rebuild_not_a_drop(tmp_path):
+    # Production B publishes «Отходящие автоматы»; the candidate branched from B's parent and only adds its own entry.
+    mod, cfg, state = _offline(tmp_path, extra_toml=FEED)
+    cfg.enforce = True
+    root = cfg.root
+    _git(root, "init", "-q"); _git(root, "config", "user.email", "t@example.test"); _git(root, "config", "user.name", "t")
+    (root / "NEWS.md").write_text("# Новости\n\n## Шины в щите\nТекст.\n", encoding="utf-8")
+    _git(root, "add", "NEWS.md"); _git(root, "commit", "-q", "-m", "c0")
+    c0 = _git(root, "rev-parse", "HEAD")
+    (root / "NEWS.md").write_text("# Новости\n\n## Отходящие автоматы в смете\nТекст.\n\n## Шины в щите\nТекст.\n", encoding="utf-8")
+    _git(root, "commit", "-q", "-am", "B")
+    b = _git(root, "rev-parse", "HEAD")
+    _git(root, "checkout", "-q", c0)
+    (root / "NEWS.md").write_text("# Новости\n\n## Экспорт класса точности\nНовое.\n\n## Шины в щите\nТекст.\n", encoding="utf-8")
+    _git(root, "commit", "-q", "-am", "cand")
+    cand = _git(root, "rev-parse", "HEAD")
+    released = [{"id": "breakers", "version": 4, "status": "released", "candidate": b,
+                 "news_title": "Отходящие автоматы в смете", "released_at": _at(mod, -0.1)}]
+    card = _ready(cand)
+    res = mod.feed_guard_check(cfg, released, cand, b, card)
+    assert res["missing"] == [] and res["stale"] == ["«Отходящие автоматы в смете» (breakers)"], res
+    state.data["base"] = {"version": b}
+    data = {"tasks": [*released, card], "entries": []}
+    a = mod.assess(data, cfg, state)
+    assert sorted(x["type"] for x in a.actions if x["task_id"] == "export") == ["probe", "probe"], a.actions
+    assert not mod.feed_guard_status(state)
+    # Before the release: a rebuild on the base, counted per base (note_rebase), never against the return budget.
+    board = _Writes()
+    note = mod.release_feed_check(cfg, state, board, data["tasks"], card, cand, state.data["base"], {})
+    assert "не выпущено" in note and "Отходящие автоматы в смете" in note and "возврат исполнителю" in note, note
+    assert board.writes[-1][2]["status"] == "open"
+    assert state.data["rebased"]["export"]["n"] == 1
+    assert "export" not in state.data.get("dispatched", {}) or not state.data["dispatched"]["export"].get("returns")
+    assert f"feed-guard:export:{cand}" not in state.data["returns"]
+
+
+def test_feed_guard_correction_card_may_rewrite_the_entry_it_corrects(tmp_path):
+    fixed = BASE_FEED.replace("## Отходящие автоматы в смете", "## Отходящие автоматы в смете (исправлено)")
+    both = fixed.replace("## Шины в щите\nТекст про шины.\n", "")
+    mod, cfg, state, c, released = _feed_setup(tmp_path, fixed=fixed, both=both)
+    released.append({"id": "busbar", "version": 1, "status": "released", "news_title": "Шины в щите", "released_at": _at(mod, -1)})
+    fix = _ready(c["fixed"], id="fix", news_for="breakers", news_title="")
+    res = mod.feed_guard_check(cfg, released, c["fixed"], c["base"], fix)
+    assert res["checked"] and not (res["missing"] or res["changed"] or res["stale"]), res
+    # The correction card still may not drop another card's entry.
+    res = mod.feed_guard_check(cfg, released, c["both"], c["base"], dict(fix, candidate=c["both"]))
+    assert res["missing"] == ["«Шины в щите» (busbar)"] and not res["changed"], res
+    # Without news_for the same rewrite is refused.
+    res = mod.feed_guard_check(cfg, released, c["fixed"], c["base"], _ready(c["fixed"]))
+    assert res["changed"], res
+
+
+def test_feed_guard_reflowed_entry_passes_and_escaped_titles_are_found(tmp_path):
+    rewrapped = BASE_FEED.replace("## Отходящие автоматы в смете", "## Отходящие автоматы\n  в смете")
+    mod, cfg, state, c, released = _feed_setup(tmp_path, rewrapped=rewrapped)
+    res = mod.feed_guard_check(cfg, released, c["rewrapped"], c["base"], _ready(c["rewrapped"]))
+    assert res["checked"] and not (res["missing"] or res["changed"]), res
+    # A JSON feed written with ensure_ascii: the title is \\uXXXX-escaped there and still guarded.
+    mod, cfg, state = _offline(tmp_path / "json", extra_toml=FEED.replace("NEWS.md", "news.json"))
+    root = cfg.root
+    _git(root, "init", "-q"); _git(root, "config", "user.email", "t@example.test"); _git(root, "config", "user.name", "t")
+    entries = [{"title": "Отходящие автоматы \"в смете\""}, {"title": "Шины"}]
+    (root / "news.json").write_text(json.dumps(entries, indent=1), encoding="utf-8")
+    _git(root, "add", "news.json"); _git(root, "commit", "-q", "-m", "base")
+    base = _git(root, "rev-parse", "HEAD")
+    (root / "news.json").write_text(json.dumps(entries[1:], indent=1), encoding="utf-8")
+    _git(root, "commit", "-q", "-am", "drop")
+    cand = _git(root, "rev-parse", "HEAD")
+    rel = [{"id": "breakers", "status": "released", "news_title": "Отходящие автоматы \"в смете\""}]
+    res = mod.feed_guard_check(cfg, rel, cand, base, _ready(cand))
+    assert res["missing"] == ['«Отходящие автоматы "в смете"» (breakers)'], res
+    # No released card's id found in the base feed: checked, and recorded why nothing was compared.
+    res = mod.feed_guard_check(cfg, [{"id": "x", "status": "released", "news_title": "Нигде не встречается"}], cand, base)
+    assert res["checked"] and "ни одной записи выпущенных карточек" in res["why"], res
+
+
+def test_feed_guard_refuses_a_lost_entry_body_kept_verbatim(tmp_path):
+    gutted = BASE_FEED.replace("Текст про автоматы.\n", "")
+    mod, cfg, state, c, released = _feed_setup(tmp_path, gutted=gutted)
+    released[0]["news_text"] = "Текст про автоматы."
+    res = mod.feed_guard_check(cfg, released, c["gutted"], c["base"], _ready(c["gutted"]))
+    assert res["missing"] == ["«Текст про автоматы.» (breakers)"], res
+
+
+def test_feed_guard_merge_that_drops_the_published_entry_is_refused(tmp_path):
+    # Электросмета 29.11: the candidate branched before the release, merged production and lost its entry in the merge.
+    mod, cfg, state = _offline(tmp_path, extra_toml=FEED)
+    cfg.enforce = True
+    root = cfg.root
+    _git(root, "init", "-q"); _git(root, "config", "user.email", "t@example.test"); _git(root, "config", "user.name", "t")
+    _git(root, "checkout", "-q", "-b", "main")
+    (root / "NEWS.md").write_text("# Новости\n\n## Шины в щите\nТекст.\n", encoding="utf-8")
+    _git(root, "add", "NEWS.md"); _git(root, "commit", "-q", "-m", "c0")
+    c0 = _git(root, "rev-parse", "HEAD")
+    (root / "NEWS.md").write_text("# Новости\n\n## Отходящие автоматы в смете\nТекст.\n\n## Шины в щите\nТекст.\n", encoding="utf-8")
+    _git(root, "commit", "-q", "-am", "B")
+    b = _git(root, "rev-parse", "HEAD")
+    _git(root, "checkout", "-q", "-b", "card", c0)
+    (root / "NEWS.md").write_text("# Новости\n\n## Экспорт класса точности\nНовое.\n\n## Шины в щите\nТекст.\n", encoding="utf-8")
+    _git(root, "commit", "-q", "-am", "card")
+    subprocess.run(["git", "-C", str(root), "merge", "-q", "--no-edit", b], capture_output=True)  # conflict in NEWS.md
+    (root / "NEWS.md").write_text("# Новости\n\n## Экспорт класса точности\nНовое.\n\n## Шины в щите\nТекст.\n", encoding="utf-8")
+    _git(root, "add", "NEWS.md"); _git(root, "commit", "-q", "--no-edit")
+    cand = _git(root, "rev-parse", "HEAD")
+    assert mod.git_descends(root, b, cand) is True
+    released = [{"id": "breakers", "version": 4, "status": "released", "candidate": b,
+                 "news_title": "Отходящие автоматы в смете", "released_at": _at(mod, -0.1)}]
+    state.data["base"] = {"version": b}
+    card = _ready(cand)
+    a = mod.assess({"tasks": [*released, card], "entries": []}, cfg, state)
+    acts = [x for x in a.actions if x["task_id"] == "export"]
+    assert [x["type"] for x in acts] == ["fix_feed"], a.actions
+    assert "удалены: «Отходящие автоматы в смете» (breakers)" in acts[0]["entries"]
+    assert not state.data["feed_guard"]["export"]["result"]["stale"]
+
+
+def test_feed_guard_stale_release_has_a_status_line_and_reencoded_feed_passes(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml=FEED.replace("NEWS.md", "news.json"))
+    root = cfg.root
+    _git(root, "init", "-q"); _git(root, "config", "user.email", "t@example.test"); _git(root, "config", "user.name", "t")
+    entries = [{"title": "Отходящие автоматы"}, {"title": "Шины"}]
+    (root / "news.json").write_text(json.dumps(entries), encoding="utf-8")  # ensure_ascii: \uXXXX
+    _git(root, "add", "news.json"); _git(root, "commit", "-q", "-m", "base")
+    base = _git(root, "rev-parse", "HEAD")
+    (root / "news.json").write_text(json.dumps(entries, ensure_ascii=False, indent=1), encoding="utf-8")
+    _git(root, "commit", "-q", "-am", "plain")
+    cand = _git(root, "rev-parse", "HEAD")
+    rel = [{"id": "breakers", "status": "released", "news_title": "Отходящие автоматы"}]
+    res = mod.feed_guard_check(cfg, rel, cand, base, _ready(cand))
+    assert res["checked"] and not (res["missing"] or res["changed"] or res["stale"]), res
+    # A one-line JSON feed: adding an entry rewrites the only line, yet only adds — it passes.
+    _git(root, "checkout", "-q", base)
+    (root / "news.json").write_text(json.dumps([{"title": "Экспорт"}, *entries]), encoding="utf-8")
+    _git(root, "commit", "-q", "-am", "add")
+    added = _git(root, "rev-parse", "HEAD")
+    res = mod.feed_guard_check(cfg, rel, added, base, _ready(added))
+    assert res["checked"] and not (res["missing"] or res["changed"] or res["stale"]), res
+    _git(root, "checkout", "-q", base)
+    (root / "news.json").write_text(json.dumps([{"title": "Отходящие автоматы и шины"}, entries[1]]), encoding="utf-8")
+    _git(root, "commit", "-q", "-am", "rename")
+    renamed = _git(root, "rev-parse", "HEAD")
+    res = mod.feed_guard_check(cfg, rel, renamed, base, _ready(renamed))
+    assert res["changed"] and not res["missing"], res  # the title field changed, though the old title is its prefix
+    # A stale candidate refused before the release shows on lean-status.
+    stale = _ready(cand)
+    state.data["feed_guard"] = {"export": {"candidate": cand, "base": base, "stage": "release", "refused_at": mod.iso(),
+                                           "result": {"stale": ["«Отходящие автоматы» (breakers)"], "missing": [], "changed": []}}}
+    assert any("собран до публикации" in x and "export" in x for x in mod.feed_guard_status(state))
+
+
+def test_feed_guard_merge_base_failure_is_unchecked_not_a_drop(tmp_path):
+    dropped = BASE_FEED.replace("## Отходящие автоматы в смете\nТекст про автоматы.\n\n", "")
+    mod, cfg, state, c, released = _feed_setup(tmp_path, dropped=dropped)
+    real = mod.git_merge_base
+    mod.git_merge_base = lambda *a: ("", "git merge-base не ответил: timeout")
+    try:
+        res = mod.feed_guard(cfg, state, released, _ready(c["dropped"]), c["dropped"], c["base"], "probe")
+    finally:
+        mod.git_merge_base = real
+    assert res["checked"] is False and "merge-base" in res["why"] and not res["final"] and not res.get("entries"), res
+    res = mod.feed_guard(cfg, state, released, _ready(c["dropped"]), c["dropped"], c["base"], "probe")
+    assert res["missing"], res  # checked again once git answers
