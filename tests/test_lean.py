@@ -5860,6 +5860,212 @@ def test_slot_queue_is_fifo(tmp_path):
     assert order.read_text().split() == ["b", "c", "d"]
 
 
+def _wenv(env, run_id: str) -> dict:
+    """A worker's environment as spawn() gives it: the run id (its role prefix is the queue class) and the role."""
+    role = "release" if run_id.startswith("release-") else "-".join(run_id.split("-")[:2]) if run_id.startswith("probe-") else "executor"
+    return {**env, "LEAN_RUN_ID": run_id, "LEAN_ROLE": role}
+
+
+def _q(ticket, cls, minutes_ago=0.0):
+    mod = _load_module()
+    return {"ticket": ticket, "class": cls, "since": mod.iso(mod.now() - mod.timedelta(minutes=minutes_ago))}
+
+
+def test_slot_class_from_run_id_and_override():
+    mod = _load_module()
+    assert mod.slot_class("release-c1-20261129-063800-4") == "release"
+    assert mod.slot_class("release-c1-20261129-063800-4", "release") == "release"  # a train's run id is the same shape
+    assert mod.slot_class("probe-ui-c1-20261129-063800-5", "probe-ui") == "probe"
+    assert mod.slot_class("executor-c1-20261129-063800-6", "executor") == "other"
+    assert mod.slot_class("news-c1-20261129-063800-7") == "other" and mod.slot_class() == "other"
+    assert mod.slot_class("", "release") == "release"  # no run id: the role decides
+    assert mod.slot_class("probe-ui-c1-1", "probe-ui", "release") == "release"  # --class wins
+    with pytest.raises(mod.LeanError):
+        mod.slot_class("", "", "vip")
+
+
+def test_slot_admission_priority_reserve_aging_and_capacity():
+    mod = _load_module()
+    at = mod.now()
+    adm = lambda q, h, cap, res, mine: mod.slot_admitted(q, h, cap, res, mine, at)
+    probes = [_q(1, "probe"), _q(2, "probe"), _q(3, "other")]
+    rel = _q(9, "release")
+    # A release asking last overtakes the earlier probe and executor waiters; the holder keeps its place.
+    holders = [{"slot": 0, "class": "other"}]
+    assert adm(probes + [rel], holders, 2, 0, 9) == (True, 0)
+    assert adm(probes + [rel], holders, 2, 0, 1) == (False, 1)
+    assert adm(probes + [rel], [{"slot": 0}, {"slot": 1}], 2, 0, 9) == (False, 0)  # full: nobody is displaced
+    # FIFO within a class; probe before other.
+    assert [x["ticket"] for x in mod.slot_order([_q(5, "other"), _q(4, "probe"), _q(2, "probe"), _q(1, "other")], at)] == [2, 4, 1, 5]
+    # reserve_release = 1: probes cannot take the last place; a release can; a release already holding uses the reserve.
+    assert adm(probes, [], 2, 1, 1) == (True, 0) and adm(probes, [], 2, 1, 2) == (False, 1)
+    assert adm(probes, [{"slot": 0, "class": "probe"}], 2, 1, 1) == (False, 0)
+    assert adm(probes + [rel], [{"slot": 0, "class": "probe"}], 2, 1, 9) == (True, 0)
+    assert adm(probes, [{"slot": 0, "class": "release"}], 2, 1, 1) == (True, 0)
+    # Aging: an executor waiting > 30 min goes before a fresh probe, > 60 min before a fresh release — but never into
+    # the reserve.
+    old = _q(1, "other", minutes_ago=31)
+    assert [x["ticket"] for x in mod.slot_order([_q(0, "probe", 1), old, _q(2, "probe")], at)] == [0, 1, 2]
+    assert [x["ticket"] for x in mod.slot_order([_q(2, "probe"), old], at)] == [1, 2]
+    older = _q(1, "other", minutes_ago=61)
+    assert adm([older, _q(2, "release")], [], 1, 0, 1) == (True, 0)
+    assert adm([older, _q(2, "release")], [], 2, 1, 1) == (True, 0) and adm([older], [{"slot": 0, "class": "probe"}], 2, 1, 1)[0] is False
+    # Capacity is never exceeded: on any view the admitted waiters fit into the free places.
+    import random
+    rnd = random.Random(7)
+    for _ in range(500):
+        cap = rnd.randint(1, 4)
+        res = rnd.randint(0, cap - 1)
+        hs = [{"slot": i, "class": rnd.choice(mod.SLOT_CLASSES)} for i in range(cap) if rnd.random() < 0.4]
+        q = [_q(t, rnd.choice(mod.SLOT_CLASSES), rnd.choice([0, 0, 40, 70])) for t in range(1, rnd.randint(1, 6))]
+        ok = [x for x in q if adm(q, hs, cap, res, x["ticket"])[0]]
+        assert len(ok) + len(hs) <= cap
+        kept = max(0, res - sum(1 for h in hs if h["class"] == "release"))
+        assert sum(1 for x in ok if x["class"] != "release") <= max(0, cap - len(hs) - kept)
+
+
+def test_slot_admission_is_serialized_so_two_views_never_share_one_place(tmp_path):
+    """Regression (review): deciding and taking the place happen under admit.lock and the ticket is dropped there, so
+    the next waiter's decision already sees the previous admission as a holder — no two waiters on one place."""
+    import fcntl
+    mod = _load_module()
+    at = mod.now()
+    info = lambda cls, ago=0.0: {"pid": os.getpid(), "class": cls, "since": mod.iso(at - mod.timedelta(minutes=ago))}
+
+    def ticket(d, i):
+        fh, path = mod._take_ticket(d, i)
+        return fh, path, int(path.name.split("-", 1)[0])
+
+    def leftover(d, slot):
+        fh = mod._lock_nb(d / f"slot-{slot}.lock", None)
+        fh.write(json.dumps({"slot": slot, "class": "other"}))
+        fh.flush()
+        return fh
+
+    keep = []
+    # 1. Capacity lowered to 2 with a leftover holder on slot-2: room 1, slots 0 and 1 unlocked.
+    d = tmp_path / "a"
+    d.mkdir()
+    keep.append(leftover(d, 2))
+    r = {"capacity": 2, "reserve_release": 0}
+    yfh, ypath, y = ticket(d, info("probe"))
+    rfh, rpath, rt = ticket(d, info("release"))
+    got, _, _ = mod.slot_try_admit(d, r, info("release"), rt, rfh, rpath, at)
+    assert got is not None and not rpath.exists()
+    keep.append(got[0])
+    got_y, holders, _ = mod.slot_try_admit(d, r, info("probe"), y, yfh, ypath, at)
+    assert got_y is None and len(holders) == 2 and ypath.exists()  # Y sees R as a holder, not as a waiter
+    keep.append(yfh)
+    # 2. Reserve 1 of 2 and an aging flip between two polls: only one non-release run gets in.
+    d = tmp_path / "b"
+    d.mkdir()
+    r = {"capacity": 2, "reserve_release": 1}
+    w1fh, w1path, w1 = ticket(d, info("other", 29 + 59 / 60))
+    w2fh, w2path, w2 = ticket(d, info("probe"))
+    got, _, _ = mod.slot_try_admit(d, r, info("probe"), w2, w2fh, w2path, at)
+    assert got is not None
+    keep.append(got[0])
+    later = at + mod.timedelta(seconds=2)
+    got_w1, holders, _ = mod.slot_try_admit(d, r, info("other"), w1, w1fh, w1path, later)
+    assert got_w1 is None and len(holders) == 1  # the reserved place stays free for a release
+    keep.append(w1fh)
+    # 3. A busy admit.lock means no decision this poll (never a place taken outside the lock).
+    d = tmp_path / "c"
+    d.mkdir()
+    r = {"capacity": 1, "reserve_release": 0}
+    lk = open(d / "admit.lock", "a+")
+    fcntl.flock(lk, fcntl.LOCK_EX)
+    zfh, zpath, z = ticket(d, info("release"))
+    orig = mod._lock_nb
+    mod._lock_nb = lambda path, deadline: orig(path, None) if path.name == "admit.lock" else orig(path, deadline)
+    try:
+        got, _, _ = mod.slot_try_admit(d, r, info("release"), z, zfh, zpath, at)
+    finally:
+        mod._lock_nb = orig
+    assert got is None and zpath.exists()
+    mod._unlock(lk)
+    got, _, _ = mod.slot_try_admit(d, r, info("release"), z, zfh, zpath, at)
+    assert got is not None and not zpath.exists()
+    keep.append(got[0])
+    for fh in keep:
+        mod._unlock(fh)
+
+
+def test_slot_release_overtakes_queued_probes_without_interrupting_the_holder(tmp_path):
+    root, cfg_path, env = _res_project(tmp_path, "capacity = 1")
+    order = root / "order.log"
+    write = lambda tag: [sys.executable, "-c", f"open({str(order)!r}, 'a').write('{tag}\\n')"]
+    holder = _slot(cfg_path, _wenv(env, "executor-c0-20261129-063000-1"), "vm", "--", *_gate_cmd(root, "a"))
+    procs = [holder]
+    try:
+        _until(lambda: _slot_status(cfg_path, env)["held"] == 1, what="держатель")
+        waiters = [("probe-ui-c1-20261129-063100-2", "p1", []), ("probe-api-c1-20261129-063100-3", "p2", []),
+                   ("executor-c2-20261129-063200-4", "x", ["--class", "release"]),  # explicit override
+                   ("release-c3-20261129-063800-5", "r", ["--timeout", "30"])]
+        for n, (rid, tag, extra) in enumerate(waiters, 1):
+            procs.append(_slot(cfg_path, _wenv(env, rid), "vm", *extra, "--", *write(tag)))
+            _until(lambda: len(_slot_status(cfg_path, env)["queue"]) == n, what=f"{n} в очереди")
+        st = _slot_status(cfg_path, env)
+        assert [x["class"] for x in st["queue"]] == ["release", "release", "probe", "probe"], st["queue"]
+        assert st["holders"][0]["class"] == "other" and st["reserve_release"] == 0
+        time.sleep(0.5)
+        assert holder.poll() is None and not order.exists()  # the running holder is never interrupted
+        (root / "gate-a").touch()
+        assert [p.wait(timeout=30) for p in procs] == [0] * 5
+    finally:
+        for p in procs:
+            p.kill() if p.poll() is None else None
+    assert order.read_text().split() == ["x", "r", "p1", "p2"]
+    assert (root / "run.log").read_text().split() == ["start", "a", "end", "a"]
+
+
+def test_slot_reserve_keeps_a_place_for_the_release(tmp_path):
+    root, cfg_path, env = _res_project(tmp_path, "capacity = 2\nreserve_release = 1")
+    probes = [_slot(cfg_path, _wenv(env, f"probe-ui-c{i}-20261129-063000-{i}"), "vm", "--", *_gate_cmd(root, f"p{i}"))
+              for i in (1, 2)]
+    procs = list(probes)
+    try:
+        _until(lambda: (lambda s: s["held"] == 1 and len(s["queue"]) == 1)(_slot_status(cfg_path, env)), what="1 проба держит, 1 ждёт")
+        time.sleep(0.6)
+        assert _slot_status(cfg_path, env)["held"] == 1  # the last place stays free for a release
+        rel = _slot(cfg_path, _wenv(env, "release-c9-20261129-063800-9"), "vm", "--", *_gate_cmd(root, "r"))
+        procs.append(rel)
+        st = _until(lambda: (lambda s: s if s["held"] == 2 else None)(_slot_status(cfg_path, env)), what="выпуск занял резерв")
+        assert sorted(h["class"] for h in st["holders"]) == ["probe", "release"] and len(st["queue"]) == 1
+        for tag in ("p1", "p2", "r"):
+            (root / f"gate-{tag}").touch()
+        assert [p.wait(timeout=30) for p in procs] == [0, 0, 0]
+    finally:
+        for p in procs:
+            p.kill() if p.poll() is None else None
+    live = peak = 0
+    for line in (root / "run.log").read_text().splitlines():
+        live += 1 if line.startswith("start") else -1
+        peak = max(peak, live)
+    assert peak == 2
+
+
+def test_slot_waiting_line_names_the_class_and_release_brief_asks_for_a_long_timeout(tmp_path, monkeypatch):
+    root, cfg_path, env = _res_project(tmp_path, FAKE_VM.format(cap=1, idle=10))
+    holder = _slot(cfg_path, env, "vm", "--", *_gate_cmd(root, "a"))
+    try:
+        _until(lambda: _slot_status(cfg_path, env)["held"] == 1, what="держатель")
+        p = _slot(cfg_path, _wenv(env, "probe-ui-c1-20261129-063100-2"), "vm", "--timeout", "0.02", "--", "true")
+        _out, err = p.communicate(timeout=30)
+        assert p.returncode == 124 and "класс проба" in err, err
+    finally:
+        (root / "gate-a").touch()
+        holder.wait(timeout=30)
+    monkeypatch.setenv("XDG_STATE_HOME", env["XDG_STATE_HOME"])
+    mod = _load_module()
+    cfg = mod.load_config(cfg_path)
+    card = {"id": "c1", "version": 1, "status": "ready", "title": "Карточка", "criterion": "крит", "candidate": "v1"}
+    rel = mod.brief_release(cfg, card, "v1", "a")
+    assert "--timeout 30` минут или больше" in rel and "приоритет выпуска" in rel
+    assert "приоритет выпуска" not in mod.brief_executor(cfg, card, "a")
+    assert "приоритет выпуска" not in mod.brief_probe(cfg, card, "ui", "v1", "x", "a")
+
+
 def test_slot_wait_times_out_with_124_and_says_who_holds(tmp_path):
     root, cfg_path, env = _res_project(tmp_path, "capacity = 1")
     holder = _slot(cfg_path, env, "vm", "--", *_gate_cmd(root, "a"))
@@ -6230,6 +6436,10 @@ def test_without_resources_nothing_changes(tmp_path, monkeypatch):
     ('name = "vm"\ncleanup_cmd = 1', "cleanup_cmd"),
     ('name = "vm"\nstart_cmd = 1', "start_cmd"),
     ('name = "vm"\nunknown = 1', "неизвестные ключи"),
+    ('name = "vm"\ncapacity = 2\nreserve_release = 2', "reserve_release"),
+    ('name = "vm"\nreserve_release = 1', "reserve_release"),
+    ('name = "vm"\ncapacity = 2\nreserve_release = -1', "reserve_release"),
+    ('name = "vm"\ncapacity = 2\nreserve_release = true', "reserve_release"),
     ('name = "vm"\n[[resources]]\nname = "vm"', "дважды"),
 ])
 def test_resources_config_validation(tmp_path, resource, needle):
@@ -6451,3 +6661,162 @@ def test_release_warning_scoped_to_where_the_run_left_the_card(tmp_path):
     held = dict(data["tasks"][0])
     assert shown(dict(r), data, held)
     assert not shown(dict(r), data, dict(held, status="ready", candidate="v4"))
+
+
+# --- Stale probes: cancelled when the card left the check or its version changed; never spawned on a moving card ---
+
+def _probe_proc():
+    return subprocess.Popen(["sleep", "60"], start_new_session=True)
+
+
+def _probe_run(mod, state, tmp_path, rid, tid, cand, role="probe-ui", proc=None):
+    d = tmp_path / "runs" / rid
+    d.mkdir(parents=True, exist_ok=True)
+    state.data["runs"][rid] = {"role": role, "task_id": tid, "candidate": cand, "pid": proc.pid, "status": "running",
+                               "started_at": mod.iso(), "dir": str(d), "expect": "sleep", "account": str(tmp_path),
+                               "audit_id": f"{role}-{tid}-v{cand}"}
+    return state.data["runs"][rid]
+
+
+def _stop(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    proc.wait(timeout=5)
+
+
+def _enforced_offline(tmp_path, extra=""):
+    return _offline(tmp_path, "probe_slots = 4", extra_board="enforce = true", extra_toml=extra)
+
+
+def test_stale_probe_cancelled_when_candidate_changes_and_current_probe_untouched(tmp_path):
+    mod, cfg, state = _enforced_offline(tmp_path)
+    old, cur = _probe_proc(), _probe_proc()
+    try:
+        _probe_run(mod, state, tmp_path, "probe-ui-m-old", "m", "e3775a", proc=old)
+        _probe_run(mod, state, tmp_path, "probe-api-m-cur", "m", "e0fa5f", role="probe-api", proc=cur)
+        card = {"id": "m", "version": 4, "status": "ready", "title": "Чекин", "candidate": "e0fa5f", "criterion": "крит",
+                "news_skip": "внутреннее"}
+        data = {"tasks": [card], "entries": []}
+        a = mod.assess(data, cfg, state)
+        cancels = [x for x in a.actions if x["type"] == "cancel"]
+        assert [(x["run_id"], x["why"].split(":")[0]) for x in cancels] == [("probe-ui-m-old", "версия сменилась")]
+        # the same role on the new version waits for the old one to stop (no refused spawn), the current api is not re-run
+        assert not any(x["type"] == "probe" for x in a.actions), a.actions
+        assert any("ждёт остановки устаревшей пробы" in v for v in a.violations), a.violations
+        assert not any(x["type"] == "kill" for x in a.actions)
+        done = mod.apply(cfg, state, _Writes(), data, a)
+        assert any(s.startswith("сделано · cancel m: версия сменилась") for s in done), done
+        old.wait(timeout=5)  # TERM to the process group
+        assert state.data["runs"]["probe-ui-m-old"]["cancelled"].startswith("версия сменилась")
+        assert state.data["runs"]["probe-api-m-cur"].get("kill_requested") is None and cur.poll() is None
+        events = [json.loads(x) for x in state.events.read_text(encoding="utf-8").splitlines()]
+        assert [e["why"].split(":")[0] for e in events if e.get("kind") == "cancel" and e.get("run_id") == "probe-ui-m-old"] == ["версия сменилась"]
+        # reaped: no fallback audit, the kind is not spent; the freed slot gives the new version its ui probe
+        board = _Writes()
+        mod.reap(cfg, state, board, data)
+        r = state.data["runs"]["probe-ui-m-old"]
+        assert r["status"] == "killed" and r["effect"].startswith("проба отменена") and not any(w[0] == "audit" for w in board.writes)
+        assert "m:e3775a" not in state.data["probes"]
+        a = mod.assess(data, cfg, state)
+        assert [(x["probe"], x["candidate"]) for x in a.actions if x["type"] == "probe"] == [("ui", "e0fa5f")]
+        assert not any(x["type"] == "cancel" for x in a.actions)
+    finally:
+        _stop(old); _stop(cur)
+
+
+def test_card_to_hold_cancels_its_probes_and_back_on_same_version_reprobes(tmp_path):
+    mod, cfg, state = _enforced_offline(tmp_path)
+    p = _probe_proc()
+    try:
+        _probe_run(mod, state, tmp_path, "probe-ui-h-1", "h", "v1", proc=p)
+        card = {"id": "h", "version": 7, "status": "hold", "title": "Удержана", "candidate": "v1", "criterion": "крит",
+                "blocker": "3 возврата", "blocker_owner": "владелец", "due": _at(mod, 24), "news_skip": "внутреннее"}
+        data = {"tasks": [card], "entries": []}
+        a = mod.assess(data, cfg, state)
+        assert [x["why"].split(":")[0] for x in a.actions if x["type"] == "cancel"] == ["карточка ушла из проверки"]
+        mod.apply(cfg, state, _Writes(), data, a)
+        p.wait(timeout=5)
+        mod.reap(cfg, state, _Writes(), data)
+        ready = {**card, "status": "ready", "version": 8}
+        a = mod.assess({"tasks": [ready], "entries": []}, cfg, state)
+        assert sorted(x["probe"] for x in a.actions if x["type"] == "probe") == ["api", "ui"]
+    finally:
+        _stop(p)
+
+
+def test_probe_on_current_version_of_released_card_and_missing_card_untouched(tmp_path):
+    mod, cfg, state = _enforced_offline(tmp_path)
+    p1, p2 = _probe_proc(), _probe_proc()
+    try:
+        _probe_run(mod, state, tmp_path, "probe-api-r-1", "r", "v3", role="probe-api", proc=p1)
+        _probe_run(mod, state, tmp_path, "probe-ui-gone-1", "gone", "v1", proc=p2)  # card out of the tick's view
+        data = {"tasks": [{"id": "r", "version": 2, "status": "released", "title": "Выпущена", "candidate": "v3"}], "entries": []}
+        a = mod.assess(data, cfg, state)
+        assert not any(x["type"] == "cancel" for x in a.actions), a.actions
+        assert stale_free(mod, state, data)
+    finally:
+        _stop(p1); _stop(p2)
+
+
+def stale_free(mod, state, data):
+    return mod.stale_probe_runs(state, {t["id"]: t for t in data["tasks"]}) == {}
+
+
+def test_late_fail_of_an_older_version_does_not_return_the_new_one(tmp_path):
+    mod, cfg, state = _enforced_offline(tmp_path)
+    card = {"id": "n", "version": 3, "status": "ready", "title": "Новая", "candidate": "v2", "criterion": "крит",
+            "news_skip": "внутреннее", "updated_at": _at(mod, -1)}
+    late = {"id": "probe-ui-n-vv1", "kind": "audit", "task_id": "n", "candidate": "v1", "verdict": "FAIL", "probe": "ui",
+            "updated_at": _at(mod, 0)}
+    a = mod.assess({"tasks": [card], "entries": [late]}, cfg, state)
+    assert not any(x["type"] in {"return", "probe_blocked"} for x in a.actions), a.actions
+
+
+def test_no_probe_spawn_on_the_tick_that_holds_the_card(tmp_path, monkeypatch):
+    mod, cfg, state = _enforced_offline(tmp_path)
+    spawned = []
+    monkeypatch.setattr(mod, "spawn", lambda *args, **kw: spawned.append(args[2]) or "x")
+    card = {"id": "q", "version": 5, "status": "ready", "title": "Петля", "candidate": "v9", "criterion": "крит", "news_skip": "внутреннее"}
+    data = {"tasks": [card], "entries": []}
+    a = mod.assess(data, cfg, state)
+    assert any(x["type"] == "probe" for x in a.actions)
+    hold = {"type": "probe_blocked", "task_id": "q", "key": "return-cap:q:x", "candidate": "v9", "why": "3 возврата"}
+    board = _Writes()
+    done = mod.apply(cfg, state, board, data, dataclasses.replace(a, actions=a.actions + [hold]))  # hold listed after the probes
+    assert spawned == [], spawned
+    assert [w[2]["status"] for w in board.writes if w[0] == "task"] == ["hold"]
+    assert sum(s.startswith("отложено до следующего такта · probe q") for s in done) == 2, done
+
+
+def test_observe_mode_reports_stale_probe_instead_of_killing(tmp_path):
+    mod, cfg, state = _enforced_offline(tmp_path, "[enforce]\nprobe = false")
+    p = _probe_proc()
+    try:
+        _probe_run(mod, state, tmp_path, "probe-ui-o-1", "o", "v1", proc=p)
+        data = {"tasks": [{"id": "o", "version": 2, "status": "in_progress", "title": "В работе", "candidate": "v1"}], "entries": []}
+        a = mod.assess(data, cfg, state)
+        done = mod.apply(cfg, state, _Writes(), data, a)
+        assert any(s.startswith("наблюдение · cancel o: карточка ушла из проверки") for s in done), done
+        assert p.poll() is None and not state.data["runs"]["probe-ui-o-1"].get("kill_requested")
+    finally:
+        _stop(p)
+
+
+def test_late_fail_of_an_older_version_does_not_hold_the_new_one_at_the_return_cap(tmp_path):
+    # The 06:28 incident: the card at its return cap, ready on a new version; a FAIL of the old version arrives late.
+    mod, cfg, state = _offline(tmp_path, "probe_slots = 4\nmax_returns = 1", extra_board="enforce = true")
+    card = {"id": "c", "version": 9, "status": "ready", "title": "Чекин", "candidate": "e0fa5f", "criterion": "крит",
+            "news_skip": "внутреннее", "updated_at": _at(mod, -1)}
+    mod.count_return(cfg, state, card, {"retries": 0, "at": mod.iso(), "returned": "probe-ui-c-vold"})
+    assert mod.card_returns(cfg, state, card)[0] >= 1  # capped
+    late = {"id": "probe-ui-c-ve3775a", "kind": "audit", "task_id": "c", "candidate": "e3775a", "verdict": "FAIL",
+            "probe": "ui", "updated_at": _at(mod, 0)}
+    a = mod.assess({"tasks": [card], "entries": [late]}, cfg, state)
+    assert not any(x["type"] in {"return", "probe_blocked"} for x in a.actions), a.actions
+    assert sorted(x["probe"] for x in a.actions if x["type"] == "probe") == ["api", "ui"]
+    # the same FAIL on the card's own version still hands it to the owner
+    own = {**late, "id": "probe-ui-c-ve0fa5f", "candidate": "e0fa5f"}
+    a = mod.assess({"tasks": [card], "entries": [own]}, cfg, state)
+    assert [x["type"] for x in a.actions if x["type"] in {"return", "probe_blocked"}] == ["probe_blocked"]

@@ -7,7 +7,8 @@ Turn a project's board into a lean production line. Rules live in mechanics, not
 in prose that agents re-read: the technologist watches the board, keeps work in
 progress within limits, hands one card at a time to a fresh short-lived
 executor, launches independent UI and backend probes when a card is ready,
-returns a card to work when a probe fails, blocks a release without passing
+returns a card to work when a probe fails, cancels a running probe whose card left
+the check or changed its candidate (event ``cancel``), blocks a release without passing
 probes, parks holds that name neither a human nor a date, reopens holds the
 executor placed on itself (once), collects every question to people in one
 inbox grouped by addressee with overdue escalation, raises an andon when the
@@ -33,8 +34,8 @@ criterion (accept / rewrite of the criterion / reject to deferred or done), and 
 ``strategy_release = ok`` for its candidate and news (the first block returns the card to work with the why, a
 second one is a hold to the owner); ``strategy-audit`` reviews released
 cards into the journal note ``lean-strategy`` without changing them. With ``[[resources]]`` (opt-in) heavy shared
-things (a VM, a stand) get places: agents run heavy commands through ``lean.py slot <name> -- cmd`` (FIFO wait,
-capacity places, start on demand once), and the technologist closes a resource nobody holds after
+things (a VM, a stand) get places: agents run heavy commands through ``lean.py slot <name> -- cmd`` (wait by
+class: release > probe > other, FIFO within a class, aging, optional ``reserve_release``; capacity places, start on demand once), and the technologist closes a resource nobody holds after
 ``idle_stop_minutes`` (a failed stop is retried after ``retry_stop_minutes``; ``lean.py stop`` closes idle ones at
 once); an optional ``cleanup_cmd`` removes what dead runs left behind (``LEAN_LIVE_RUNS``; workers label their
 containers ``lean.project=$LEAN_PROJECT_ID`` + ``lean.run=$LEAN_RUN_ID``; a cleanup touches only its own project's).
@@ -70,7 +71,8 @@ CLI
     lean.py doctor                      check board, codex, accounts, config
     lean.py news-backfill --since ISO   catch-up news cards for cards released since ISO without news
     lean.py strategy-audit --since ISO [--dry-run]   strategist over released cards -> journal lean-strategy (no changes)
-    lean.py slot NAME [--timeout MIN] -- CMD...   run CMD in a place of [[resources]] NAME: exit code = CMD's,
+    lean.py slot NAME [--timeout MIN] [--class release|probe|other] -- CMD...   run CMD in a place of [[resources]]
+                                        NAME (queue: release > probe > other, FIFO within a class): exit code = CMD's,
                                         124 = no place within MIN (default 60), 125 = slot's own failure
     lean.py slot NAME --status          JSON: capacity, holders, queue, up, idle seconds, last stop
 
@@ -102,7 +104,7 @@ production version (back to an executor, bounded per base), other = hold to the 
 Files: ``<project>/.claude/lean.toml``; state under
 ``$XDG_STATE_HOME/claude-booster/lean/<sha256(project)>`` (state.json,
 events.jsonl, lock, runs/<id>/{brief.md,stdout.log,last.md}, resources/<name>/{slot-<i>.lock, queue/<n>-<pid>.ticket,
-queue.lock, queue.seq, lifecycle.lock, activity, up, stop.json}); slot exports LEAN_RESOURCE, LEAN_RESOURCE_SLOT to
+queue.lock, queue.seq, admit.lock, lifecycle.lock, activity, up, stop.json}); slot exports LEAN_RESOURCE, LEAN_RESOURCE_SLOT to
 the command and runs start_cmd / check_cmd with its own environment, the technologist runs check_cmd / stop_cmd /
 cleanup_cmd with the minimal worker environment plus LEAN_RESOURCE, LEAN_PROJECT_ROOT, LEAN_PROJECT_ID (cleanup_cmd also LEAN_LIVE_RUNS:
 space-separated ids of running lean runs);
@@ -1761,7 +1763,7 @@ def _kill_shell_group(proc: subprocess.Popen) -> None:
 # ───────────────────────────── shared resources ([[resources]]) ─────
 # A resource is something heavy several agents share (a VM, a GPU, a test stand). ``lean.py slot <name> -- cmd``
 # takes one of ``capacity`` places (an fcntl.flock on resources/<name>/slot-<i>.lock in the state directory: a dead
-# holder frees its place by itself), waits its turn in FIFO order (one flocked ticket per waiter in queue/), raises
+# holder frees its place by itself), waits its turn (one flocked ticket per waiter in queue/; release > probe > other, FIFO within a class), raises
 # the resource once under resources/<name>/lifecycle.lock (check_cmd -> start_cmd) and runs the command. The
 # technologist closes a resource nobody holds after idle_stop_minutes (stop_cmd, once per idle period, under the same
 # lifecycle lock). Observers (status, dashboard) only probe the locks with a shared non-blocking flock and never
@@ -1769,9 +1771,9 @@ def _kill_shell_group(proc: subprocess.Popen) -> None:
 
 RESOURCE_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,40}")
 RESOURCE_KEYS = ("name", "capacity", "start_cmd", "stop_cmd", "check_cmd", "idle_stop_minutes", "hint", "cleanup_cmd",
-                 "cleanup_minutes", "retry_stop_minutes")
+                 "cleanup_minutes", "retry_stop_minutes", "reserve_release")
 RESOURCE_DEFAULTS = {"capacity": 1, "start_cmd": "", "stop_cmd": "", "check_cmd": "", "idle_stop_minutes": 10, "hint": "",
-                     "cleanup_cmd": "", "cleanup_minutes": 10, "retry_stop_minutes": 10}
+                     "cleanup_cmd": "", "cleanup_minutes": 10, "retry_stop_minutes": 10, "reserve_release": 0}
 RESOURCE_HINT_CHARS = 200
 RESOURCE_CAPACITY_MAX = 16
 SLOT_TIMEOUT_MINUTES = 60          # default --timeout of the wait for a place
@@ -1785,16 +1787,23 @@ RESOURCE_CHECK_TIMEOUT = 30        # seconds for check_cmd
 RESOURCE_START_TIMEOUT = 900       # seconds for start_cmd
 RESOURCE_STOP_TIMEOUT = 300        # seconds for stop_cmd
 RESOURCE_CLEANUP_TIMEOUT = 120     # seconds for cleanup_cmd (it runs inside the technologist's tick)
+# Queue priority of a slot waiter by the run's role class: release (incl. trains) > probe-* > executor and the rest;
+# FIFO by ticket within a class. A place that frees goes to the best waiter; a running holder is never interrupted.
+SLOT_CLASSES = ("release", "probe", "other")          # rank 0 = highest
+SLOT_CLASS_LABEL = {"release": "выпуск", "probe": "проба", "other": "прочее"}
+SLOT_AGING_MINUTES = 30            # starvation guard: each 30 min of waiting lifts a waiter one class (ordering only)
+SLOT_RELEASE_TIMEOUT_MINUTES = 30  # the brief tells a release run to wait at least this long for a place
 
 
 def load_resources(value: Any) -> list:
     """[[resources]]: [{name, capacity, start_cmd, stop_cmd, check_cmd, idle_stop_minutes, hint, cleanup_cmd,
-    cleanup_minutes, retry_stop_minutes}] with defaults.
+    cleanup_minutes, retry_stop_minutes, reserve_release}] with defaults.
 
     Refuses (code 2) a non-list, an entry that is not a table, unknown keys, a name outside [A-Za-z0-9_-]{1,40} (it
     is a directory name), a duplicate name, capacity outside 1..16, commands and hint that are not strings, a hint
     longer than 200 characters and idle_stop_minutes / cleanup_minutes / retry_stop_minutes that are not finite numbers
-    >= 0. Absent = [] (no resources)."""
+    >= 0, and reserve_release (places kept for release runs) that is not an integer in 0..capacity-1. Absent = [] (no
+    resources)."""
     if value is None:
         return []
     if not isinstance(value, list) or not all(isinstance(x, dict) for x in value):
@@ -1824,6 +1833,10 @@ def load_resources(value: Any) -> list:
             x = r[key]
             if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) or x < 0:
                 raise LeanError(f"resources.{name}.{key} должен быть числом от 0, сейчас {x!r}", 2)
+        res = r["reserve_release"]
+        if type(res) is not int or not 0 <= res < cap:
+            raise LeanError(f"resources.{name}.reserve_release должен быть целым числом от 0 до capacity−1 ({cap - 1}): "
+                            f"хотя бы одно место остаётся не выпускам, сейчас {res!r}", 2)
         out.append(r)
     return out
 
@@ -1881,8 +1894,8 @@ def resource_holders(d: Path) -> list[dict]:
             continue
         held, info = _probe_lock(d / fname)
         if held:
-            out.append({"slot": int(m.group(1)), **{k: info[k] for k in ("pid", "role", "task_id", "run", "since", "command")
-                                                   if k in info}})
+            out.append({"slot": int(m.group(1)), **{k: info[k] for k in ("pid", "role", "task_id", "run", "since", "command",
+                                                                         "class") if k in info}})
     return sorted(out, key=lambda x: x["slot"])
 
 
@@ -1908,8 +1921,65 @@ def resource_queue(d: Path, reap: bool = False) -> list[dict]:
                     pass
             continue
         out.append({"ticket": int(m.group(1)), "pid": int(m.group(2)),
-                    **{k: info[k] for k in ("role", "task_id", "run", "since") if k in info}})
+                    **{k: info[k] for k in ("role", "task_id", "run", "since", "class") if k in info}})
     return sorted(out, key=lambda x: x["ticket"])
+
+
+def slot_class(run: str = "", role: str = "", override: str = "") -> str:
+    """Queue class of a slot waiter: ``override`` (--class) when given, else the role prefix of the run id
+    (``release-<card>-…`` incl. trains, ``probe-<kind>-…``), else LEAN_ROLE; anything unknown is "other"."""
+    if override:
+        if override not in SLOT_CLASSES:
+            raise LeanError(f"--class: {' | '.join(SLOT_CLASSES)}, сейчас {override!r}", SLOT_ERROR_CODE)
+        return override
+    for name in (run, role):
+        name = str(name or "")
+        if name == "release" or name.startswith("release-"):
+            return "release"
+        if name.startswith("probe-"):
+            return "probe"
+        if name:
+            return "other"
+    return "other"
+
+
+def _waiter_class(x: dict) -> str:
+    return x.get("class") if x.get("class") in SLOT_CLASSES else "other"
+
+
+def slot_rank(x: dict, at: datetime) -> int:
+    """Effective rank of a waiter (0 = release): its class lifted one step per SLOT_AGING_MINUTES of waiting."""
+    base = SLOT_CLASSES.index(_waiter_class(x))
+    since = parse_ts(x.get("since"))
+    waited = max(0.0, (at - since).total_seconds() / 60) if since else 0.0
+    return max(0, base - int(waited // SLOT_AGING_MINUTES))
+
+
+def slot_order(queue: list[dict], at: datetime) -> list[dict]:
+    """Waiters in admission order: effective rank, then ticket (FIFO within a class)."""
+    return sorted(queue, key=lambda x: (slot_rank(x, at), x["ticket"]))
+
+
+def slot_admitted(queue: list[dict], holders: list[dict], capacity: int, reserve: int, mine: int, at: datetime) -> tuple[bool, int]:
+    """(admitted, waiters ahead) for ticket ``mine``: the free places (never above capacity, holders above a lowered
+    capacity count) go to waiters in slot_order; a waiter that is not a release run (by its own class — aging reorders
+    but never opens the reserve) cannot take the last ``reserve`` places minus those release runs already hold. Running
+    holders are never displaced. Pure: the same view gives every waiter the same answer."""
+    held = {h.get("slot") for h in holders}
+    room = min(len([i for i in range(capacity) if i not in held]), max(0, capacity - len(holders)))
+    kept = max(0, reserve - sum(1 for h in holders if _waiter_class(h) == "release"))
+    ahead = 0
+    for x in slot_order(queue, at):
+        release = _waiter_class(x) == "release"
+        fits = room > 0 if release else room > kept
+        if x["ticket"] == mine:
+            return fits, ahead
+        ahead += 1
+        if fits:
+            room -= 1
+            if release:
+                kept = max(0, kept - 1)
+    return False, ahead
 
 
 def resource_activity(d: Path) -> datetime | None:
@@ -2067,14 +2137,54 @@ def _drop_ticket(fh, path: Path | None) -> None:
     _unlock(fh)
 
 
+def slot_try_admit(d: Path, r: dict, info: dict, mine: int, ticket_fh, ticket: Path | None,
+                   at: datetime | None = None) -> tuple[tuple[Any, int] | None, list[dict], int]:
+    """One admission attempt for ticket ``mine``: ((slot file, slot no) or None, holders, waiters ahead).
+    Deciding (holders + queue -> slot_admitted), taking the slot lock with its JSON and dropping the ticket all
+    happen under resources/<name>/admit.lock, so every waiter decides on a view that already shows the previous
+    admission as a holder and no longer as a waiter. Without it two waiters could each see "I am first" on different
+    views (priority or aging reorders the queue between polls) and both take a place: capacity exceeded after it was
+    lowered, or the reserve_release place taken by a non-release run. A busy admit.lock = no decision this poll."""
+    lk = _lock_nb(d / "admit.lock", time.monotonic() + 5)
+    if lk is None:
+        return None, resource_holders(d), 0
+    try:
+        holders = resource_holders(d)
+        held = {h["slot"] for h in holders}
+        # Holders above a capacity lowered meanwhile still count: never more than capacity places in use.
+        admitted, ahead = slot_admitted(resource_queue(d, reap=True), holders, r["capacity"],
+                                        r["reserve_release"], mine, at or now())
+        if not admitted:
+            return None, holders, ahead
+        for i in range(r["capacity"]):
+            if i in held:
+                continue
+            fh = _lock_nb(d / f"slot-{i}.lock", None)
+            if fh is not None:
+                fh.seek(0)
+                fh.truncate()
+                fh.write(json.dumps({**info, "slot": i}, ensure_ascii=False))
+                fh.flush()
+                _drop_ticket(ticket_fh, ticket)
+                return (fh, i), holders, ahead
+        return None, holders, ahead
+    finally:
+        _unlock(lk)
+
+
 def slot_status(cfg: Config, name: str) -> dict:
-    """``lean.py slot <name> --status``: capacity, holders, queue, up (check_cmd runs), idle seconds, last stop."""
+    """``lean.py slot <name> --status``: capacity, reserve_release, holders, queue in admission order (class and the
+    effective class after aging), up (check_cmd runs), idle seconds, last stop."""
     r = resource_by_name(cfg, name)
     d = resource_dir(cfg, name)
     holders, queue = resource_holders(d), resource_queue(d)
+    at = now()
+    queue = [{**x, "class": _waiter_class(x), "effective_class": SLOT_CLASSES[slot_rank(x, at)]} for x in slot_order(queue, at)]
+    holders = [{**h, "class": _waiter_class(h)} for h in holders]
     act = resource_activity(d)
     idle = None if holders or queue else (round((now() - act).total_seconds()) if act else None)
-    return {"name": name, "capacity": r["capacity"], "held": len(holders), "holders": holders, "queue": queue,
+    return {"name": name, "capacity": r["capacity"], "reserve_release": r["reserve_release"], "held": len(holders),
+            "holders": holders, "queue": queue,
             "up": resource_up(cfg, r, d, resource_env(cfg, r, os.environ)), "idle_seconds": idle,
             "idle_stop_minutes": r["idle_stop_minutes"], "hint": r["hint"],
             "last_stop": _read_json_file(d / "stop.json") or None}
@@ -2115,8 +2225,9 @@ def _ensure_up(cfg: Config, r: dict, d: Path, env: dict, deadline: float) -> tup
         _unlock(lk)
 
 
-def slot_run(cfg: Config, name: str, command: list[str], timeout_minutes: float | None = None) -> int:
-    """``lean.py slot <name> -- cmd…``: wait for a place (FIFO), raise the resource if needed, run ``cmd`` and return
+def slot_run(cfg: Config, name: str, command: list[str], timeout_minutes: float | None = None, klass: str = "") -> int:
+    """``lean.py slot <name> -- cmd…``: wait for a place (priority by class — release > probe > other, FIFO within a
+    class, aging after SLOT_AGING_MINUTES, reserve_release places kept for releases; see slot_admitted), raise the resource if needed, run ``cmd`` and return
     its exit code (128+N when a signal ended it; 126/127 when it could not start). 124 = the wait timed out, 125 =
     slot's own failure (reason on stderr). The place is released on any exit. The command stays in slot's process
     group, so a group kill (the technologist's kill_run, Ctrl-C at a terminal) reaches both; TERM and HUP sent to slot
@@ -2134,9 +2245,12 @@ def slot_run(cfg: Config, name: str, command: list[str], timeout_minutes: float 
     except OSError as error:
         raise LeanError(f"каталог ресурса не создаётся: {error}", SLOT_ERROR_CODE)
     deadline = time.monotonic() + minutes * 60
-    role, run = os.environ.get("LEAN_ROLE", ""), os.path.basename(os.environ.get("LEAN_RUN_DIR", ""))
+    role = os.environ.get("LEAN_ROLE", "")
+    run = os.environ.get("LEAN_RUN_ID", "") or os.path.basename(os.environ.get("LEAN_RUN_DIR", ""))
+    cls = slot_class(run, role, klass)
+    label = SLOT_CLASS_LABEL[cls]
     info = {"pid": os.getpid(), "role": role, "task_id": os.environ.get("LEAN_TASK_ID", "") or run_task_id(run, role),
-            "run": run, "since": iso(),
+            "run": run, "since": iso(), "class": cls,
             "command": clip(shlex.join(command), 200)}
     child: dict = {"proc": None, "signals": 0, "spawning": False, "pending": []}
 
@@ -2179,35 +2293,23 @@ def slot_run(cfg: Config, name: str, command: list[str], timeout_minutes: float 
             noted = 0.0
             while True:
                 beat()
-                holders = resource_holders(d)
-                held = {h["slot"] for h in holders}
-                free = [i for i in range(r["capacity"]) if i not in held]
-                # Holders above a capacity lowered meanwhile still count: never more than capacity places in use.
-                room = min(len(free), max(0, r["capacity"] - len(holders)))
-                ahead = sum(1 for x in resource_queue(d, reap=True) if x["ticket"] < mine)
-                if ahead < room:
-                    for i in free:
-                        fh = _lock_nb(d / f"slot-{i}.lock", None)
-                        if fh is not None:
-                            fh.seek(0)
-                            fh.truncate()
-                            fh.write(json.dumps({**info, "slot": i}, ensure_ascii=False))
-                            fh.flush()
-                            slot_fh, slot_no = fh, i
-                            break
-                    if slot_fh is not None:
-                        break
+                got, holders, ahead = slot_try_admit(d, r, info, mine, ticket_fh, ticket)
+                if got is not None:
+                    slot_fh, slot_no = got
+                    ticket_fh = ticket = None  # dropped by slot_try_admit under admit.lock
+                    break
                 if time.monotonic() >= deadline:
                     print(f"lean slot: {name} — не дождался места за {fmt_minutes(minutes)} (занято {len(holders)}/"
-                          f"{r['capacity']}: {_holders_text(holders)}); код {SLOT_TIMEOUT_CODE}", file=sys.stderr, flush=True)
+                          f"{r['capacity']}: {_holders_text(holders)}; класс {label}); код {SLOT_TIMEOUT_CODE}",
+                          file=sys.stderr, flush=True)
                     return SLOT_TIMEOUT_CODE
                 if time.monotonic() - noted >= SLOT_NOTE_SECONDS:
                     noted = time.monotonic()
                     print(f"жду {name}: занято {len(holders)}/{r['capacity']} ({_holders_text(holders)})"
-                          + (f", впереди в очереди {ahead}" if ahead else ""), file=sys.stderr, flush=True)
+                          + (f", впереди в очереди {ahead}" if ahead else "") + f", класс {label}"
+                          + (f" (резерв выпуска {r['reserve_release']})" if r["reserve_release"] and cls != "release" else ""),
+                          file=sys.stderr, flush=True)
                 time.sleep(SLOT_POLL_SECONDS)
-            _drop_ticket(ticket_fh, ticket)
-            ticket_fh = ticket = None
             _touch_activity(d)
             env = resource_env(cfg, r, os.environ)
             env["LEAN_RESOURCE_SLOT"] = str(slot_no)
@@ -2473,8 +2575,9 @@ def slot_command(cfg: Config, name: str) -> str:
             f"slot {name} --")  # the interpreter running lean (3.11+): an old python3 would exit 2, not 125
 
 
-def resources_block(cfg: Config) -> str:
-    """Brief section for executor, probe and release runs: heavy work goes through a slot ("" without resources)."""
+def resources_block(cfg: Config, role: str = "") -> str:
+    """Brief section for executor, probe and release runs: heavy work goes through a slot ("" without resources). A
+    release brief also names its queue priority and a generous --timeout (a single-digit wait lost a whole cycle)."""
     if not cfg.resources:
         return ""
     lines = []
@@ -2486,7 +2589,11 @@ def resources_block(cfg: Config) -> str:
             f"дождался места (--timeout МИН, по умолчанию {SLOT_TIMEOUT_MINUTES}), {SLOT_ERROR_CODE} — ошибка слота "
             "(причина в stderr). Ресурс напрямую, мимо слота, не запускай и не останавливай. Контейнеры, которые "
             "запускаешь, помечай `--label lean.project=$LEAN_PROJECT_ID --label lean.run=$LEAN_RUN_ID` и удали их сам до завершения работы (оставленные "
-            "умершим запуском уберёт очистка ресурса).\n")
+            "умершим запуском уберёт очистка ресурса).\n"
+            + (f"Выпуск идёт в очереди мест первым (приоритет выпуска выше проб и исполнителей; занятые места не "
+               f"отбираются, ждёшь освобождения ближайшего). Поэтому давай слоту щедрый тайм-аут: `--timeout "
+               f"{SLOT_RELEASE_TIMEOUT_MINUTES}` минут или больше, никогда не однозначное число минут — иначе выпуск "
+               f"остановится до переключения из-за чужой пробы.\n" if role == "release" else ""))
 
 
 def base_advance_assess(cfg: Config, state: State, t: dict, required: list, have: dict, cand: str, fake: dict,
@@ -2651,6 +2758,28 @@ def news_gate(cfg: Config, state: State, t: dict, by_id: dict, rec: dict, ours: 
     if cu is None:
         actions.append({"type": "news_catchup", "task_id": tid, "key": f"news-catchup:{tid}",
                         "why": f"выпущено без новости: карточка {news_card_id(tid)}"})
+
+
+PROBE_JUDGING = {"ready", "released", "done"}  # statuses in which a probe on the card's own candidate still judges it
+
+
+def stale_probe_runs(state: State, by_id: dict) -> dict:
+    """{run_id: reason} of running probes that judge nothing any more: the card left the check (open, in_progress,
+    hold...) or its candidate is no longer the run's. A card missing from the tick's read is never judged stale (it may
+    be out of view), and a probe on the card's current candidate while the card is ready/released/done is its only
+    judge — never cancelled. Only probe roles; a stale read shows the old status and version, so it errs on keeping."""
+    out: dict = {}
+    for rid, r in state.data["runs"].items():
+        if not isinstance(r, dict) or r.get("status") != "running" or not str(r.get("role", "")).startswith("probe-"):
+            continue
+        t = by_id.get(r.get("task_id") or "")
+        if not t:
+            continue
+        if str(t.get("candidate") or "").strip() != str(r.get("candidate") or "").strip():
+            out[rid] = "версия сменилась"
+        elif t.get("status") not in PROBE_JUDGING:
+            out[rid] = "карточка ушла из проверки"
+    return out
 
 
 def assess(data: dict, cfg: Config, state: State) -> Assessment:
@@ -2863,6 +2992,10 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             if t["status"] == "ready" else None
         if crit_since and audit_at and audit_at < crit_since:
             continue  # the criterion changed on this version after the verdict: it judged the old criterion
+        if t["status"] == "ready" and str(t.get("candidate") or "").strip() and str(a.get("candidate") or "").strip() \
+                and str(t["candidate"]).strip() != str(a["candidate"]).strip():
+            continue  # a late verdict of a probe on an older version (e.g. a cancelled one) never judges the new version
+            # (nor holds it at the return cap)
         returns_so_far, returns_total, crit_now = card_returns(cfg, state, t)  # per criterion version, capped in total
         cap_key = f"return-cap:{t['id']}:{a['id']}"
         capped = returns_so_far >= int(cfg.limits["max_returns"]) or returns_total >= returns_cap(cfg)
@@ -2892,6 +3025,11 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     required = list(cfg.probes.get("required") or [])
     running_probes = [r for r in state.data["runs"].values() if str(r.get("role", "")).startswith("probe") and r.get("status") == "running"]
     probe_budget = max(0, int(cfg.limits["probe_slots"]) - len(running_probes))
+    stale_probes = stale_probe_runs(state, by_id)
+    for rid, why in stale_probes.items():
+        r = state.data["runs"][rid]
+        actions.append({"type": "cancel", "run_id": rid, "task_id": r.get("task_id"), "candidate": r.get("candidate", ""),
+                        "why": f"{why}: проба {r.get('role')} на {r.get('candidate') or '?'} остановлена"})
     old_awaiting = state.data.get("awaiting_release") if isinstance(state.data.get("awaiting_release"), dict) else {}
     awaiting_now: dict = {}
     # Release step: owner (report only) | executor | cmd. Production releases are serialized by limits.release_slots.
@@ -3007,6 +3145,10 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             continue
         for k in pending:
             if any(r["role"] == f"probe-{k}" for r in running) or k in attempted:
+                continue
+            if any(r.get("task_id") == t["id"] and r.get("role") == f"probe-{k}" for r in running_probes):
+                # the same probe still runs on an older version (cancelled above): the slot frees when it is reaped
+                violations.append(f"{t['id']}: проба {k} на {cand} ждёт остановки устаревшей пробы")
                 continue
             if probe_budget <= 0 or not accounts_ok:
                 violations.append(f"{t['id']}: проба {k} ждёт свободного слота проб")
@@ -3632,8 +3774,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         violations.append(f"Очередь ждёт ({len(strat_wait)}): сверка со стратегией — " + ", ".join(x["id"] for x in strat_wait[:5]))
     # Stalled executors.
     for rid, r in state.data["runs"].items():
-        if r.get("status") != "running":
-            continue
+        if r.get("status") != "running" or (rid in stale_probes and cfg.enforced("probe")):
+            continue  # a stale probe is cancelled above: a second kill action would escalate to KILL in the same tick
         _last, minutes, hard = run_signals(r, by_id.get(r.get("task_id") or ""), now_)
         cmd_release = r.get("role") == "release" and r.get("mode") == "cmd"
         if cmd_release and hard > float(cfg.limits["max_minutes"]):
@@ -4389,7 +4531,7 @@ def brief_release(cfg: Config, t: dict, candidate: str, actor: str, base: dict |
 
 {stop_section(tid)}
 {smoke_section(cfg)}
-{resources_block(cfg)}{authorizations_block(cfg)}
+{resources_block(cfg, "release")}{authorizations_block(cfg)}
 ## Доска
 {board_rules(cfg)} actor: "{actor}".
 
@@ -4446,7 +4588,7 @@ def brief_release_batch(cfg: Config, cards: list, probes: dict, actor: str, base
 
 {stop_section(first)}
 {smoke_section(cfg)}
-{resources_block(cfg)}{authorizations_block(cfg)}
+{resources_block(cfg, "release")}{authorizations_block(cfg)}
 ## Доска
 {board_rules(cfg)} actor: "{actor}".
 
@@ -4830,7 +4972,9 @@ def alive(pid: int, expect: str = "") -> bool:
     return True
 
 
-def kill_run(state: State, run_id: str, why: str) -> None:
+def kill_run(state: State, run_id: str, why: str, event: str = "kill") -> None:
+    """End one own run: process group TERM, then KILL on the next call. ``event`` = "cancel" marks a stale probe (its
+    reap writes no fallback audit and does not count the kind as attempted on that version)."""
     r = state.data["runs"].get(run_id)
     if not r or r.get("status") != "running":
         return
@@ -4847,7 +4991,11 @@ def kill_run(state: State, run_id: str, why: str) -> None:
     except (ProcessLookupError, PermissionError, OSError):
         pass
     r["kill_requested"] = why
-    state.event("kill", run_id=run_id, why=why)
+    if event == "cancel":
+        r["cancelled"] = why
+        state.event("cancel", run_id=run_id, role=r.get("role"), task_id=r.get("task_id"), candidate=r.get("candidate", ""), why=why)
+    else:
+        state.event("kill", run_id=run_id, why=why)
 
 
 def codex_usage(path: Path) -> dict:
@@ -5524,6 +5672,10 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
                                                   "due": iso(now() + timedelta(days=1))}, task["version"])
                     except LeanError as error:
                         state.event("error", what="hold-after-retries", error=str(error))
+        elif r["role"].startswith("probe") and r.get("cancelled"):
+            # A stale probe the line stopped: no fallback audit, and the kind is not spent on that version (a card back
+            # in the check on the same version gets a fresh probe).
+            effect = f"проба отменена: {r['cancelled']}"
         elif r["role"].startswith("probe"):
             kind = r["role"].split("-", 1)[1]
             audit_id = r.get("audit_id", "")
@@ -6488,16 +6640,19 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
     base = state.data.get("base") if isinstance(state.data.get("base"), dict) else {}
     by_id = {t["id"]: t for t in data.get("tasks", [])}
     touched: set = set()
-    for act in a.actions:
+    # Probe spawns go last: a card this tick holds, returns or otherwise moves (a status write below) gets no probe —
+    # the spawn is judged on the tick's final view, after the tick's own writes.
+    ordered = [x for x in a.actions if x["type"] != "probe"] + [x for x in a.actions if x["type"] == "probe"]
+    for act in ordered:
         kind, tid = act["type"], act.get("task_id")
         t = by_id.get(tid or "")
         subject = tid or act.get("run_id") or ""
         label = f"{kind} {subject}: {act['why']}" if subject else f"{kind}: {act['why']}"
-        if kind in STATUS_ACTIONS and tid in touched:
+        if (kind in STATUS_ACTIONS or kind == "probe") and tid in touched:
             done.append("отложено до следующего такта · " + label)  # one status write per card per tick
             continue
         enforce = cfg.enforced({"dispatch": "dispatch", "redispatch": "dispatch", "probe": "probe", "return": "return",
-                                "gate": "gate", "park": "park", "unpark": "park", "news": "news", "kill": "dispatch",
+                                "gate": "gate", "park": "park", "unpark": "park", "news": "news", "kill": "dispatch", "cancel": "probe",
                                 "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "fix_candidate": "return", "release_exhausted": "release", "fix_precheck": "return", "plan": "plan",
                                 "release": "release", "adopt_release": "release", "decide": "decide",
                                 "fix_news": "news", "news_catchup": "news", "news_link": "news", "close_kind": "close",
@@ -6511,6 +6666,8 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
         try:
             if kind == "kill":
                 kill_run(state, act["run_id"], act["why"])
+            elif kind == "cancel":
+                kill_run(state, act["run_id"], act["why"], event="cancel")
             elif kind == "park" and t:
                 fields = {"deferred": "yes", "lean_note": clip("Отложено конвейером: " + act["why"] + ". Укажите blocker_owner и due, чтобы вернуть в удержание.", 320)}
                 if cfg.adapter == "builtin":
@@ -7832,7 +7989,7 @@ def slot_main(args, command: list[str] | None) -> int:
             return 0
         if command is None:
             raise LeanError("нет команды: lean.py slot <имя> [--timeout МИН] -- <команда …>", SLOT_ERROR_CODE)
-        return slot_run(cfg, args.name, command, args.timeout)
+        return slot_run(cfg, args.name, command, args.timeout, args.klass or "")
     except LeanError as error:
         print(f"lean slot: {error}", file=sys.stderr, flush=True)
         return SLOT_ERROR_CODE
@@ -7895,6 +8052,8 @@ def main(argv=None) -> int:
     p.add_argument("name")
     p.add_argument("--timeout", type=float, help=f"minutes to wait for a place (default {SLOT_TIMEOUT_MINUTES}); exit {SLOT_TIMEOUT_CODE}")
     p.add_argument("--status", action="store_true", help="print capacity, holders, queue, up, idle seconds as JSON")
+    p.add_argument("--class", dest="klass", choices=list(SLOT_CLASSES),
+                   help="queue class (default: role prefix of LEAN_RUN_ID; release > probe > other)")
     try:
         args = ap.parse_args(argv)
     except SystemExit as error:

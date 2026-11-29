@@ -658,7 +658,7 @@ def test_shared_resources_function_writes_and_removes_the_resources_tables(ls, s
     vm = [{"name": "proof-vm", "capacity": 2, "start_cmd": "limactl start x", "stop_cmd": "limactl stop x",
            "check_cmd": "limactl list x --format '{{.Status}}' | grep -qx Running", "idle_stop_minutes": 10,
            "hint": "тяжёлые контейнеры", "cleanup_cmd": "scripts/clean-containers.sh", "cleanup_minutes": 5,
-           "retry_stop_minutes": 15, "unused": None}]
+           "retry_stop_minutes": 15, "reserve_release": 1, "unused": None}]
     del vm[0]["unused"]
     res = setup.apply({"resources": {"on": True, "params": {"resources": json.dumps(vm, ensure_ascii=False)}}})
     assert res["ok"] and res["written"], res
@@ -668,7 +668,7 @@ def test_shared_resources_function_writes_and_removes_the_resources_tables(ls, s
     assert tomllib.loads(text)["resources"] == vm
     loaded = lean.load_config(cfg_path).resources[0]
     assert loaded["capacity"] == 2 and loaded["cleanup_cmd"] == "scripts/clean-containers.sh"
-    assert (loaded["cleanup_minutes"], loaded["retry_stop_minutes"]) == (5, 15)
+    assert (loaded["cleanup_minutes"], loaded["retry_stop_minutes"], loaded["reserve_release"]) == (5, 15, 1)
     res = setup.preview({"resources": {"params": {"resources": '[{"name": "proof-vm", "capacity": 0}]'}}})
     assert not res["ok"] and res["errors"][0]["function"] == "resources" and "capacity" in res["errors"][0]["message"]
     res = setup.preview({"resources": {"params": {"resources": "[{"}}})
