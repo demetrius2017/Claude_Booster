@@ -383,8 +383,13 @@ def load_config(path: Path) -> Config:
         raise LeanError(f"executors.weights должен быть таблицей «аккаунт = положительный вес», сейчас {weights!r}", 2)
     executors["weights"] = {os.path.expanduser(k): float(v) for k, v in weights.items()}
     probes = {"ui": "", "api": "", "accounts": [], "kind": "", "custom_command": "", "required": ["ui", "api"],
-              "extra_args": None, "model": "", "reasoning_effort": ""}
+              "extra_args": None, "model": "", "reasoning_effort": "", "fast_reverify": list(FAST_REVERIFY_DEFAULT)}
     probes.update(raw.get("probes", {}))
+    fast = probes.get("fast_reverify")
+    if not isinstance(fast, list) or not all(isinstance(x, str) and x in PROBE_KINDS for x in fast):
+        raise LeanError(f"probes.fast_reverify должен быть списком проб из {', '.join(PROBE_KINDS)} (пустой — без быстрой "
+                        f"перепроверки), сейчас {fast!r}", 2)
+    probes["fast_reverify"] = [x for i, x in enumerate(fast) if x not in fast[:i]]
     if probes.get("extra_args") is None:
         probes["extra_args"] = list(executors.get("extra_args") or [])
     release = load_release(raw.get("release"))
@@ -812,7 +817,23 @@ KAIZEN_OVERVIEW_FAILS = 8     # FAIL audits of a return series quoted in the ove
 KAIZEN_RECURRING_MIN = 3      # cards a FAIL phrase must recur on to be listed as a shared return reason (replay)
 KAIZEN_RECURRING_MAX = 8      # shared return reasons listed in a replay brief
 KAIZEN_SETTLE_TRIES = 5      # ticks lean retries a refused countermeasure card write
-KAIZEN_LOSSES = ("ожидание", "переделка", "брак", "лишняя обработка", "перепроизводство", "перемещение", "запасы")
+# The owner-approved loss taxonomy of the conveyor (order and names fixed): name, what it means on this line.
+KAIZEN_LOSS_TABLE = (
+    ("Перепроизводство", "сделано больше или раньше, чем нужно следующему шагу: карточки, версии и отчёты без спроса"),
+    ("Ожидание", "карточка или исполнитель стоит: ждёт слота, пробы, выпуска, ответа человека"),
+    ("Транспортировка", "лишние передачи работы между агентами, ветками, машинами: перекладывание версий и артефактов"),
+    ("Лишняя обработка", "проверок, проб и отчётов больше, чем требует критерий; повторная проверка неизменного"),
+    ("Запасы", "копится незавершённое: очередь ready/open, невыпущенные версии, неубранные копии"),
+    ("Лишние движения", "исполнитель ищет файлы, данные, доступы, перечитывает одно и то же"),
+    ("Брак", "дефект ушёл дальше: FAIL пробы, остановка или откат выпуска"),
+    ("Нереализованный потенциал", "исполнитель чинит пример вместо класса, мощности простаивают"),
+    ("Мура (неравномерность)", "рывки потока: пачка выпусков, затем простой; неровная загрузка слотов"),
+    ("Мури (перегрузка)", "перегрузка людей, аккаунтов, машин: лимиты, тайм-ауты, нехватка ресурса"),
+    ("Потери информации", "правило не записано в стандарт/бриф, исполнитель или проба его не знает"),
+    ("Переделка", "возврат на доработку, повторный круг проб"),
+)
+KAIZEN_LOSSES = tuple(name for name, _ in KAIZEN_LOSS_TABLE)
+KAIZEN_LOSS_STATUS_HOURS = 24
 CAPACITY_DEFAULTS = {"cmd": "", "every_minutes": 10, "timeout_seconds": 60}
 
 
@@ -1969,6 +1990,211 @@ def feed_guard_status(state: State | None) -> list:
             where = "перед выпуском" if rec.get("stage") == "release" else "перед пробами"
             out.append(f"⚠ Лента новостей: {tid} ({rec.get('candidate')}) не пропущен {where} — теряет опубликованные записи "
                        f"рабочей версии {rec.get('base')}: {clip(res['entries'], 200)}")
+    return out
+
+
+# ───────────────────────────── fast re-verification after a clean base advance ─────────────────────────────
+# A release moves production; every ready card built before it is rebuilt on the new base and used to get every
+# required probe again (30-40 min each), so one release reset the whole ready queue. When lean itself proves with git
+# in cfg.root that the rebuilt candidate N is only the old all-PASS candidate P merged with production X — (a) N has
+# exactly the parents P and X, and N's tree equals the conflict-free `git merge-tree --write-tree P X` (no conflict and
+# no edit hidden in the merge), (b) the files production changed since merge-base(P, X) and the files the card changed
+# since it are disjoint, (c) the card's criterion is the one its PASS verdicts judged — the PASS of P carry over to N
+# except probes.fast_reverify (default ["api"]; [] disables), which run fresh. Anything else (git cannot tell, another
+# shape, overlap, changed criterion, production moved again before the fresh PASS) is the full set. The decision and
+# both file lists are recorded in state["fast_reverify"][<id>] and shown in lean-status; a carried verdict counts as
+# PASS wherever lean judges PASS (fast_reverify_overlay), a real audit on N always wins.
+FAST_REVERIFY_DEFAULT = ("api",)
+FAST_REVERIFY_TIMEOUT = 20
+FAST_REVERIFY_STATUS_HOURS = 24
+FAST_REVERIFY_FILES_KEPT = 200   # file names kept per side in state (the counts are exact)
+FAST_REVERIFY_SHOW = 4           # file names shown per side in a status line
+
+
+def _git_out(root: Path, *args: str) -> tuple[int, str]:
+    """(exit code, stdout stripped) of a git command in ``root``; (-1, why) when git did not run."""
+    try:
+        proc = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=FAST_REVERIFY_TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as error:
+        return -1, clip(error, 80)
+    return proc.returncode, (proc.stdout if proc.returncode in (0, 1) else (proc.stderr or proc.stdout)).strip()
+
+
+def fast_reverify_check(root: Path, old: str, new: str, base: str) -> dict:
+    """{"ok", "why", "old_base", "base_files", "cand_files", "common"}: may the PASS of ``old`` carry over to ``new``,
+    a rebuild of it on production ``base``? Conditions (a) and (b) of the section comment, computed with git in
+    ``root``; every git failure or unknown commit is a refusal (the full probe set), never a pass."""
+    out = {"ok": False, "why": "", "old_base": "", "base_files": [], "cand_files": [], "common": [],
+           "base_count": 0, "cand_count": 0}
+    full = []
+    for label, v in (("прежний кандидат", old), ("новый кандидат", new), ("рабочая версия", base)):
+        c = norm_candidate(str(v or "")).split("/")[0].lower()
+        if not COMMIT_RE.fullmatch(c):
+            out["why"] = f"{label} {clip(v, 40) or '(нет)'} — не git-коммит"
+            return out
+        code, sha_ = _git_out(root, "rev-parse", "--verify", "--quiet", f"{c}^{{commit}}")
+        if code != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", sha_):
+            out["why"] = f"git не знает {label} {c}"
+            return out
+        full.append(sha_)
+    p, n, x = full
+    if len({p, n, x}) < 3:
+        out["why"] = "новый кандидат совпадает с прежним или с рабочей версией"
+        return out
+    code, line = _git_out(root, "rev-list", "--parents", "-n", "1", n)
+    parents = line.split()[1:] if code == 0 else []
+    if sorted(parents) != sorted([p, x]):
+        out["why"] = ("новый кандидат — не слияние прежнего кандидата с рабочей версией (родители: "
+                      + (", ".join(q[:7] for q in parents) or "?") + ")")
+        return out
+    code, merged = _git_out(root, "merge-tree", "--write-tree", "--no-messages", p, x)
+    if code == 1:
+        out["why"] = "слияние прежнего кандидата с рабочей версией даёт конфликты"
+        return out
+    if code != 0 or not merged:
+        out["why"] = f"git merge-tree не ответил: {clip(merged, 80)}"
+        return out
+    code, tree = _git_out(root, "rev-parse", f"{n}^{{tree}}")
+    if code != 0 or merged.splitlines()[0].strip() != tree:
+        out["why"] = "дерево нового кандидата отличается от чистого слияния (в слиянии есть правки или решённые конфликты)"
+        return out
+    code, mb = _git_out(root, "merge-base", "--all", p, x)
+    bases = mb.split() if code == 0 else []
+    if len(bases) != 1:
+        out["why"] = f"у прежнего кандидата и рабочей версии не одна общая основа ({len(bases)})"
+        return out
+    o = bases[0]
+    lists = []
+    for tip in (x, p):
+        code, names = _git_out(root, "diff", "--name-only", "--no-renames", o, tip)
+        if code != 0:
+            out["why"] = f"git diff не ответил: {clip(names, 80)}"
+            return out
+        lists.append(sorted({f for f in names.splitlines() if f.strip()}))
+    base_files, cand_files = lists
+    common = sorted(set(base_files) & set(cand_files))
+    out.update(old_base=o, base_files=base_files[:FAST_REVERIFY_FILES_KEPT], cand_files=cand_files[:FAST_REVERIFY_FILES_KEPT],
+               base_count=len(base_files), cand_count=len(cand_files), common=common[:FAST_REVERIFY_FILES_KEPT])
+    if common:
+        out["why"] = f"рабочая версия и карточка меняют одни файлы ({len(common)}): {clip(', '.join(common[:FAST_REVERIFY_SHOW]), 160)}"
+        return out
+    out.update(ok=True, why="чистое слияние с рабочей версией, файлы не пересекаются")
+    return out
+
+
+def fast_reverify_fresh(cfg: Config, t: dict) -> list:
+    """The probes a clean base advance still runs fresh: required ∩ probes.fast_reverify ([] = no fast path)."""
+    if result_kind(cfg, t):
+        return []
+    fast = list(cfg.probes.get("fast_reverify") or [])
+    return [k for k in required_for(cfg, t) if k in fast]
+
+
+def _audit_brief(a: dict) -> dict:
+    return {k: a.get(k) for k in ("id", "verdict", "candidate", "task_id", "updated_at", "title") if a.get(k) is not None}
+
+
+def fast_reverify_retire(state: State, tid: str, cand: str, why: str) -> None:
+    """Lean wiped the verdicts of ``tid:cand`` (criterion or news changed): the carried ones go too."""
+    rec = (state.data.get("fast_reverify") or {}).get(tid)
+    if isinstance(rec, dict) and rec.get("ok") and rec.get("to") == cand:
+        rec.update(ok=False, why=why, retired_at=iso())
+        state.event("fast_reverify", task_id=tid, candidate=cand, retired=why)
+
+
+def fast_reverify_refresh(cfg: Config, state: State, t: dict, cand: str, base: str, have: dict) -> None:
+    """assess() part for a ready card on candidate ``cand``: decide once per (last all-PASS candidate, new candidate)
+    whether the clean base advance fast path applies (state["fast_reverify"][<id>]); retire a carry whose criterion
+    changed. ``have`` = the real verdicts on ``cand``."""
+    tid = t["id"]
+    store = state.data.setdefault("fast_reverify", {})
+    rec = store.get(tid) if isinstance(store.get(tid), dict) else None
+    crit = strategy_crit(cfg, t)
+    if rec is not None and rec.get("to") == cand:
+        if rec.get("ok") and rec.get("crit") != crit:
+            fast_reverify_retire(state, tid, cand, "критерий изменился после переноса PASS")
+        return
+    seen = (state.data.get("pass_seen") or {}).get(tid)
+    fresh = fast_reverify_fresh(cfg, t)
+    if not fresh or not isinstance(seen, dict) or not seen.get("candidate") \
+            or same_version_key(seen["candidate"]) == same_version_key(cand):
+        return
+    req = required_for(cfg, t)
+    if all(have.get(k, {}).get("verdict") == "PASS" for k in req):
+        return  # already fully probed on the new candidate: nothing to carry
+    old = str(seen["candidate"])
+    carry = [k for k in req if k not in fresh]
+    audits = seen.get("audits") if isinstance(seen.get("audits"), dict) else {}
+    new = {"from": old, "to": cand, "base": base, "crit": crit, "at": iso(), "fresh": fresh,
+           "carried": {}, "ok": False}
+    if seen.get("crit") != crit:
+        new["why"] = "критерий изменился после PASS прежнего кандидата"
+    elif any((audits.get(k) or {}).get("verdict") != "PASS" for k in carry):
+        new["why"] = "на прежнем кандидате нет PASS " + ", ".join(k for k in carry if (audits.get(k) or {}).get("verdict") != "PASS")
+    elif not base:
+        new["why"] = "рабочая версия неизвестна"
+    else:
+        res = fast_reverify_check(cfg.root, old, cand, base)
+        new.update({k: res[k] for k in ("why", "old_base", "base_files", "cand_files", "common", "base_count", "cand_count")})
+        if res["ok"]:
+            new.update(ok=True, carried={k: dict(audits[k]) for k in carry})
+    store[tid] = new
+    state.event("fast_reverify", task_id=tid, candidate=cand, from_candidate=old, base=base, ok=new["ok"], why=new["why"],
+                fresh=fresh, carried=sorted(new["carried"]), base_files=new.get("base_count", 0),
+                cand_files=new.get("cand_count", 0), common=new.get("common", [])[:FAST_REVERIFY_SHOW])
+
+
+def fast_reverify_overlay(state: State | None, probes: dict) -> dict:
+    """``probes`` (probes_index) with the carried PASS of every accepted fast path added under its new candidate; a real
+    audit of the same kind on that candidate wins. Returns ``probes``."""
+    store = (state.data.get("fast_reverify") if state is not None else None) or {}
+    for tid, rec in store.items():
+        if not (isinstance(rec, dict) and rec.get("ok") and rec.get("to") and isinstance(rec.get("carried"), dict)):
+            continue
+        slot = probes.setdefault(tid, {}).setdefault(rec["to"], {})
+        for k, a in rec["carried"].items():
+            if isinstance(a, dict) and a.get("verdict") == "PASS":
+                slot.setdefault(k, {**a, "carried_from": rec.get("from")})
+    return probes
+
+
+def fast_reverify_note_pass(cfg: Config, state: State, t: dict, cand: str, have: dict) -> None:
+    """Remember the card's last candidate with every required probe PASS (real or carried) and the criterion they
+    judged: the source of a later fast path."""
+    req = required_for(cfg, t)
+    if result_kind(cfg, t) or not req or not all(have.get(k, {}).get("verdict") == "PASS" for k in req):
+        return
+    store = state.data.setdefault("pass_seen", {})
+    crit = strategy_crit(cfg, t)
+    cur = store.get(t["id"]) if isinstance(store.get(t["id"]), dict) else {}
+    if cur.get("candidate") == cand and cur.get("crit") == crit:
+        return
+    store[t["id"]] = {"candidate": cand, "crit": crit, "at": iso(), "audits": {k: _audit_brief(have[k]) for k in req}}
+
+
+def fast_reverify_status(state: State | None) -> list:
+    """lean-status lines of fast-path decisions of the last 24 h: why the fast path applied (both file lists) or not."""
+    if state is None or not isinstance(state.data.get("fast_reverify"), dict):
+        return []
+    cutoff = now() - timedelta(hours=FAST_REVERIFY_STATUS_HOURS)
+    out = []
+
+    def files(names: list, count: int) -> str:
+        shown = ", ".join(names[:FAST_REVERIFY_SHOW]) or "—"
+        return f"({count}) {shown}" + (" …" if count > FAST_REVERIFY_SHOW else "")
+    for tid, rec in sorted(state.data["fast_reverify"].items()):
+        at = parse_ts(str((rec or {}).get("at") or "")) if isinstance(rec, dict) else None
+        if not at or at < cutoff:
+            continue
+        head = f"{tid}: {same_version_key(rec.get('to') or '')} ← {same_version_key(rec.get('from') or '')}"
+        if rec.get("ok"):
+            out.append(f"Быстрая перепроверка: {head} — {rec.get('why')} {same_version_key(rec.get('base') or '')}; "
+                       f"файлы рабочей версии {files(rec.get('base_files') or [], int(rec.get('base_count') or 0))}; "
+                       f"файлы карточки {files(rec.get('cand_files') or [], int(rec.get('cand_count') or 0))}; "
+                       f"PASS перенесены: {', '.join(sorted(rec.get('carried') or {})) or '—'}; свежая проба: {', '.join(rec.get('fresh') or [])}")
+        else:
+            out.append(f"Полная перепроверка: {head} — {clip(rec.get('why') or '?', 200)}"
+                       + (" (перенос снят)" if rec.get("retired_at") else ""))
     return out
 
 
@@ -3430,7 +3656,8 @@ def rebuild_recipe(base: dict | None) -> str:
     """The exact rebuild instruction: on the production version, with every pending advance included."""
     v = str((base or {}).get("version") or "") or "рабочей версии (найди её по процедуре проекта)"
     extra = pending_text(base)
-    return f"поверх {v}" + (f", влив merge каждое продвижение без выпуска {extra} (не cherry-pick: конвейер проверяет, что коммит — предок)" if extra else "")
+    return f"поверх {v}" + (f", влив merge каждое продвижение без выпуска {extra} (не cherry-pick: конвейер проверяет, что коммит — предок)"
+                            if extra else " (одним git merge в прежний кандидат, без правок в слиянии — перепроверка быстрее)")
 
 
 def base_line(base: dict | None) -> str:
@@ -3614,6 +3841,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             old_fp, probe_news[ck] = probe_news.get(ck), fp
             if old_fp and old_fp != fp:
                 probe_crit[ck] = {"digest": digest, "since": iso(now_)}
+                fast_reverify_retire(state, t["id"], cand_t, "новость изменилась после переноса PASS")
                 state.data["probes"].pop(ck, None)
                 state.data["returns"].pop(f"probe-blocked:{ck}", None)
                 probes_by_task.setdefault(t["id"], {})[cand_t] = {}
@@ -3628,12 +3856,14 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             stuck = f"probe-blocked:{ck}" in state.data["returns"]
             probe_crit[ck] = {"digest": digest, "since": iso(now_) if (stuck and newest and edited and edited > newest) else None}
             if probe_crit[ck]["since"]:
+                fast_reverify_retire(state, t["id"], cand_t, "карточка изменена после последнего вердикта")
                 state.data["probes"].pop(ck, None)
                 state.data["returns"].pop(f"probe-blocked:{ck}", None)
                 probes_by_task[t["id"]][cand_t] = {}
             continue
         if rec_c.get("digest") != digest:
             probe_crit[ck] = rec_c = {"digest": digest, "since": iso(now_)}
+            fast_reverify_retire(state, t["id"], cand_t, "критерий изменился после переноса PASS")
             state.data["probes"].pop(ck, None)
             state.data["returns"].pop(f"probe-blocked:{ck}", None)
         since = parse_ts(rec_c.get("since"))
@@ -3642,6 +3872,22 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             probes_by_task[t["id"]][cand_t] = {k: a for k, a in have_c.items() if (parse_ts(a.get("updated_at")) or since) >= since}
     for ck in [k for k in probe_crit if k not in live_keys]:
         probe_crit.pop(ck, None)
+    # Fast re-verification after a clean base advance (fast_reverify_check): decided on the first sight of a new ready
+    # candidate, carried PASS counted wherever PASS is judged, the last all-PASS candidate remembered for the next one.
+    for name in ("fast_reverify", "pass_seen"):
+        if isinstance(state.data.get(name), dict):
+            for gone in [k for k in state.data[name] if k not in by_id]:
+                state.data[name].pop(gone, None)
+    base_fr = str((state.data.get("base") or {}).get("version") or "") if isinstance(state.data.get("base"), dict) else ""
+    for t in ready:
+        cand_t = str(t.get("candidate") or "").strip()
+        if cand_t and not re.search(r"\s", cand_t):
+            fast_reverify_refresh(cfg, state, t, cand_t, base_fr, probes_by_task.get(t["id"], {}).get(cand_t, {}))
+    fast_reverify_overlay(state, probes_by_task)
+    for t in ready:
+        cand_t = str(t.get("candidate") or "").strip()
+        if cand_t:
+            fast_reverify_note_pass(cfg, state, t, cand_t, probes_by_task.get(t["id"], {}).get(cand_t, {}))
 
     violations, actions, asks, executor_waits = [], [], [], []
     lim_ip, lim_ready = int(cfg.limits["in_progress"]), int(cfg.limits["ready"])
@@ -7155,7 +7401,7 @@ def release_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
         return "упёрся в лимит аккаунта, повтор с другим аккаунтом"  # the account ran dry, not the release
     if release_outcome(t, rel.get("rollback_seen"))[0] == "stopped" and (status != "ready" or str(t.get("candidate") or "").strip() == cand):
         need = list(cfg.probes.get("required") or [])
-        have = probes_index(data.get("entries", []) or []).get(tid, {}).get(cand, {})
+        have = fast_reverify_overlay(state, probes_index(data.get("entries", []) or [])).get(tid, {}).get(cand, {})
         effect, violation = release_stop_effect(cfg, state, t, cand, rel, put, log_ref, act,
                                                 probes_ok=bool(need) and all(have.get(k, {}).get("verdict") == "PASS" for k in need))
         if violation:
@@ -7215,7 +7461,7 @@ def release_effect_batch(cfg: Config, state: State, board: Any, run_id: str, r: 
     "выпущено K из N: <per card>"; per-card violations are joined into r["violation"]."""
     cards = release_cards(r)
     required = list(cfg.probes.get("required") or [])
-    probes = probes_index(data.get("entries", []) or [])
+    probes = fast_reverify_overlay(state, probes_index(data.get("entries", []) or []))
     tasks = {t["id"]: t for t in data.get("tasks", []) if isinstance(t, dict) and t.get("id")}
     if not isinstance(state.data.get("releases"), dict):
         state.data["releases"] = {}
@@ -8388,6 +8634,46 @@ def kaizen_gate(cfg: Config, state: State, now_: datetime, batch: list, accounts
     return None
 
 
+def kaizen_loss_name(value: Any) -> str:
+    """The taxonomy name (KAIZEN_LOSSES) an answer's loss field means, "" when none: case and spaces do not matter, a
+    leading number («7», «7. Брак») and the name without its parenthesis («Мура») are the same class."""
+    v = collapse(value).strip(" .,;:«»\"'").casefold()
+    if not v:
+        return ""
+    num = re.fullmatch(r"(\d{1,2})(?:(?:\s*[.):-]\s*|\s+)(.*))?", v)
+    if num:
+        i = int(num.group(1))
+        if not 1 <= i <= len(KAIZEN_LOSSES):
+            return ""
+        rest = (num.group(2) or "").strip()
+        name = KAIZEN_LOSSES[i - 1]
+        return name if not rest or kaizen_loss_name(rest) == name else ""
+    for name in KAIZEN_LOSSES:
+        if v in {name.casefold(), name.split(" (")[0].casefold()}:
+            return name
+    return ""
+
+
+def kaizen_loss_table_md() -> str:
+    """The 12 losses as a Markdown table (number, name, meaning on the conveyor) for the brief."""
+    rows = ["| № | Потеря | Что это на конвейере |", "|---|---|---|"]
+    rows += [f"| {i} | {name} | {meaning} |" for i, (name, meaning) in enumerate(KAIZEN_LOSS_TABLE, 1)]
+    return "\n".join(rows)
+
+
+def kaizen_loss_counts(incidents: list, hours: int = KAIZEN_LOSS_STATUS_HOURS) -> str:
+    """«Ожидание 2, Брак 1, вне списка 1» of incidents analysed in the last ``hours`` (taxonomy order), «нет» when none."""
+    cutoff = now() - timedelta(hours=hours)
+    counts: dict = {}
+    for v in incidents:
+        at = parse_ts(str(v.get("done_at") or "")) if isinstance(v, dict) and v.get("status") == "done" else None
+        if at and at >= cutoff:
+            name = kaizen_loss_name(v.get("loss")) or "вне списка"
+            counts[name] = counts.get(name, 0) + 1
+    parts = [f"{n} {counts[n]}" for n in (*KAIZEN_LOSSES, "вне списка") if counts.get(n)]
+    return ", ".join(parts) or "нет"
+
+
 def kaizen_line(cfg: Config, state: State, why: str | None, batch: list) -> str:
     """«Разбор потерь: разобрано N, ждут M, карточек-контрмер предложено K, последний отчёт …» plus what comes next."""
     ks = state.data.get("kaizen") if isinstance(state.data.get("kaizen"), dict) else {}
@@ -8409,6 +8695,7 @@ def kaizen_line(cfg: Config, state: State, why: str | None, batch: list) -> str:
         line += f", последний отчёт {last.get('report') or '—'}"
         if last.get("root_cause"):
             line += f" — корень: {clip(last['root_cause'], 100)}"
+    line += f"; потери за {KAIZEN_LOSS_STATUS_HOURS} ч: {kaizen_loss_counts(vals)}"
     if not running and batch:
         line += f" · далее {clip(batch[0][0], 60)}" + (f" и ещё {len(batch) - 1}" if len(batch) > 1 else "") + f": {why or 'запуск'}"
     return line
@@ -8659,7 +8946,8 @@ def brief_kaizen(cfg: Config, state: State, data: dict, incidents: list, report_
 1. Файл отчёта: {report_rel}
    Markdown: по каждому случаю — что произошло (со ссылками на время событий), пять «почему» до корня, класс потери, доказательства, есть ли контрмера и где. Создай папку, если её нет. Это новый файл этого разбора: пиши анализ заново, не копируй и не правь прошлые отчёты разбора потерь — прежний вывод не доказательство.
 2. Пять «почему»: спускайся до корня, который снимает изменение процесса или кода (правило стандарта, проверка в предпроверке, владелец жизненного цикла ресурса, мониторинг), а не «исполнитель ошибся» или «так получилось». Причина, а не симптом: если исполнитель чинил только пример из пробы, корень — почему правило не дошло до класса ошибок.
-3. Класс потери — ровно одно из: {", ".join(KAIZEN_LOSSES)}.
+3. Класс потери (поле loss) — ровно одно название из таблицы, как написано:
+{kaizen_loss_table_md()}
 4. Доказательства — время событий из журнала выше (ISO), поля карточки, аудиты, пути квитанций; не выдумывай фактов. Неизвестное назови неопределённостью и какой факт её снимет.
 5. Проверь, есть ли контрмера уже (стандарт конвейера, стандарт проекта, предпроверка, открытые карточки доски). Есть — exists true и where (файл и раздел или id карточки), карточку не предлагай.
 6. Только чтение: не меняй код, стандарты, конфигурацию, не пиши на доску, не коммить и не пушь; на внешних машинах — только команды чтения. Карточки-контрмеры создаст конвейер из твоего ответа.
@@ -8721,7 +9009,7 @@ def kaizen_proposals(items: dict) -> list:
             continue
         root = kaizen_root_key(x)
         p = by_root.setdefault(root, {"root": root, "card": dict(card, title=title, criterion=crit), "incidents": [],
-                                      "loss": collapse(x.get("loss")), "root_cause": clip(collapse(x.get("root_cause")), 300)})
+                                      "loss": kaizen_loss_name(x.get("loss")) or collapse(x.get("loss")), "root_cause": clip(collapse(x.get("root_cause")), 300)})
         p["incidents"].append(key)
     return list(by_root.values())
 
@@ -8761,7 +9049,7 @@ def kaizen_cards(cfg: Config, roots: dict, board: Any, tasks: list, proposals: l
         if p.get("root_cause"):
             fields["kaizen_why"] = p["root_cause"]
         if p.get("loss"):
-            fields["kaizen_loss"] = clip(p["loss"], 40)
+            fields["kaizen_loss"] = kaizen_loss_name(p["loss"]) or clip(f"вне списка: {p['loss']}", 40)
         if write:
             try:
                 board.write("task", cid, fields, 0, actor=actor)  # create-only: an id taken meanwhile is refused
@@ -8868,15 +9156,21 @@ def kaizen_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, d
         r["violation"] = f"разбор потерь: отчёт {rel or '?'} не записан ({len(keys)} случ.)"
         return f"разбор потерь: отчёт не записан ({rel or '?'}), случаев {len(keys)}, попытка до {KAIZEN_TRIES}"
     parts = [f"разбор потерь: отчёт {rel}, разобрано {len(items)} из {len(keys)}"]
+    bad_loss: list = []
     for k, x in items.items():
         cm = x.get("countermeasure") if isinstance(x.get("countermeasure"), dict) else {}
         loss = collapse(x.get("loss"))
+        name = kaizen_loss_name(loss)
         ks["incidents"][k].update({"status": "done", "done_at": iso(), "report": rel, "analysis_run": run_id,
                                    "root": kaizen_root_key(x), "root_cause": clip(collapse(x.get("root_cause")), 300),
-                                   "loss": loss if loss in KAIZEN_LOSSES else clip(loss, 40),
+                                   "loss": name or clip(loss, 40), "loss_known": bool(name),
                                    "countermeasure": {"exists": cm.get("exists") is True, "where": clip(collapse(cm.get("where")), 200)}})
-        if loss and loss not in KAIZEN_LOSSES:
-            parts.append(f"{clip(k, 50)}: класс потери «{clip(loss, 30)}» вне списка")
+        if not name:
+            # The incident stays analysed (root, countermeasure); the class outside the taxonomy is a violation.
+            bad_loss.append(f"{clip(k, 50)}: класс потери «{clip(loss, 30) or '(пусто)'}» вне списка 12 потерь")
+            parts.append(bad_loss[-1])
+    if bad_loss:
+        r["violation"] = "разбор потерь: " + "; ".join(bad_loss[:4])
     exist = sum(1 for k in items if ks["incidents"][k]["countermeasure"]["exists"])
     if exist:
         parts.append(f"контрмера уже есть у {exist}")
@@ -9115,7 +9409,8 @@ def kaizen_replay(cfg: Config, since_raw: str, dry_run: bool = False, brief_only
         "overview": len(overview), "overview_analysed": [k for k in items if k not in keys],
         "report": rel if ok else "", "dry_run": dry_run,
         "analysed": [{"key": k, "root": kaizen_root_key(x), "root_cause": clip(collapse(x.get("root_cause")), 300),
-                      "loss": collapse(x.get("loss")),
+                      "loss": kaizen_loss_name(x.get("loss")) or collapse(x.get("loss")),
+                      "loss_known": bool(kaizen_loss_name(x.get("loss"))),
                       "countermeasure_exists": (x.get("countermeasure") or {}).get("exists") is True if isinstance(x.get("countermeasure"), dict) else False,
                       "where": clip(collapse((x.get("countermeasure") or {}).get("where") if isinstance(x.get("countermeasure"), dict) else ""), 200)}
                      for k, x in items.items()],
@@ -9989,6 +10284,7 @@ def standing_lines(cfg: Config, a: Assessment, state: State | None = None) -> li
     if news_line(cfg, a):
         out.append(news_line(cfg, a))
     out.extend(feed_guard_status(state))
+    out.extend(fast_reverify_status(state))
     if state is not None and isinstance(state.data.get("base"), dict) and state.data["base"]:
         out.append(base_status(state.data["base"]))
     return out

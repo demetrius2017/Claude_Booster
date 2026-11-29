@@ -8528,14 +8528,14 @@ def test_kaizen_gate_batch_budget_and_yield(tmp_path):
     mod, cfg, state = _kaizen(tmp_path, KAIZEN_ON + "\nmax_incidents = 2")
     a = mod.assess({"tasks": [], "entries": []}, cfg, state)
     assert not _types(a, "kaizen") and a.metrics["kaizen"] == "случаев нет"
-    assert a.metrics["kaizen_line"] == "Разбор потерь: разобрано 0, ждут 0, карточек-контрмер предложено 0"
+    assert a.metrics["kaizen_line"] == "Разбор потерь: разобрано 0, ждут 0, карточек-контрмер предложено 0; потери за 24 ч: нет"
     for i in range(3):
         mod.kaizen_incident(cfg, state, "stopped", f"r{i}", candidate="v1", at=mod.iso(mod.now() - mod.timedelta(minutes=10 - i)))
     a = mod.assess({"tasks": [], "entries": []}, cfg, state)
     act = _types(a, "kaizen")
     assert len(act) == 1 and act[0]["incidents"] == ["stopped:r0:v1", "stopped:r1:v1"], a.actions  # oldest first, capped
     line = next(x for x in mod.standing_lines(cfg, a, state) if x.startswith("Разбор потерь"))
-    assert line == "Разбор потерь: разобрано 0, ждут 3, карточек-контрмер предложено 0 · далее stopped:r0:v1 и ещё 1: запуск", line
+    assert line == "Разбор потерь: разобрано 0, ждут 3, карточек-контрмер предложено 0; потери за 24 ч: нет · далее stopped:r0:v1 и ещё 1: запуск", line
     state.data["runs"]["kaizen-x"] = {"role": "kaizen", "task_id": "", "status": "running", "pid": 1, "dir": str(tmp_path),
                                       "started_at": mod.iso(), "account": "/tmp/acct-a", "incidents": ["stopped:r0:v1"]}
     a = mod.assess({"tasks": [], "entries": []}, cfg, state)
@@ -8616,7 +8616,8 @@ def test_kaizen_brief_carries_the_exact_evidence(tmp_path):
     for needle in ("- criterion: крит ТТ", "- result: собрано", "- blocker: архивный том мал", "- next: освободить место",
                    "release_stop_reason: Проверка места", "свободно 1,32 ГБ на /mnt/archive", "probe-api-ct-v1 · FAIL",
                    "TA01 не найден", "проверить класс подписей", '"kind": "cleanup"', '"run_id": "release-ct-1"', "proof-vm",
-                   f"1. Файл отчёта: {rel}", "пять «почему»".capitalize()[:4], "ожидание, переделка, брак, лишняя обработка, перепроизводство, перемещение, запасы",
+                   f"1. Файл отчёта: {rel}", "пять «почему»".capitalize()[:4], "| 1 | Перепроизводство |", "| 8 | Нереализованный потенциал | исполнитель чинит пример вместо класса",
+                   "| 11 | Потери информации | правило не записано в стандарт/бриф", "| 12 | Переделка | возврат на доработку",
                    "docs/lean_standard.md", ".claude/lean/precheck.py", "/api/workspace", '"countermeasure"', '"exists"', "Только чтение"):
         assert needle in brief, needle
     assert "старое вне окна" not in brief and "executor-other-1" not in brief and "чужой" not in brief
@@ -8770,12 +8771,12 @@ def test_kaizen_run_end_to_end_one_card_per_root_and_through_the_strategist(tmp_
         card = h.task("kaizen-archive-workdirs")
         assert card["status"] == "open" and card["proposed_by"] == "lean-kaizen" and card["tags"] == ["kaizen"]
         assert card["kaizen_root"] == "archive-workdir-lifecycle" and sorted(card["kaizen_incidents"].split(", ")) == ["stopped:ct:2a3afdc7", "stopped:rb:6aeff56a"]
-        assert card["evidence"] == [run["report"]] and card["kaizen_loss"] == "ожидание" and card["priority"] == "P1"
+        assert card["evidence"] == [run["report"]] and card["kaizen_loss"] == "Ожидание" and card["priority"] == "P1"
         st = h.state()["kaizen"]
         assert st["cards_total"] == 1 and st["roots"]["archive-workdir-lifecycle"]["card"] == "kaizen-archive-workdirs"
         pb = st["incidents"]["returns:pb:98a9d7e6"]
         assert pb["status"] == "done" and pb["countermeasure"] == {"exists": True, "where": "docs/lean_standard.md §Новость"}
-        assert pb["loss"] == "переделка" and pb["root"] == "news-slide-rule"
+        assert pb["loss"] == "Переделка" and pb["root"] == "news-slide-rule"
         assert any(x.startswith("сделано · strategize") and "kaizen-archive-workdirs" in x for x in out["actions"]), out["actions"]
         assert not any(x.startswith("сделано · dispatch kaizen-") for x in out["actions"])
         status_md = (h.root / "outputs" / "lean" / "status.md").read_text(encoding="utf-8")
@@ -8963,3 +8964,176 @@ def test_kaizen_replay_collects_past_incidents_and_dry_run_writes_nothing(tmp_pa
         assert bad.returncode == 2 and "нужен --replay" in bad.stderr
     finally:
         h.close()
+
+
+# ── fast re-verification after a clean base advance ([probes] fast_reverify) ──────────────────────────────────────
+
+def _fast_repo(root, card_files=("card.py",), base_files=("base.py",), card_text="карточка\nстрока 1\nстрока 2\nстрока 3\n"):
+    """O → P (card) and O → X (production); returns the commits and a git helper."""
+    def g(*args):
+        return _git(root, *args)
+    g("init", "-q"); g("config", "user.email", "t@example.test"); g("config", "user.name", "t")
+    g("checkout", "-q", "-b", "main")
+    for f in {*card_files, *base_files, "common.txt"}:
+        (root / f).write_text("строка 1\nстрока 2\nстрока 3\n", encoding="utf-8")
+    g("add", "-A"); g("commit", "-q", "-m", "O")
+    o = g("rev-parse", "HEAD")
+    for f in base_files:
+        (root / f).write_text("строка 1\nстрока 2\nстрока 3\nпроизводство\n", encoding="utf-8")
+    g("commit", "-q", "-am", "X")
+    x = g("rev-parse", "HEAD")
+    g("checkout", "-q", "-b", "card", o)
+    for f in card_files:
+        (root / f).write_text(card_text, encoding="utf-8")
+    g("commit", "-q", "-am", "P")
+    p = g("rev-parse", "HEAD")
+    return {"O": o, "X": x, "P": p}, g
+
+
+def _pass(tid, cand, kind):
+    return {"kind": "audit", "id": f"probe-{kind}-{tid}-{cand[:7]}", "task_id": tid, "candidate": cand, "verdict": "PASS"}
+
+
+def _fast_setup(tmp_path, extra="", **kw):
+    mod, cfg, state = _offline(tmp_path, extra_toml=extra)
+    cfg.enforce = True
+    c, g = _fast_repo(cfg.root, **kw)
+    entries = [dict(_pass("export", c["P"], k), updated_at=_at(mod, -1)) for k in ("ui", "api")]
+    state.data["base"] = {"version": c["O"], "source": "доска"}
+    card = _ready(c["P"])
+    a = mod.assess({"tasks": [card], "entries": entries}, cfg, state)
+    assert "release_ok" in [x["type"] for x in a.actions if x["task_id"] == "export"], a.actions
+    assert state.data["pass_seen"]["export"]["candidate"] == c["P"]
+    state.data["base"] = {"version": c["X"], "source": "доска"}  # a release moved production
+    return mod, cfg, state, c, g, entries
+
+
+def _probes_for(a):
+    return sorted(x["probe"] for x in a.actions if x["task_id"] == "export" and x["type"] == "probe")
+
+
+def test_fast_reverify_clean_disjoint_merge_dispatches_only_the_api_probe(tmp_path):
+    mod, cfg, state, c, g, entries = _fast_setup(tmp_path)
+    g("merge", "-q", "--no-edit", c["X"])
+    n = g("rev-parse", "HEAD")
+    card = _ready(n, version=5)
+    a = mod.assess({"tasks": [card], "entries": entries}, cfg, state)
+    assert _probes_for(a) == ["api"], a.actions
+    rec = state.data["fast_reverify"]["export"]
+    assert rec["ok"] and rec["from"] == c["P"] and rec["to"] == n and sorted(rec["carried"]) == ["ui"], rec
+    assert rec["base_files"] == ["base.py"] and rec["cand_files"] == ["card.py"] and rec["fresh"] == ["api"]
+    lines = mod.fast_reverify_status(state)
+    assert len(lines) == 1 and lines[0].startswith("Быстрая перепроверка: export:") and "base.py" in lines[0] \
+        and "card.py" in lines[0] and "PASS перенесены: ui" in lines[0] and "свежая проба: api" in lines[0], lines
+    # The fresh api PASS completes the set: the card may be released on N, and a release on N is not «without PASS».
+    entries2 = [*entries, dict(_pass("export", n, "api"), updated_at=_at(mod, 0))]
+    a = mod.assess({"tasks": [card], "entries": entries2}, cfg, state)
+    assert "release_ok" in [x["type"] for x in a.actions if x["task_id"] == "export"] and not _probes_for(a), a.actions
+    probes = mod.fast_reverify_overlay(state, mod.probes_index(entries2))
+    assert probes["export"][n]["ui"]["carried_from"] == c["P"] and "carried_from" not in probes["export"][n]["api"]
+    rel = dict(card, status="released", released_at=_at(mod, 0), release_evidence="выпуск")
+    a = mod.assess({"tasks": [rel], "entries": entries2}, cfg, state)
+    assert not [v for v in a.violations if "export" in v and "PASS" in v], a.violations
+    # The criterion is rewritten while ready on N: the carried ui PASS is retired, both probes again.
+    mod2, cfg2, st, c2, g2, e2 = _fast_setup(tmp_path / "again")
+    g2("merge", "-q", "--no-edit", c2["X"])
+    n2 = g2("rev-parse", "HEAD")
+    a = mod2.assess({"tasks": [_ready(n2, version=5)], "entries": e2}, cfg2, st)
+    assert _probes_for(a) == ["api"]
+    a = mod2.assess({"tasks": [_ready(n2, version=6, criterion="новый критерий")], "entries": e2}, cfg2, st)
+    assert not st.data["fast_reverify"]["export"]["ok"] and "ui" in _probes_for(a), a.actions
+
+
+def test_fast_reverify_overlapping_file_needs_both_probes(tmp_path):
+    mod, cfg, state, c, g, entries = _fast_setup(tmp_path, card_files=("card.py", "shared.py"), base_files=("shared.py",))
+    # Both sides touch shared.py on different lines: git merges cleanly, but production changed a file the card changed.
+    (cfg.root / "shared.py").write_text("карточка\nстрока 1\nстрока 2\nстрока 3\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(cfg.root), "merge", "-q", "--no-edit", c["X"]], check=True, capture_output=True)
+    n = g("rev-parse", "HEAD")
+    a = mod.assess({"tasks": [_ready(n, version=5)], "entries": entries}, cfg, state)
+    assert _probes_for(a) == ["api", "ui"], a.actions
+    rec = state.data["fast_reverify"]["export"]
+    assert not rec["ok"] and rec["common"] == ["shared.py"] and "одни файлы" in rec["why"], rec
+    assert mod.fast_reverify_status(state)[0].startswith("Полная перепроверка: export:")
+
+
+def test_fast_reverify_changed_criterion_needs_both_probes(tmp_path):
+    mod, cfg, state, c, g, entries = _fast_setup(tmp_path)
+    g("merge", "-q", "--no-edit", c["X"])
+    n = g("rev-parse", "HEAD")
+    a = mod.assess({"tasks": [_ready(n, version=5, criterion="другой критерий")], "entries": entries}, cfg, state)
+    assert _probes_for(a) == ["api", "ui"], a.actions
+    assert "критерий" in state.data["fast_reverify"]["export"]["why"]
+
+
+def test_fast_reverify_conflict_non_merge_or_edited_merge_needs_both_probes(tmp_path):
+    # Non-merge: the card's change replayed on production (cherry-pick shape).
+    mod, cfg, state, c, g, entries = _fast_setup(tmp_path)
+    g("checkout", "-q", "-b", "replay", c["X"])
+    g("cherry-pick", c["P"])
+    n = g("rev-parse", "HEAD")
+    a = mod.assess({"tasks": [_ready(n, version=5)], "entries": entries}, cfg, state)
+    assert _probes_for(a) == ["api", "ui"] and "не слияние" in state.data["fast_reverify"]["export"]["why"], a.actions
+    # A merge with an edit hidden in it: its tree is not the clean merge.
+    mod, cfg, state, c, g, entries = _fast_setup(tmp_path / "edited")
+    g("merge", "-q", "--no-edit", "--no-commit", c["X"])
+    (cfg.root / "common.txt").write_text("правка в слиянии\n", encoding="utf-8")
+    g("add", "-A"); g("commit", "-q", "--no-edit")
+    n = g("rev-parse", "HEAD")
+    a = mod.assess({"tasks": [_ready(n, version=5)], "entries": entries}, cfg, state)
+    assert _probes_for(a) == ["api", "ui"] and "дерево" in state.data["fast_reverify"]["export"]["why"], a.actions
+    # A conflict resolved by hand in the same file.
+    mod, cfg, state, c, g, entries = _fast_setup(tmp_path / "conflict", card_files=("same.py",), base_files=("same.py",),
+                                                 card_text="строка 1\nстрока 2\nстрока 3\nкарточка\n")
+    subprocess.run(["git", "-C", str(cfg.root), "merge", "-q", "--no-edit", c["X"]], capture_output=True)
+    (cfg.root / "same.py").write_text("решено\n", encoding="utf-8")
+    g("add", "-A"); g("commit", "-q", "--no-edit")
+    n = g("rev-parse", "HEAD")
+    a = mod.assess({"tasks": [_ready(n, version=5)], "entries": entries}, cfg, state)
+    assert _probes_for(a) == ["api", "ui"] and "конфликт" in state.data["fast_reverify"]["export"]["why"], a.actions
+
+
+def test_fast_reverify_empty_list_disables_and_config_is_validated(tmp_path):
+    mod, cfg, state, c, g, entries = _fast_setup(tmp_path, extra="[probes]\nfast_reverify = []")
+    g("merge", "-q", "--no-edit", c["X"])
+    n = g("rev-parse", "HEAD")
+    a = mod.assess({"tasks": [_ready(n, version=5)], "entries": entries}, cfg, state)
+    assert _probes_for(a) == ["api", "ui"] and "export" not in state.data.get("fast_reverify", {}), a.actions
+    with pytest.raises(Exception, match="probes.fast_reverify"):
+        _offline(tmp_path / "bad", extra_toml="[probes]\nfast_reverify = [\"db\"]")
+
+
+def test_kaizen_loss_taxonomy_names_validation_and_24h_counts(tmp_path):
+    mod, cfg, state = _kaizen(tmp_path, board="enforce = true")
+    assert len(mod.KAIZEN_LOSSES) == 12 and mod.KAIZEN_LOSSES[0] == "Перепроизводство" and mod.KAIZEN_LOSSES[-1] == "Переделка"
+    assert mod.KAIZEN_LOSSES[8] == "Мура (неравномерность)" and mod.KAIZEN_LOSSES[10] == "Потери информации"
+    assert [mod.kaizen_loss_name(x) for x in ("7", "7. Брак", "мура", "ожидание", "перемещение", "13", "")] == \
+        ["Брак", "Брак", "Мура (неравномерность)", "Ожидание", "", "", ""]
+    for tid in ("a", "b"):
+        mod.kaizen_incident(cfg, state, "stopped", tid, candidate="v1")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    rel = "reports/kaizen/y.md"
+    (cfg.root / "reports" / "kaizen").mkdir(parents=True)
+    ans = [dict(ARCHIVE_ANSWER, key="stopped:a:v1", loss="11. Потери информации"),
+           dict(ARCHIVE_ANSWER, key="stopped:b:v1", loss="перемещение", countermeasure={"exists": True, "where": "x"})]
+    (cfg.root / rel).write_text("# r\n```json\n" + json.dumps({"incidents": ans}, ensure_ascii=False) + "\n```\n", encoding="utf-8")
+    r = {"role": "kaizen", "dir": str(run_dir), "report": rel, "started_at": mod.iso(mod.now() - mod.timedelta(minutes=5)),
+         "incidents": ["stopped:a:v1", "stopped:b:v1"]}
+
+    class FakeBoard:
+        writes = []
+
+        def write(self, kind, key, fields, version=None, actor=None):
+            self.writes.append((key, fields, actor))
+            return {"record": {"id": key, "version": 1}}
+    board = FakeBoard()
+    effect = mod.kaizen_effect(cfg, state, board, "kaizen-1", r, {"tasks": [], "entries": []})
+    inc = mod.kaizen_state(state)["incidents"]
+    assert inc["stopped:a:v1"]["loss"] == "Потери информации" and inc["stopped:b:v1"]["status"] == "done", inc
+    assert "«перемещение» вне списка 12 потерь" in r["violation"] and "stopped:b:v1" in r["violation"], effect
+    assert board.writes and board.writes[0][1]["kaizen_loss"] == "Потери информации"
+    line = mod.kaizen_line(cfg, state, None, [])
+    assert line.endswith("потери за 24 ч: Потери информации 1, вне списка 1"), line
+    inc["stopped:a:v1"]["done_at"] = mod.iso(mod.now() - mod.timedelta(hours=30))
+    assert mod.kaizen_line(cfg, state, None, []).endswith("потери за 24 ч: вне списка 1")
