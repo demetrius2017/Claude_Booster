@@ -8860,8 +8860,9 @@ def kaizen_overview_line(data: dict, inc: dict) -> str:
 def kaizen_recurring_fails(data: dict, tids: set, since: datetime) -> list:
     """Return reasons shared by many cards (replay): word triples of FAIL audits (result + next) since ``since`` of
     the window's cards, counted by distinct card; the triples found on ≥ KAIZEN_RECURRING_MIN cards, most cards first,
-    one line each with the shortest sentence that carries it and the cards. Numbers and short words are ignored, a
-    sentence already shown is not shown again. A cause repeated across cards is then visible at once even when each
+    one line each with the shortest sentence that carries it, the cards and each card's first FAIL version with it
+    (the exact candidate the analyst reads with git show). Numbers and short words are ignored, a sentence already
+    shown is not shown again. A cause repeated across cards is then visible at once even when each
     card's own evidence names only its subject. Never raises."""
     word = re.compile(r"[^\W\d_]{3,}", re.U)
     grams: dict = {}
@@ -8876,23 +8877,53 @@ def kaizen_recurring_fails(data: dict, tids: set, since: datetime) -> list:
         for sent in re.split(r"(?<=[.!?])\s+", text):
             ws = [w.casefold() for w in word.findall(sent)]
             for i in range(len(ws) - 2):
-                g = grams.setdefault(" ".join(ws[i:i + 3]), [set(), sent, []])
+                g = grams.setdefault(" ".join(ws[i:i + 3]), [set(), sent, [], {}])
                 g[0].add(str(e["task_id"]))
                 g[2].append(at)
+                cand = collapse(e.get("candidate"))
+                if cand and (str(e["task_id"]) not in g[3] or at < g[3][str(e["task_id"])][0]):
+                    g[3][str(e["task_id"])] = (at, cand)  # the card's first FAIL version with the phrase
                 if len(sent) < len(g[1]):
                     g[1] = sent
-    ranked = sorted(((len(c), g, c, sent, ts) for g, (c, sent, ts) in grams.items() if len(c) >= KAIZEN_RECURRING_MIN),
+    ranked = sorted(((len(c), g, c, sent, ts, vs) for g, (c, sent, ts, vs) in grams.items() if len(c) >= KAIZEN_RECURRING_MIN),
                     key=lambda x: (-x[0], x[1]))
     out, seen = [], set()
-    for n, g, cards, sent, ts in ranked:
+    for n, g, cards, sent, ts, vs in ranked:
         if sent in seen:
             continue
         seen.add(sent)
         span = f"{iso(min(ts))[:16]}…{iso(max(ts))[:16]}"
-        out.append(f"- «{clip(sent, 180)}» — {n} карточек, {span}: {clip(', '.join(sorted(cards)), 500)}")
+        line = f"- «{clip(sent, 180)}» — {n} карточек, {span}: {clip(', '.join(sorted(cards)), 500)}"
+        if vs:
+            line += " · первые версии с FAIL: " + clip(", ".join(f"{t}@{vs[t][1][:12]}" for t in sorted(vs)), 700)
+        out.append(line)
         if len(out) >= KAIZEN_RECURRING_MAX:
             break
     return out
+
+
+def kaizen_file_age(root: Path, ref: str) -> str:
+    """When a countermeasure file last changed, for the analyst to compare with the incidents' time: the last commit
+    of ``ref`` (a path, or the first token of a command that is a file under ``root``) when git tracks it, otherwise
+    the file's modification time marked as such (no history: earlier content is unknown). "" when no file is found.
+    Never raises."""
+    try:
+        path = Path(ref).expanduser()
+        if not path.is_absolute():
+            path = root / ref
+        if not path.is_file():
+            hit = [w for w in str(ref).split() if (root / w).is_file() or Path(w).expanduser().is_file()]
+            if not hit:
+                return ""
+            path = Path(hit[0]).expanduser() if Path(hit[0]).expanduser().is_absolute() else root / hit[0]
+        code, out = _git_out(path.parent, "log", "-1", "--format=%cI", "--", path.name)
+        if code == 0 and out:
+            dirty = _git_out(path.parent, "status", "--porcelain", "--", path.name)[1]
+            return f"последний коммит {out[:19]}" + (", есть незакоммиченные правки" if dirty else "")
+        mt = datetime.fromtimestamp(path.stat().st_mtime).astimezone()
+        return f"не в git, файл изменён {iso(mt)[:19]} — что в нём было раньше, по истории не узнать"
+    except (OSError, ValueError):
+        return ""
 
 
 def brief_kaizen(cfg: Config, state: State, data: dict, incidents: list, report_rel: str, overview: list | None = None,
@@ -8915,18 +8946,25 @@ def brief_kaizen(cfg: Config, state: State, data: dict, incidents: list, report_
                  "нескольких карточек — это общий корень процесса (одно правило, одна проверка, один владелец), а не "
                  "особенность карточки. Серия, где каждая следующая проба находит ту же ошибку на новом примере, — тоже "
                  "корень процесса (чинят пример, а не класс), а не только предметная причина. Такой корень назови, даже "
-                 "если подробно разобран один случай; случаи из обзора с этим корнем можно добавить в JSON их ключом.")
+                 "если подробно разобран один случай; случаи из обзора с этим корнем можно добавить в JSON их ключом. "
+                 "Каждую повторяющуюся причину возврата разбери до корня: прочитай саму версию, на которой она впервые "
+                 "упала (git show <версия>:<путь> в корне проекта, только чтение), и сравни с версией, где та же проверка "
+                 "прошла. Одна фраза у нескольких карточек — уже факт; «по фразе не установить» допустимо, только если "
+                 "чтение этих версий не дало ответа, и тогда назови прочитанные версии.")
     ks = state.data.get("kaizen") if isinstance(state.data.get("kaizen"), dict) else {}
     roots = ks.get("roots") if isinstance(ks.get("roots"), dict) else {}
     known = [f"- {k} — {clip(v.get('title'), 100)} (карточка {v.get('card') or '—'})" for k, v in roots.items()
              if isinstance(v, dict)][-20:]
     std = str(((cfg.raw or {}).get("standard") or {}).get("path") or "") if isinstance((cfg.raw or {}).get("standard"), dict) else ""
     pre = str(cfg.release.get("precheck_cmd") or "")
-    where = [f"- стандарт конвейера: {Path.home() / '.claude' / 'commands' / 'lean.md'}"]
+    def aged(label: str, ref: str) -> str:
+        age = kaizen_file_age(cfg.root, ref)
+        return f"- {label}: {ref}" + (f" ({age})" if age else "")
+    where = [aged("стандарт конвейера", str(Path.home() / '.claude' / 'commands' / 'lean.md'))]
     if std:
-        where.append(f"- стандарт проекта: {std}")
+        where.append(aged("стандарт проекта", std))
     if pre:
-        where.append(f"- предпроверка выпуска (release.precheck_cmd): {pre}")
+        where.append(aged("предпроверка выпуска (release.precheck_cmd)", pre))
     where.append(f"- карточки на доске: GET {cfg.url}/api/workspace (open / in_progress / hold с тем же смыслом — контрмера уже есть)")
     limit = int(cfg.kaizen["max_cards"])
     keys = ", ".join(inc["key"] for inc in incidents)
@@ -8949,7 +8987,7 @@ def brief_kaizen(cfg: Config, state: State, data: dict, incidents: list, report_
 3. Класс потери (поле loss) — ровно одно название из таблицы, как написано:
 {kaizen_loss_table_md()}
 4. Доказательства — время событий из журнала выше (ISO), поля карточки, аудиты, пути квитанций; не выдумывай фактов. Неизвестное назови неопределённостью и какой факт её снимет.
-5. Проверь, есть ли контрмера уже (стандарт конвейера, стандарт проекта, предпроверка, открытые карточки доски). Есть — exists true и where (файл и раздел или id карточки), карточку не предлагай.
+5. Проверь, есть ли контрмера уже (стандарт конвейера, стандарт проекта, предпроверка, открытые карточки доски). Есть — exists true и where (файл и раздел или id карточки), карточку не предлагай. Контрмера, которая есть сейчас, не объясняет случай сама по себе: установи, действовала ли она к первому случаю (история git, время изменения файла выше, время создания карточки). Появилась позже или неизвестно — корень в том, что правила или проверки тогда не было или она не дошла до исполнителя и проб, а нынешняя контрмера — его исправление (exists true, where).
 6. Только чтение: не меняй код, стандарты, конфигурацию, не пиши на доску, не коммить и не пушь; на внешних машинах — только команды чтения. Карточки-контрмеры создаст конвейер из твоего ответа.
 7. Несколько случаев с одним корнем — одинаковый root и одна и та же карточка (одинаковый id). Всего новых карточек — не больше {limit}.
 8. Время — не больше {float(cfg.kaizen['max_minutes']):g} мин.

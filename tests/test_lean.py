@@ -8632,15 +8632,29 @@ def test_kaizen_brief_carries_the_exact_evidence(tmp_path):
     assert "### returns:other" not in brief and "10. Сначала сравни все случаи" in brief
     since = mod.parse_ts("2026-11-29T00:00:00+01:00")
     news = [{"id": f"probe-ui-{t}-v1", "kind": "audit", "task_id": t, "verdict": "FAIL", "updated_at": f"2026-11-29T1{i}:00:00+01:00",
-             "result": f"Расчёт {i}/{i} совпал. Новость FAIL: лента показывает «Не удалось загрузить выпуск».", "next": "Повтор."}
+             "result": f"Расчёт {i}/{i} совпал. Новость FAIL: лента показывает «Не удалось загрузить выпуск».", "next": "Повтор.",
+             "candidate": f"{i}abcdef0123456789"}
             for i, t in enumerate(("a1", "b2", "c3"))]
+    news.append(dict(news[0], updated_at="2026-11-29T13:00:00+01:00", candidate="later99"))  # a later FAIL of a1: first one shown
     old = dict(news[0], task_id="d4", updated_at="2026-11-28T10:00:00+01:00")  # before the window: not counted
     rec = mod.kaizen_recurring_fails({"entries": news + [old, dict(news[0], task_id="zz")]}, {"a1", "b2", "c3", "d4"}, since)
     assert len(rec) == 1 and rec[0].startswith("- «Новость FAIL: лента показывает «Не удалось загрузить выпуск».» — 3 карточек, "), rec
-    assert rec[0].endswith(": a1, b2, c3") and "2026-11-29T10:00…2026-11-29T12:00" in rec[0]
+    assert rec[0].endswith(" · первые версии с FAIL: a1@0abcdef01234, b2@1abcdef01234, c3@2abcdef01234"), rec[0]
+    assert ": a1, b2, c3 · " in rec[0] and "2026-11-29T10:00…2026-11-29T13:00" in rec[0] and "later99" not in rec[0]
     assert mod.kaizen_recurring_fails({"entries": news[:2]}, {"a1", "b2"}, since) == []
     brief = mod.brief_kaizen(cfg, state, {"tasks": [card], "entries": entries}, incs, rel, over, rec)
     assert "## Повторяющиеся причины возвратов окна (FAIL-аудиты, одна фраза у ≥3 карточек)\n- «Новость FAIL" in brief
+    assert "git show <версия>:<путь>" in brief and "действовала ли она к первому случаю" in brief
+    # Countermeasure files carry their age: an untracked file its mtime (no history), a missing one nothing.
+    pre = cfg.root / ".claude" / "lean" / "precheck.py"
+    pre.parent.mkdir(parents=True, exist_ok=True)
+    pre.write_text("print(1)\n", encoding="utf-8")
+    mod.os.utime(pre, (1795950000, 1795950000))
+    age = mod.kaizen_file_age(cfg.root, "python3 .claude/lean/precheck.py")
+    assert age.startswith("не в git, файл изменён " + mod.iso(mod.datetime.fromtimestamp(1795950000).astimezone())[:19]), age
+    assert mod.kaizen_file_age(cfg.root, "нет/такого.md") == ""
+    if cfg.release.get("precheck_cmd"):
+        assert f"({age})" in mod.brief_kaizen(cfg, state, {"tasks": [card], "entries": entries}, incs, rel)
     # A root analysed earlier is listed for reuse (one root, one card).
     mod.kaizen_state(state)["roots"]["archive-workdir-lifecycle"] = {"card": "kaizen-archive", "title": "Владелец рабочих папок"}
     assert "- archive-workdir-lifecycle — Владелец рабочих папок (карточка kaizen-archive)" in mod.brief_kaizen(cfg, state, {"tasks": [card], "entries": []}, incs, rel)
