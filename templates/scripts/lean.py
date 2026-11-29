@@ -10699,7 +10699,9 @@ def cleanup_pass(cfg: Config, state: State, force: bool = False) -> dict | None:
 
 
 # ── process reaper ([cleanup] processes): what finished runs of THIS project left running ──
-PROC_ENV_KEYS = ("LEAN_PROJECT_ID", "LEAN_RUN_ID", "CODEX_THREAD_ID", "LEAN_RESOURCE")
+# TMUX / CLAUDECODE mark the owner's own sessions: conveyor workers get a filtered env (MIN_ENV + LEAN_*), so neither
+# reaches a run unless pass_env lists it, and a claude worker's tools also carry LEAN_RUN_ID.
+PROC_ENV_KEYS = ("LEAN_PROJECT_ID", "LEAN_RUN_ID", "CODEX_THREAD_ID", "LEAN_RESOURCE", "TMUX", "CLAUDECODE")
 PROC_SELF_NAMES = ("lean.py", "lean_dash.py", "lean_board.py")  # the conveyor itself is never a candidate
 PROC_SHARED_NAMES = ("limactl", "colima", "ssh-agent", "tmux")  # shared managers a run may start: never candidates
 PROC_ANDON = 20               # orphans found in one pass above this raise an andon line in lean-status
@@ -10707,6 +10709,7 @@ PROC_TERM_WAIT = 5.0          # seconds between SIGTERM and SIGKILL of the survi
 PROC_LIST_TIMEOUT = 30        # seconds for one ps / lsof call
 _PS_LINE = re.compile(r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d{4})\s?(.*)$")
 _PROC_ENV = re.compile(r"(?:^|\s)(" + "|".join(PROC_ENV_KEYS) + r")=(\S*)")
+_PROC_ENV_SEEN = re.compile(r"(?:^|\s)(?:PATH|HOME|USER|TMPDIR|SHELL|LOGNAME)=")  # an environment was printed at all
 _THREAD_CACHE: dict[str, tuple[float, str]] = {}
 
 
@@ -10740,29 +10743,35 @@ def list_processes() -> list[dict]:
             continue
         procs.append({"pid": int(m.group(1)), "ppid": int(m.group(2)), "uid": int(m.group(3)),
                       "age": parse_etime(m.group(4)), "tty": m.group(5), "lstart": " ".join(m.group(6).split()),
-                      "command": m.group(7).strip(), "env": {}, "cwd": ""})
+                      "command": m.group(7).strip(), "env": {}, "env_ok": False, "cwd": ""})
     mine = {p["pid"]: p for p in procs if p["uid"] == uid}
     if sys.platform.startswith("linux") and os.path.isdir("/proc/self"):
         for pid, p in mine.items():
             try:
                 raw = Path(f"/proc/{pid}/environ").read_bytes().decode("utf-8", "replace").split("\0")
                 p["env"] = {k: v for k, _, v in (x.partition("=") for x in raw) if k in PROC_ENV_KEYS}
+                p["env_ok"] = True
                 p["cwd"] = os.readlink(f"/proc/{pid}/cwd")
             except OSError:
                 pass
         return procs
-    try:
-        envs = subprocess.run(["ps", "-ax", "-E", "-ww", "-o", "pid=,command="], capture_output=True, text=True,
-                              errors="replace", timeout=PROC_LIST_TIMEOUT, env=env_c).stdout
-    except (OSError, subprocess.SubprocessError):
-        envs = ""
+    try:  # without environments the identity rules (foreign thread / project, LEAN_RESOURCE, TMUX) are blind: fail closed
+        res = subprocess.run(["ps", "-ax", "-E", "-ww", "-o", "pid=,command="], capture_output=True, text=True,
+                             errors="replace", timeout=PROC_LIST_TIMEOUT, env=env_c)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise LeanError(f"ps -E не прочитался: {error}")
+    if res.returncode != 0 or not res.stdout.strip():
+        raise LeanError(f"ps -E не прочитался: код {res.returncode} {clip(res.stderr, 200)}")
+    envs = res.stdout
     for line in envs.splitlines():
         m = re.match(r"^\s*(\d+)\s(.*)$", line)
         p = mine.get(int(m.group(1))) if m else None
         full = m.group(2).lstrip() if m else ""
         if p is None or not p["command"] or not full.startswith(p["command"]):
             continue  # no env rather than an env parsed out of a command line
-        p["env"] = dict(_PROC_ENV.findall(full[len(p["command"]):]))
+        tail = full[len(p["command"]):]
+        p["env"] = dict(_PROC_ENV.findall(tail))
+        p["env_ok"] = bool(_PROC_ENV_SEEN.search(tail))  # macOS prints no env for platform binaries (/bin/zsh, sleep)
     try:
         cwds = subprocess.run(["lsof", "-a", "-u", str(uid), "-d", "cwd", "-Fpn"], capture_output=True, text=True,
                               errors="replace", timeout=PROC_LIST_TIMEOUT).stdout
@@ -10808,33 +10817,86 @@ def run_threads(cfg: Config) -> dict[str, str]:
     return out
 
 
+def proc_foreign(env: dict, slug: str, threads: dict[str, str]) -> bool:
+    """An identity that is not this project's conveyor: TMUX (an interactive session: workers never get it, so a run's
+    thread resumed by hand in tmux stays too); a CODEX_THREAD_ID that is none of its runs (the owner's codex) — a
+    thread of its runs decides on its own, since workers overwrite LEAN_PROJECT_ID / LEAN_RUN_ID for their labels;
+    without a thread, another project's LEAN_PROJECT_ID or CLAUDECODE without LEAN_RUN_ID (the owner's Claude Code; a
+    claude worker's tools keep LEAN_RUN_ID)."""
+    env = env or {}
+    if env.get("TMUX"):
+        return True
+    if env.get("CODEX_THREAD_ID"):
+        return env["CODEX_THREAD_ID"] not in threads
+    return bool((env.get("LEAN_PROJECT_ID") and env["LEAN_PROJECT_ID"] != slug)
+                or (env.get("CLAUDECODE") and not env.get("LEAN_RUN_ID")))
+
+
+def reap_runs(cfg: Config, state: State) -> dict:
+    """What the reaper knows about this project's runs: {live, finished, live_pids, live_tasks, known_tasks, unknown}.
+    finished = run ids in state["runs"] with a status other than running (only those are proven over); unknown = run
+    folders state does not know (CLI kaizen / strategy-audit runs, a spawn not yet saved). Refuses (LeanError) when
+    runs/ has folders but state has no runs: a state.json that did not load must not make every run look finished."""
+    runs = state.data.get("runs") if isinstance(state.data.get("runs"), dict) else {}
+    try:
+        dirs = {d.name for d in os.scandir(cfg.state_dir / "runs") if d.is_dir()}
+    except OSError:
+        dirs = set()
+    if dirs and not runs:
+        raise LeanError(f"уборка процессов: в {cfg.state_dir / 'runs'} {len(dirs)} запусков, а state.json без runs — "
+                        "состояние не прочитано, процессы не трогаю")
+    live = {k for k, r in runs.items() if isinstance(r, dict) and r.get("status") == "running"}
+    finished = {k for k, r in runs.items() if isinstance(r, dict) and r.get("status") and r.get("status") != "running"}
+    live_pids, live_tasks, known_tasks = set(), set(), set(str(k) for k in (state.data.get("tasks") or {}))
+    for rid, r in runs.items():
+        if not isinstance(r, dict):
+            continue
+        cards = {k for k in release_cards(r) if k} | ({str(r["task_id"])} if r.get("task_id") else set())
+        known_tasks |= cards
+        if rid in live:
+            live_tasks |= cards
+            try:
+                live_pids.add(int(r.get("pid")))
+            except (TypeError, ValueError):
+                pass
+    return {"live": live, "finished": finished, "live_pids": live_pids, "live_tasks": live_tasks,
+            "known_tasks": known_tasks, "unknown": dirs - set(runs)}
+
+
+def proc_run(env: dict, slug: str, threads: dict[str, str]) -> str:
+    """The run id a process proves it belongs to: the run of its CODEX_THREAD_ID (exact: a thread id is unique and
+    workers do not touch it), else LEAN_RUN_ID with this project's LEAN_PROJECT_ID and no thread; "" when none."""
+    env = env or {}
+    if env.get("CODEX_THREAD_ID"):
+        return threads.get(env["CODEX_THREAD_ID"], "")
+    if env.get("LEAN_PROJECT_ID") == slug and env.get("LEAN_RUN_ID"):
+        return str(env["LEAN_RUN_ID"])
+    return ""
+
+
 def reap_candidates(cfg: Config, state: State, procs: list[dict], threads: dict[str, str],
                     self_pid: int | None = None) -> tuple[list[dict], dict]:
     """Processes the conveyor of THIS project started whose run is over: (candidates, counts). Owned when
     (a) env LEAN_PROJECT_ID = cfg.slug with a LEAN_RUN_ID, (b) env CODEX_THREAD_ID = the thread of one of this
-    project's runs, or (c) the command line or cwd lies under <root>/outputs/lean/<task>/ (task = next segment).
-    Kept: another uid; another project's LEAN_PROJECT_ID; a CODEX_THREAD_ID that is not this project's (the owner's
-    own codex sessions) — it outranks (c), also on an ancestor; LEAN_RESOURCE on it or an ancestor (a shared VM or
-    slot outlives the run that opened it); a (c) match with a terminal (started by hand); a live owning run (for (c):
-    any live run on that task); a live run's pid as itself or an ancestor; age within cleanup.process_grace_minutes;
-    lean itself (lean.py, lean_dash.py, lean_board.py), scripts/goal_monitor*.py, pid ≤ 1, this process and its
-    ancestors. A candidate under another candidate goes with it (descendants are collected by reap_targets)."""
+    project's runs, or (c) the command line or cwd lies under <root>/outputs/lean/<task>/ where <task> is a task id
+    state knows (shared folders such as dash/ or prod-runs/ are never a match).
+    Kept: another uid; a foreign identity (proc_foreign: the owner's codex / Claude Code / tmux, another project) on
+    it, an ancestor or a descendant — it outranks (c); LEAN_RESOURCE on it or an ancestor (a shared VM or slot
+    outlives the run that opened it); a terminal on it or an ancestor (started by hand); lean itself or goal_monitor as
+    it or an ancestor; an owning run that is live or that state does not know as finished (for (c): any live or
+    unknown run on that task; a descendant proving a live or unknown run); a live run's pid as itself or an ancestor;
+    age within cleanup.process_grace_minutes; a (c) match whose own environment is unreadable (macOS: /bin/zsh) unless
+    a readable descendant proves a finished run of this project; pid ≤ 1, this process and its ancestors. A candidate
+    under another candidate goes with it (descendants are collected by reap_targets)."""
     c = cfg.cleanup
     uid = os.getuid()
     me = os.getpid() if self_pid is None else self_pid
     by_pid = {p["pid"]: p for p in procs}
-    runs = state.data.get("runs") or {}
-    live = set(live_run_ids(state))
-    live_pids, live_tasks = set(), set()
-    for rid in live:
-        r = runs.get(rid) or {}
-        try:
-            live_pids.add(int(r.get("pid")))
-        except (TypeError, ValueError):
-            pass
-        live_tasks.update(k for k in release_cards(r) if k)
-        if r.get("task_id"):
-            live_tasks.add(str(r["task_id"]))
+    kids: dict[int, list[dict]] = {}
+    for p in procs:
+        kids.setdefault(p["ppid"], []).append(p)
+    rs = reap_runs(cfg, state)
+    live, finished, live_pids = rs["live"], rs["finished"], rs["live_pids"]
     markers = sorted({str(cfg.root).rstrip("/") + "/outputs/lean/", str(Path(cfg.root).resolve()) + "/outputs/lean/"})
 
     def chain(p: dict) -> list[dict]:
@@ -10845,8 +10907,22 @@ def reap_candidates(cfg: Config, state: State, procs: list[dict], threads: dict[
             cur = by_pid.get(cur["ppid"])
         return out
 
+    def below(p: dict) -> list[dict]:
+        out, seen, stack = [], {p["pid"]}, list(kids.get(p["pid"], []))
+        while stack and len(out) < 1024:
+            x = stack.pop()
+            if x["pid"] in seen:
+                continue
+            seen.add(x["pid"])
+            out.append(x)
+            stack.extend(kids.get(x["pid"], []))
+        return out
+
+    def tty(p: dict) -> bool:
+        return bool(str(p.get("tty") or "?").strip("?-"))
+
     mine = {me} | {x["pid"] for x in chain(by_pid[me])} if me in by_pid else {me}
-    counts = {"owned": 0, "kept_live": 0, "kept_recent": 0, "kept_other": 0}
+    counts = {"owned": 0, "kept_live": 0, "kept_recent": 0, "kept_unknown": 0, "kept_other": 0}
     grace = float(c.get("process_grace_minutes", CLEANUP_DEFAULTS["process_grace_minutes"])) * 60
     found = []
     for p in procs:
@@ -10854,36 +10930,44 @@ def reap_candidates(cfg: Config, state: State, procs: list[dict], threads: dict[
             continue
         env = p.get("env") or {}
         proj, thread = env.get("LEAN_PROJECT_ID", ""), env.get("CODEX_THREAD_ID", "")
-        if proj and proj != cfg.slug:
-            continue  # another project's conveyor
-        if proj == cfg.slug and env.get("LEAN_RUN_ID"):
-            reason, run, task = "a", env["LEAN_RUN_ID"], ""
-        elif thread:
+        if thread:
             if thread not in threads:
                 continue  # a codex session that is not a run of this project (the owner's own): never ours
-            reason, run, task = "b", threads[thread], ""
+            reason, run, task = "b", threads[thread], ""  # exact, even when the worker relabelled LEAN_PROJECT_ID/RUN_ID
+        elif proj and proj != cfg.slug:
+            continue  # another project's conveyor
+        elif proj == cfg.slug and env.get("LEAN_RUN_ID"):
+            reason, run, task = "a", env["LEAN_RUN_ID"], ""
         else:
             text = next((s for s in (p.get("command") or "", p.get("cwd") or "") for mk in markers if mk in s), "")
             if not text:
                 continue
             mk = next(mk for mk in markers if mk in text)
             reason, run, task = "c", "", re.split(r"[/\s\"';|&]", text.split(mk, 1)[1], maxsplit=1)[0]
-            if not task:
-                continue
+            if not task or task not in rs["known_tasks"]:
+                continue  # not a card's folder (dash/, prod-runs/, reports): nothing proves a run started it
         counts["owned"] += 1
-        anc = chain(p)
+        anc, desc = chain(p), below(p)
+        desc_runs = {proc_run(x.get("env"), cfg.slug, threads) for x in desc} - {""}
         cmd = p.get("command") or ""
         if p["pid"] in live_pids or any(x["pid"] in live_pids for x in anc) or (run and run in live) \
-                or (reason == "c" and task in live_tasks):
+                or (reason == "c" and (task in rs["live_tasks"] or any(f"-{task}-" in d for d in rs["unknown"]))) \
+                or desc_runs & live:
             counts["kept_live"] += 1
             continue
         if p.get("age", -1) < 0 or p["age"] <= grace:
             counts["kept_recent"] += 1
             continue
-        if proc_protected(p) or proc_shared_app(p) or any((x.get("env") or {}).get("LEAN_RESOURCE") for x in [p, *anc]) \
-                or (reason == "c" and (str(p.get("tty") or "?").strip("?-") or any(
-                    (x.get("env") or {}).get("CODEX_THREAD_ID", "") not in ("", *threads)
-                    or (x.get("env") or {}).get("LEAN_PROJECT_ID", "") not in ("", cfg.slug) for x in anc))):
+        if (run and run not in finished) or (desc_runs - finished):
+            counts["kept_unknown"] += 1  # a run state does not know as over (a CLI run, an unsaved spawn)
+            continue
+        if reason == "c" and not p.get("env_ok") and not desc_runs:
+            counts["kept_unknown"] += 1  # unreadable env and nothing below proves a run of this project
+            continue
+        if proc_protected(p) or proc_shared_app(p) or tty(p) \
+                or any((x.get("env") or {}).get("LEAN_RESOURCE") or tty(x) or proc_protected(x) for x in anc) \
+                or (p.get("env") or {}).get("LEAN_RESOURCE") \
+                or any(proc_foreign(x.get("env"), cfg.slug, threads) for x in [p, *anc, *desc]):
             counts["kept_other"] += 1
             continue
         found.append({"pid": p["pid"], "ppid": p["ppid"], "age": p["age"], "lstart": p.get("lstart", ""),
@@ -10902,9 +10986,10 @@ def proc_shared_app(p: dict) -> bool:
 
 
 def proc_protected(p: dict) -> bool:
-    """lean itself (lean.py, lean_dash.py, lean_board.py as the script) or a project's scripts/goal_monitor*.py."""
-    for tok in str(p.get("command") or "").split()[:4]:
-        base = os.path.basename(tok)
+    """lean itself (lean.py, lean_dash.py, lean_board.py) or a project's scripts/goal_monitor*.py anywhere on the
+    command line (interpreter flags such as `python3 -u -X dev` do not hide it)."""
+    for tok in str(p.get("command") or "").split():
+        base = os.path.basename(tok.strip("\"'"))
         if base in PROC_SELF_NAMES or (base.startswith("goal_monitor") and base.endswith(".py")):
             return True
     return False
@@ -10914,14 +10999,11 @@ def reap_targets(cfg: Config, state: State, procs: list[dict], found: list[dict]
                  self_pid: int | None = None) -> list[dict]:
     """Candidates (top ones: one under another goes with it) with their descendants, at most ``limit`` processes in
     all. A descendant is taken only when it is of this uid, not lean / goal_monitor, not a live run's pid, carries no
-    LEAN_RESOURCE and no foreign CODEX_THREAD_ID / LEAN_PROJECT_ID; nothing below a refused one is taken."""
+    LEAN_RESOURCE, no foreign identity (proc_foreign) and proves no run other than a finished one; nothing below a
+    refused one is taken."""
     uid, me = os.getuid(), os.getpid() if self_pid is None else self_pid
-    live_pids = set()
-    for rid in live_run_ids(state):
-        try:
-            live_pids.add(int((state.data["runs"].get(rid) or {}).get("pid")))
-        except (TypeError, ValueError):
-            pass
+    rs = reap_runs(cfg, state)
+    live_pids, finished = rs["live_pids"], rs["finished"]
     by_pid = {p["pid"]: p for p in procs}
     kids: dict[int, list[dict]] = {}
     for p in procs:
@@ -10939,9 +11021,10 @@ def reap_targets(cfg: Config, state: State, procs: list[dict], found: list[dict]
 
     def safe(p: dict) -> bool:
         env = p.get("env") or {}
+        run = proc_run(env, cfg.slug, threads)
         return (p["uid"] == uid and p["pid"] > 1 and p["pid"] != me and p["pid"] not in live_pids and not proc_protected(p)
-                and not env.get("LEAN_RESOURCE") and env.get("LEAN_PROJECT_ID", "") in ("", cfg.slug)
-                and env.get("CODEX_THREAD_ID", "") in ("", *threads))
+                and not env.get("LEAN_RESOURCE") and not proc_foreign(env, cfg.slug, threads)
+                and (not run or run in finished))
 
     out, taken = [], set()
     for top in found:
@@ -11045,6 +11128,7 @@ def process_reap_pass(cfg: Config, state: State, force: bool = False, dry_run: b
     if found:
         (log or state.event)("cleanup", what="processes", found=len(found), stopped=out["stopped"],
                              killed=out["killed"], errors=out["errors"], kept_live=counts["kept_live"],
+                             kept_unknown=counts["kept_unknown"],
                              examples=[f"{t['pid']} {t['reason']} {t['run'] or t['task']}: {clip(t['command'], 100)}"
                                        for t in targets[:3]])
     return out
@@ -11062,7 +11146,8 @@ def reap_cmd(cfg: Config, dry_run: bool) -> int:
     targets = res["candidates"]
     print(f"Найдено осиротевших процессов конвейера: {res['found']} (к остановке с потомками: {len(targets)}, "
           f"лимит {cfg.cleanup.get('process_max_per_pass')}); оставлены: живые запуски {res['kept_live']}, "
-          f"моложе {cfg.cleanup.get('process_grace_minutes')} мин {res['kept_recent']}, прочие {res['kept_other']}")
+          f"моложе {cfg.cleanup.get('process_grace_minutes')} мин {res['kept_recent']}, без доказанного конца запуска {res['kept_unknown']}, "
+          f"прочие {res['kept_other']}")
     for t in targets:
         age = t["age"]
         print(f"{t['pid']:>7} {age // 3600:>3}ч{age % 3600 // 60:02d}м {t['reason']}{'+' if t.get('descendant') else ' '} "

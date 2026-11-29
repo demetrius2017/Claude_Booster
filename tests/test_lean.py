@@ -9393,12 +9393,13 @@ def _reaper(tmp_path, monkeypatch, extra=""):
                                                 if thread else "plain output\n") + '{"type":"turn.started"}\n')
     state.data["runs"] = {"probe-ui-done-1": {"status": "done", "pid": 900, "task_id": "done-task"},
                           "probe-ui-live-2": {"status": "running", "pid": 500, "task_id": "live-task"}}
+    state.data["tasks"] = {"other-task": {}}
     return mod, cfg, state
 
 
-def _p(pid, ppid=1, age=7200, cmd="python serve.py", env=None, cwd="/", uid=None, tty="??"):
+def _p(pid, ppid=1, age=7200, cmd="python serve.py", env=None, cwd="/", uid=None, tty="??", env_ok=True):
     return {"pid": pid, "ppid": ppid, "uid": os.getuid() if uid is None else uid, "age": age, "tty": tty,
-            "lstart": f"start-{pid}", "command": cmd, "env": env or {}, "cwd": cwd}
+            "lstart": f"start-{pid}", "command": cmd, "env": env or {}, "env_ok": env_ok, "cwd": cwd}
 
 
 def _cands(mod, cfg, state, procs):
@@ -9459,7 +9460,7 @@ def test_reaper_never_takes_lean_goal_monitor_apps_or_itself(tmp_path, monkeypat
         _p(40, cmd=f"python3 -B /x/.claude/scripts/lean.py --config {cfg.root}/.claude/lean.toml run",
            env={"CODEX_THREAD_ID": "th-dead"}),
         _p(41, cmd=f"python3 -B /x/lean_dash.py --config {out}/t/x", env={"CODEX_THREAD_ID": "th-dead"}),
-        _p(42, cmd=f"python3 -B {cfg.root}/scripts/goal_monitor.py --port 18774", cwd=f"{out}/t"),
+        _p(42, cmd=f"python3 -B {cfg.root}/scripts/goal_monitor.py --port 18774", cwd=f"{out}/done-task"),
         _p(43, cmd="/Applications/Docker.app/Contents/MacOS/Docker Desktop", env={"CODEX_THREAD_ID": "th-dead"}),
         _p(99999, env={"CODEX_THREAD_ID": "th-dead"}),                                    # self
         _p(1, env={"CODEX_THREAD_ID": "th-dead"}),
@@ -9475,7 +9476,6 @@ def test_reaper_takes_descendants_but_not_protected_ones_and_respects_the_cap(tm
              _p(62, ppid=61, cmd="playwright node"),
              _p(63, ppid=60, cmd="python3 /x/lean.py slot vm -- cmd"),                     # lean itself: refused
              _p(64, ppid=63, cmd="docker exec"),                                          # below a refused one
-             _p(65, ppid=60, env={"CODEX_THREAD_ID": "owner-tmux-thread"}, cmd="zsh"),     # foreign thread
              _p(66, ppid=60, env={"LEAN_RESOURCE": "vm"}, cmd="ssh vm")]
     procs += [_p(70 + i, env={"CODEX_THREAD_ID": "th-dead"}, cmd=f"python s{i}.py") for i in range(5)]
     threads = mod.run_threads(cfg)
@@ -9539,6 +9539,9 @@ def test_reaper_dry_run_and_switched_off_kill_nothing(tmp_path, monkeypatch, cap
     assert mod.process_reap_pass(cfg, state, lister=lambda: procs, killer=boom) is None
     monkeypatch.setattr(mod, "list_processes", lambda: procs)
     monkeypatch.setattr(mod.os, "kill", boom)
+    saved = mod.State(cfg.state_dir)              # reap reads the daemon's saved state.json
+    saved.data["runs"] = state.data["runs"]
+    saved.save()
     assert mod.reap_cmd(cfg, dry_run=True) == 0
     printed = capsys.readouterr().out
     assert "Найдено осиротевших процессов конвейера: 25" in printed and "probe-ui-done-1" in printed
@@ -9561,3 +9564,98 @@ def test_cleanup_process_keys_are_validated(bad, key):
     ok = mod.load_cleanup({"enabled": True, "processes": True, "process_grace_minutes": 30, "process_max_per_pass": 10})
     assert ok["processes"] is True and ok["process_max_per_pass"] == 10 and ok["roots"] == []
     assert mod.load_cleanup(None)["processes"] is False
+
+
+def test_reaper_keeps_runs_state_does_not_know_as_finished(tmp_path, monkeypatch):
+    """A CLI run (kaizen replay, strategy audit) has a run folder and a thread but no state entry; a spawn may not be
+    saved yet. Only a run state records as over is reaped."""
+    mod, cfg, state = _reaper(tmp_path, monkeypatch)
+    out = f"{cfg.root}/outputs/lean"
+    for rid, thread in (("kaizen-replay-20261129-183010", "th-cli"), ("probe-ui-other-task-20261129-1-7", "th-lost")):
+        (cfg.state_dir / "runs" / rid).mkdir(parents=True)
+        (cfg.state_dir / "runs" / rid / "stdout.log").write_text(
+            json.dumps({"type": "thread.started", "thread_id": thread}) + "\n")
+    procs = [_p(100, env={"CODEX_THREAD_ID": "th-cli"}),                                   # live CLI kaizen replay
+             _p(101, env={"LEAN_PROJECT_ID": cfg.slug, "LEAN_RUN_ID": "kaizen-replay-20261129-183010"}),
+             _p(102, cmd=f"python {out}/other-task/serve.py"),                              # an unsaved run on the task
+             _p(103, env={"CODEX_THREAD_ID": "th-dead"})]                                   # proven over: reaped
+    found, counts = _cands(mod, cfg, state, procs)
+    assert set(found) == {103} and counts["kept_unknown"] == 2 and counts["kept_live"] == 1, (found, counts)
+
+
+def test_reaper_refuses_when_state_did_not_load(tmp_path, monkeypatch):
+    mod, cfg, state = _reaper(tmp_path, monkeypatch)
+    state.data["runs"] = {}                     # state.json unreadable / other schema: State() falls back to empty
+    boom = lambda *a: (_ for _ in ()).throw(AssertionError("must not signal"))
+    with pytest.raises(mod.LeanError):
+        mod.process_reap_pass(cfg, state, force=True, lister=lambda: [_p(110, env={"CODEX_THREAD_ID": "th-dead"})],
+                              killer=boom)
+
+
+def test_reaper_fails_closed_without_environments(tmp_path, monkeypatch):
+    """ps -E failing or printing nothing raises (a pass kills nothing); a platform binary with no printed env is not
+    a (c) candidate unless a readable descendant proves a finished run of this project."""
+    mod, cfg, state = _reaper(tmp_path, monkeypatch)
+    calls = []
+
+    class R:
+        def __init__(self, rc, out):
+            self.returncode, self.stdout, self.stderr = rc, out, ""
+
+    def fake_run(argv, **kw):
+        calls.append(argv)
+        if "-E" in argv:
+            return R(0, "")
+        return R(0, f"  777     1   {os.getuid()} 02:00:00 ??       Sun Nov 29 10:00:00 2026 zsh x\n")
+    monkeypatch.setattr(mod.sys, "platform", "darwin")
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    with pytest.raises(mod.LeanError):
+        mod.list_processes()
+    monkeypatch.undo()
+    mod, cfg, state = _reaper(tmp_path / "b", monkeypatch)
+    out = f"{cfg.root}/outputs/lean"
+    procs = [_p(120, cmd=f"zsh {out}/done-task/serve.zsh", env_ok=False),               # nothing below: kept
+             _p(121, cmd=f"zsh {out}/done-task/serve.zsh", env_ok=False),
+             _p(122, ppid=121, env={"CODEX_THREAD_ID": "th-dead"}, cmd="python -m uvicorn app"),  # proves the run
+             _p(123, cmd=f"zsh {out}/done-task/serve.zsh", env_ok=False),
+             _p(124, ppid=123, env={"CODEX_THREAD_ID": "owner-tmux-thread"}, cmd="python -m uvicorn app"),
+             _p(125, cmd=f"zsh {out}/done-task/serve.zsh", env_ok=False),
+             _p(126, ppid=125, env={"CODEX_THREAD_ID": "th-live"}, cmd="python -m uvicorn app")]
+    found, counts = _cands(mod, cfg, state, procs)
+    assert set(found) == {121, 122}, (found, counts)      # 123: owner's server below; 125: a live run below
+    assert counts["kept_unknown"] == 2 and counts["kept_live"] == 2, counts   # 123 and 120; 125 and 126
+    targets = mod.reap_targets(cfg, state, procs, [found[121], found[122]], mod.run_threads(cfg), 50, self_pid=99999)
+    assert sorted(t["pid"] for t in targets) == [121, 122]
+
+
+def test_reaper_keeps_owner_sessions_shared_folders_and_children_of_lean(tmp_path, monkeypatch):
+    mod, cfg, state = _reaper(tmp_path, monkeypatch)
+    out = f"{cfg.root}/outputs/lean"
+    procs = [_p(130, cmd=f"python {out}/done-task/serve.py", env={"TMUX": "/private/tmp/tmux-501/default,1,0"}),
+             _p(131, cmd=f"python {out}/done-task/serve.py", env={"CLAUDECODE": "1"}),       # owner's Claude Code
+             _p(132, cmd=f"python {out}/dash/serve.py"),                                    # not a card's folder
+             _p(133, cmd=f"python {out}/prod-runs/x.py", cwd=f"{out}/prod-runs"),
+             _p(140, cmd="python3 -u -X dev /p/scripts/goal_monitor.py --port 1"),
+             _p(134, ppid=140, cmd=f"python {out}/done-task/serve.py"),                       # child of goal_monitor
+             _p(141, cmd="zsh", tty="ttys003"),
+             _p(135, ppid=141, cmd=f"python {out}/done-task/serve.py"),                       # under a terminal
+             _p(136, cmd=f"python {out}/done-task/serve.py",                                 # a claude worker's tool
+                env={"CLAUDECODE": "1", "LEAN_PROJECT_ID": cfg.slug, "LEAN_RUN_ID": "probe-ui-done-1"})]
+    found, counts = _cands(mod, cfg, state, procs)
+    assert set(found) == {136}, (found, counts)
+    assert mod.proc_protected({"command": "python3 -u -X dev -W ignore /p/scripts/goal_monitor_v2.py"})
+
+
+def test_reaper_thread_of_a_run_outranks_labels_the_worker_overwrote(tmp_path, monkeypatch):
+    """Workers relabel LEAN_PROJECT_ID / LEAN_RUN_ID for their docker labels; the codex thread still names the run."""
+    mod, cfg, state = _reaper(tmp_path, monkeypatch)
+    procs = [_p(150, env={"CODEX_THREAD_ID": "th-dead", "LEAN_PROJECT_ID": "electro-estimate-ai-pr",
+                          "LEAN_RUN_ID": "release-eea-release-c4285d3a"}),                     # finished run: reaped
+             _p(151, env={"CODEX_THREAD_ID": "th-live", "LEAN_PROJECT_ID": cfg.slug,
+                          "LEAN_RUN_ID": "quote-qty-probe-ui-98292"}),                          # live run: kept
+             _p(152, env={"LEAN_PROJECT_ID": cfg.slug, "LEAN_RUN_ID": "quote-qty-probe-ui-98292"}),  # unknown: kept
+             _p(153, env={"CODEX_THREAD_ID": "th-dead", "TMUX": "/tmp/tmux-501/default,1,0"})]  # resumed by hand
+    found, counts = _cands(mod, cfg, state, procs)
+    assert {k: (v["reason"], v["run"]) for k, v in found.items()} == {150: ("b", "probe-ui-done-1")}, (found, counts)
+    assert counts["kept_live"] == 1 and counts["kept_unknown"] == 1 and counts["kept_other"] == 1, counts
+
