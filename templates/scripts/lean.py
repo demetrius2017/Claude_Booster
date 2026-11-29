@@ -383,13 +383,18 @@ def load_config(path: Path) -> Config:
         raise LeanError(f"executors.weights должен быть таблицей «аккаунт = положительный вес», сейчас {weights!r}", 2)
     executors["weights"] = {os.path.expanduser(k): float(v) for k, v in weights.items()}
     probes = {"ui": "", "api": "", "accounts": [], "kind": "", "custom_command": "", "required": ["ui", "api"],
-              "extra_args": None, "model": "", "reasoning_effort": "", "fast_reverify": list(FAST_REVERIFY_DEFAULT)}
+              "extra_args": None, "model": "", "reasoning_effort": "", "fast_reverify": list(FAST_REVERIFY_DEFAULT),
+              "fast_reverify_shared": []}
     probes.update(raw.get("probes", {}))
     fast = probes.get("fast_reverify")
     if not isinstance(fast, list) or not all(isinstance(x, str) and x in PROBE_KINDS for x in fast):
         raise LeanError(f"probes.fast_reverify должен быть списком проб из {', '.join(PROBE_KINDS)} (пустой — без быстрой "
                         f"перепроверки), сейчас {fast!r}", 2)
     probes["fast_reverify"] = [x for i, x in enumerate(fast) if x not in fast[:i]]
+    shared = probes.get("fast_reverify_shared")
+    if not isinstance(shared, list) or not all(isinstance(x, str) and x.strip() and not x.startswith("/") for x in shared):
+        raise LeanError(f"probes.fast_reverify_shared должен быть списком путей от корня проекта (файлы, где карточки и рабочая "
+                        f"версия дописывают независимые записи, например лента новостей), сейчас {shared!r}", 2)
     if probes.get("extra_args") is None:
         probes["extra_args"] = list(executors.get("extra_args") or [])
     release = load_release(raw.get("release"))
@@ -2022,7 +2027,7 @@ def _git_out(root: Path, *args: str) -> tuple[int, str]:
     return proc.returncode, (proc.stdout if proc.returncode in (0, 1) else (proc.stderr or proc.stdout)).strip()
 
 
-def fast_reverify_check(root: Path, old: str, new: str, base: str) -> dict:
+def fast_reverify_check(root: Path, old: str, new: str, base: str, shared: tuple = ()) -> dict:
     """{"ok", "why", "old_base", "base_files", "cand_files", "common"}: may the PASS of ``old`` carry over to ``new``,
     a rebuild of it on production ``base``? Conditions (a) and (b) of the section comment, computed with git in
     ``root``; every git failure or unknown commit is a refusal (the full probe set), never a pass."""
@@ -2074,7 +2079,9 @@ def fast_reverify_check(root: Path, old: str, new: str, base: str) -> dict:
             return out
         lists.append(sorted({f for f in names.splitlines() if f.strip()}))
     base_files, cand_files = lists
-    common = sorted(set(base_files) & set(cand_files))
+    # probes.fast_reverify_shared: files both sides only append independent entries to (a news feed); the merge was
+    # proven clean above, so an overlap there alone does not force the full probe set.
+    common = sorted((set(base_files) & set(cand_files)) - set(shared))
     out.update(old_base=o, base_files=base_files[:FAST_REVERIFY_FILES_KEPT], cand_files=cand_files[:FAST_REVERIFY_FILES_KEPT],
                base_count=len(base_files), cand_count=len(cand_files), common=common[:FAST_REVERIFY_FILES_KEPT])
     if common:
@@ -2164,7 +2171,7 @@ def fast_reverify_refresh(cfg: Config, state: State, t: dict, cand: str, base: s
     elif not base:
         new["why"] = "рабочая версия неизвестна"
     else:
-        res = fast_reverify_check(cfg.root, old, cand, base)
+        res = fast_reverify_check(cfg.root, old, cand, base, tuple(cfg.probes.get("fast_reverify_shared") or ()))
         new.update({k: res[k] for k in ("why", "old_base", "base_files", "cand_files", "common", "base_count", "cand_count")})
         if res["ok"]:
             new.update(ok=True, carried={k: dict(audits[k]) for k in carry})

@@ -9071,6 +9071,18 @@ def test_fast_reverify_overlapping_file_needs_both_probes(tmp_path):
     assert mod.fast_reverify_status(state)[0].startswith("Полная перепроверка: export:")
 
 
+def test_fast_reverify_shared_feed_overlap_keeps_the_fast_path(tmp_path):
+    # Same overlap as above, but shared.py is declared a shared append-only file (a news feed): the clean merge alone counts.
+    mod, cfg, state, c, g, entries = _fast_setup(tmp_path, card_files=("card.py", "shared.py"), base_files=("shared.py",))
+    cfg.probes["fast_reverify_shared"] = ["shared.py"]
+    (cfg.root / "shared.py").write_text("карточка\nстрока 1\nстрока 2\nстрока 3\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(cfg.root), "merge", "-q", "--no-edit", c["X"]], check=True, capture_output=True)
+    n = g("rev-parse", "HEAD")
+    a = mod.assess({"tasks": [_ready(n, version=5)], "entries": entries}, cfg, state)
+    assert _probes_for(a) == ["api"], a.actions
+    assert state.data["fast_reverify"]["export"]["ok"]
+
+
 def test_fast_reverify_changed_criterion_needs_both_probes(tmp_path):
     mod, cfg, state, c, g, entries = _fast_setup(tmp_path)
     g("merge", "-q", "--no-edit", c["X"])
