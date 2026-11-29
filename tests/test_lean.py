@@ -5981,3 +5981,162 @@ def test_release_stop_unit_rollback_named_in_note_wins_and_write_failure_is_boun
     effect, violation = mod.release_stop_effect(cfg, mod.State(h.root / "st_unit4"), t, "v1", {"rollback_seen": seen},
                                                 boom, "log", True)
     assert "решение человека" in effect and violation, effect
+
+
+def test_release_outcome_warning_only_while_the_card_is_still_there(tmp_path):
+    # Live: «r1: выпуск v1 откатан, удержание у владелец (…)» stayed in andon/status after the card moved on.
+    mod, cfg, state = _offline(tmp_path, "agents_recent_hours = 6")
+    state.data["runs"]["release-r1-1"] = {"role": "release", "task_id": "r1", "candidate": "v1", "status": "exited",
+                                          "started_at": mod.iso(), "ended_at": mod.iso(),
+                                          "violation": "r1: выпуск v1 откатан, удержание у владелец (проверка: smoke)"}
+    state.data["releases"] = {"r1:v1": {"failures": 0, "rollback_seen": "x"}}
+    base = {"id": "r1", "version": 3, "title": "Карточка", "criterion": "крит", "candidate": "v1"}
+
+    def warned(card):
+        a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+        return any("выпуск v1 откатан" in v for v in a.violations)
+
+    assert warned({**base, "status": "hold", "blocker": "откат", "blocker_owner": "владелец", "due": _at(mod, 24)})
+    assert warned({**base, "status": "ready"})  # retry of the same version: still the same release story
+    assert not warned({**base, "status": "in_progress"})  # back to work
+    assert not warned({**base, "status": "ready", "candidate": "v2"})  # a new candidate
+    assert not warned({**base, "status": "hold", "candidate": "v2", "blocker": "x", "blocker_owner": "владелец",
+                       "due": _at(mod, 24)})  # a hold on another version is another story
+    assert not warned({**base, "status": "released", "candidate": "v2", "released_at": mod.iso()})
+    assert "r1:v1" in state.data["releases"]  # history kept
+    # A train: the warning stays while any of its cards is still there.
+    state.data["runs"]["release-r1-1"]["cards"] = [{"task_id": "r1", "candidate": "v1"}, {"task_id": "r2", "candidate": "v1"}]
+    a = mod.assess({"tasks": [{**base, "status": "open"}, {**base, "id": "r2", "status": "hold", "blocker": "x",
+                                                            "blocker_owner": "владелец", "due": _at(mod, 24)}], "entries": []}, cfg, state)
+    assert any("выпуск v1 откатан" in v for v in a.violations)
+
+
+def _news_block(mod, cfg, state, tmp_path, t, scope, run="s1"):
+    class B:
+        def write(self, kind, key, fields, version=None):
+            return {"record": {"version": (version or 0) + 1}}
+
+    run_dir = tmp_path / run
+    run_dir.mkdir(exist_ok=True)
+    item = {"id": t["id"], "candidate": t["candidate"], "verdict": "block", "why": "новость про ручное подтверждение"}
+    if scope:
+        item["block_scope"] = scope
+    (run_dir / "last.md").write_text(json.dumps({"releases": [item]}), encoding="utf-8")
+    r = {"dir": str(run_dir), "batch": {}, "releases": {t["id"]: {"candidate": t["candidate"], "fp": mod.strategy_release_fp(cfg, t)}}}
+    return mod.strategist_effect(cfg, state, B(), run, r, {"tasks": [t]})
+
+
+def test_news_scoped_strategy_block_has_its_own_budget(tmp_path):
+    mod, cfg, state = _strategy(tmp_path, limits="max_returns = 1", extra='[decider]\nowner_names = ["Иван Петров"]')
+    cfg.enforce = True
+    card = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1", "criterion": "крит",
+            "news_title": "Добавили ручное подтверждение"}
+    state.data["dispatched"]["r1"] = {"returns": 1, "returns_crit": mod.strategy_crit(cfg, card)}  # defect budget used up
+    crit = mod.strategy_crit(cfg, card)
+    for n in (1, 2):
+        t = {**card, "news_title": f"Новость {n}"}
+        effect = _news_block(mod, cfg, state, tmp_path, t, "news", run=f"s{n}")
+        assert "исправить новость 1" in effect and t["status"] == "open" and t["strategy_release_scope"] == "news", (effect, t)
+        assert t["next"].startswith("Исправить новость по стратегии") and t["candidate"] == "v1"
+        assert state.data["news_reworks"][f"r1:{crit}"] == n
+        assert state.data["dispatched"]["r1"]["returns"] == 1  # defect budget untouched
+        assert "## Исправление новости по стратегии" in mod.strategy_rework_section(t)
+    assert not any(k.startswith("strategy-rework:") for k in state.data["returns"])
+    # Third news block under the same criterion: the owner decides, as before.
+    t = {**card, "news_title": "Новость 3"}
+    _news_block(mod, cfg, state, tmp_path, t, "news", run="s3")
+    assert t["status"] == "hold" and t["blocker_owner"] == "Иван Петров" and "Исправлений новости не осталось" in t["escalation_reason"]
+    # A new criterion is new work: the news budget starts again.
+    t = {**card, "criterion": "крит новый", "news_title": "Новость 4"}
+    _news_block(mod, cfg, state, tmp_path, t, "news", run="s4")
+    assert t["status"] == "open"
+
+
+def test_change_scoped_or_unscoped_block_spends_the_defect_budget(tmp_path):
+    mod, cfg, state = _strategy(tmp_path, extra='[decider]\nowner_names = ["Иван Петров"]')
+    cfg.enforce = True
+    card = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1", "criterion": "крит"}
+    for scope in ("", "change", "что-то"):
+        assert mod.block_scope({"block_scope": scope} if scope else {}) == "change"
+    t = dict(card)
+    effect = _news_block(mod, cfg, state, tmp_path, t, "")
+    assert "на доработку 1" in effect and t["status"] == "open" and t["strategy_release_scope"] == "change"
+    assert "strategy-rework:r1:v1" in state.data["returns"] and state.data["dispatched"]["r1"]["returns"] == 1
+    assert not state.data.get("news_reworks")
+    assert "## Доработка по стратегии" in mod.strategy_rework_section(t)
+
+
+def test_news_reworked_card_ready_again_with_the_same_news_goes_to_the_owner(tmp_path):
+    mod, cfg, state = _strategy(tmp_path, extra='[decider]\nowner_names = ["Иван Петров"]')
+    cfg.enforce = True
+    card = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1", "criterion": "крит",
+            "news_title": "Добавили ручное подтверждение", "strategy_verdict": "accept"}
+    card["strategy_crit"] = mod.strategy_crit(cfg, card)
+    t = dict(card)
+    _news_block(mod, cfg, state, tmp_path, t, "news")
+    assert t["status"] == "open"
+    back = {**t, "status": "ready"}  # the executor changed nothing in the news
+    audits = _probe_audits("r1", "v1")
+    a = mod.assess({"tasks": [back], "entries": audits}, cfg, state)
+    holds = _types(a, "strategy_hold")
+    assert holds and holds[0]["key"] == "strategy-block-hold:r1:v1", a.actions
+    # The news was rewritten: no hold, a fresh strategist check instead.
+    fixed = {**back, "news_title": "Продукт сам подтверждает кабель"}
+    assert not _types(mod.assess({"tasks": [fixed], "entries": audits}, cfg, state), "strategy_hold")
+
+
+def test_strategist_brief_asks_for_block_scope(tmp_path):
+    mod, cfg, state = _strategy(tmp_path)
+    t = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1", "criterion": "крит"}
+    brief = mod.brief_strategist(cfg, mod.strategy_doc(cfg), [], [(t, "v1")])
+    assert '"block_scope": "news|change' in brief and 'block_scope: "news"' in brief
+
+
+def test_release_warning_scoped_to_where_the_run_left_the_card(tmp_path):
+    # Review: warnings written for a card that was already off the run's candidate («команда прошла, а карточка уже …»,
+    # «сменил версию … без основы», the rebuild hold on the new candidate) were hidden from the first tick.
+    mod, cfg, state = _offline(tmp_path, 'agents_recent_hours = 6', extra_toml='[release]\nmode = "cmd"\ncmd = "true"')
+    cfg.enforce = True
+
+    def shown(r, data, card_now):
+        r["warn_cards"] = mod.release_warn_snapshot(r, data)
+        state.data["runs"][r["dir"]] = r
+        try:
+            a = mod.assess({"tasks": [card_now], "entries": []}, cfg, state)
+            return any(v == r["violation"] for v in a.violations)
+        finally:
+            state.data["runs"].pop(r["dir"])
+
+    # 1. cmd exit 0, but a person moved the card to in_progress during the run: production runs v1, board does not say so.
+    card = {"id": "r1", "version": 3, "status": "in_progress", "title": "Г", "candidate": "v1"}
+    r = _release_run(mod, tmp_path, "rel-cmd", "cmd", rc=0)
+    data = {"tasks": [dict(card)]}
+    assert mod.release_effect(cfg, state, _Writes(), "rel-cmd", r, data, "log").startswith("команда выпуска прошла, карточка изменилась")
+    assert shown(dict(r), data, dict(card))
+    assert not shown(dict(r), data, dict(card, status="ready", candidate="v2"))  # moved on again: dropped
+    # Same on a newer ready candidate.
+    card2 = dict(card, status="ready", candidate="v2")
+    r = _release_run(mod, tmp_path, "rel-cmd2", "cmd", rc=0)
+    data = {"tasks": [dict(card2)]}
+    mod.release_effect(cfg, state, _Writes(), "rel-cmd2", r, data, "log")
+    assert "команда выпуска v1 прошла" in r["violation"] and shown(dict(r), data, dict(card2))
+    # 2. Executor: version changed without the base — the card is ready on v3.
+    cfg2 = cfg
+    cfg2.release["mode"] = "executor"
+    r = _release_run(mod, tmp_path, "rel-base", "executor")
+    r["base"] = "b1"
+    card3 = {"id": "r1", "version": 4, "status": "ready", "title": "Г", "candidate": "v3", "base": "bX"}
+    data = {"tasks": [dict(card3)]}
+    mod.release_effect(cfg2, state, _Writes(), "rel-base", r, data, "")
+    assert "сменил версию на v3" in r["violation"] and shown(dict(r), data, dict(card3))
+    assert not shown(dict(r), data, dict(card3, status="in_progress"))
+    # 3. Too many rebuilds: the hold is written on v3 while the run's candidate is v1.
+    for n in range(mod.RELEASE_RECOMBINE_LIMIT + 1):
+        r = _release_run(mod, tmp_path, f"rel-rb{n}", "executor")
+        r["base"] = "b1"
+        data = {"tasks": [dict(card3, base="b1")]}
+        eff = mod.release_effect(cfg2, state, _Writes(), f"rel-rb{n}", r, data, "")
+    assert "удержание у владельца" in eff and data["tasks"][0]["status"] == "hold"
+    held = dict(data["tasks"][0])
+    assert shown(dict(r), data, held)
+    assert not shown(dict(r), data, dict(held, status="ready", candidate="v4"))

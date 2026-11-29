@@ -1054,6 +1054,51 @@ def release_cards(r: dict) -> dict:
     return out or {str(r.get("task_id") or ""): str(r.get("candidate") or "")}
 
 
+def release_warn_snapshot(r: dict, data: dict) -> dict:
+    """{task_id: {status, candidate}} of a release run's cards on the board as the run's effect left them (after the
+    conveyor's own writes: a hold, a return). release_warning_current() keeps the run's warning while a card stays there."""
+    tasks = {t.get("id"): t for t in data.get("tasks", []) if isinstance(t, dict)}
+    out = {}
+    for tid in release_cards(r):
+        t = tasks.get(tid)
+        if isinstance(t, dict):
+            out[tid] = {"status": str(t.get("status") or ""), "candidate": norm_candidate(str(t.get("candidate") or ""))}
+    return out
+
+
+def release_warning_current(r: dict, by_id: dict) -> bool:
+    """Is a finished release run's warning (rolled back, stopped before the switch, failed command…) still true? Only
+    while one of its cards is still where the run left it. With the snapshot written when the warning was
+    (run["warn_cards"]): the card keeps that status and candidate — so "command passed but the card moved", "version
+    changed without the base" and a hold on a rebuilt candidate stay visible until the card moves again. Older runs
+    without the snapshot: in hold on the run's candidate (or with none named), or still ready with that candidate.
+    A card that moved on — back to work, a new candidate, released or done — no longer carries the old outcome; the
+    record stays in state for history and metrics. A card the line cannot see keeps the warning (it may be the warning
+    itself: the card vanished)."""
+    snap = r.get("warn_cards")
+    if isinstance(snap, dict):
+        for tid in release_cards(r):
+            t, was = by_id.get(tid), snap.get(tid)
+            if not isinstance(t, dict) or not isinstance(was, dict):
+                return True
+            if (str(t.get("status") or "") == was.get("status")
+                    and norm_candidate(str(t.get("candidate") or "")) == was.get("candidate")):
+                return True
+        return False
+    for tid, cand in release_cards(r).items():
+        t = by_id.get(tid)
+        if not isinstance(t, dict):
+            return True
+        status = t.get("status")
+        cur = norm_candidate(str(t.get("candidate") or ""))
+        same = not cand or cur == norm_candidate(cand)
+        if status == "hold" and (same or not cur):
+            return True
+        if status == "ready" and same:
+            return True
+    return False
+
+
 def release_cover(t: dict, probes: dict, required: list, rel: dict | None) -> str:
     """The version a released card is covered by, or "" when it is not. Covered: all required probes PASS on the
     card's release_candidate (released_candidate; candidate when neither is named), or — a release train shipped the
@@ -1400,12 +1445,43 @@ def strategy_rework_due(cfg: Config, state: State, tid: str, cand: str = "", t: 
     return n < int(cfg.limits["max_returns"]) and total < returns_cap(cfg)
 
 
+NEWS_REWORK_LIMIT = 2  # news-only strategist blocks returned to work per card and criterion version (not limits.max_returns)
+
+
+def block_scope(v: Any) -> str:
+    """Scope of a strategist release block: "news" (the change is approved, only the news text is off) or "change"
+    (default: the result itself goes against the strategy, or the scope is missing or unknown)."""
+    raw = str((v or {}).get("block_scope") or "").strip().lower() if isinstance(v, dict) else ""
+    return "news" if raw == "news" else "change"
+
+
+def news_reworks_used(state: State, tid: str, crit: str) -> int:
+    """News-only reworks of the card under criterion digest ``crit`` (state["news_reworks"][<id>:<crit>])."""
+    nr = state.data.get("news_reworks") if isinstance(state.data.get("news_reworks"), dict) else {}
+    try:
+        return max(0, int(nr.get(f"{tid}:{crit}", 0) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def news_rework_due(state: State, tid: str, crit: str) -> bool:
+    """A news-scoped block returns the card to fix its news while fewer than NEWS_REWORK_LIMIT such returns were made
+    under this criterion; it never spends the defect budget (limits.max_returns). Exhausted — the owner decides."""
+    return news_reworks_used(state, tid, crit) < NEWS_REWORK_LIMIT
+
+
 def strategy_rework_section(t: dict) -> str:
     """Executor brief section of a card the strategist sent back: its why is the rework instruction ("" otherwise)."""
     if str(t.get("strategy_release") or "").strip().lower() != "block":
         return ""
     cand = str(t.get("strategy_release_candidate") or "").strip()
     why = clip(collapse(t.get("strategy_release_why")) or "противоречит стратегии", 320)
+    if str(t.get("strategy_release_scope") or "").strip().lower() == "news":
+        return (f"## Исправление новости по стратегии\nСтратег допустил само изменение версии {cand or 'прошлой версии'}, "
+                f"но остановил выпуск из-за новости: {why}\n"
+                "Это и есть задание: перепиши заголовок и текст новости так, чтобы они соответствовали миссии, видению и "
+                "стратегии проекта и были понятны пользователю. Итог и код не меняй без нужды: если версия та же — тот же "
+                "candidate; верни карточку в ready. Повторная остановка с той же новостью уйдёт владельцу.\n\n")
     return (f"## Доработка по стратегии\nСтратег остановил выпуск {cand or 'прошлой версии'}: {why}\n"
             "Это и есть задание доработки: исправь итог и (или) новость так, чтобы они соответствовали миссии, видению и "
             "стратегии проекта, собери новую версию (новый candidate) и верни карточку в ready. Повторная остановка стратегом "
@@ -2848,7 +2924,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                                   "решает владелец (выпустить всё же: strategy_release = ok и пустой strategy_release_fp; "
                                   "иначе исправить итог или новость)")
                 hkey = f"strategy-block-hold:{t['id']}:{cand}"
-                if f"strategy-rework:{t['id']}:{cand}" in state.data["returns"] and hkey not in state.data["returns"]:
+                news_back = f"strategy-news-rework:{t['id']}:{cand}:{strategy_release_fp(cfg, t)}" in state.data["returns"]
+                if (f"strategy-rework:{t['id']}:{cand}" in state.data["returns"] or news_back) and hkey not in state.data["returns"]:
                     # Sent back for rework and ready again on the same version and news: the strategist's block stands
                     # and the line has no second rework — the owner decides (a hold, not a silent wait in the column).
                     why_b = clip(t.get("strategy_release_why") or "противоречит стратегии", 240)
@@ -3207,7 +3284,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         ended = parse_ts(r.get("ended_at"))
         if ended is None or ended < recent_cut:
             continue
-        if r.get("role") == "release" and all((by_id.get(x) or {}).get("status") in {"released", "done"} for x in release_cards(r)):
+        if r.get("role") == "release" and not release_warning_current(r, by_id):
             continue
         violations.append(str(r["violation"]))
     # Definition of ready: a card without an acceptance criterion is a question to its author, not work.
@@ -4224,13 +4301,13 @@ def brief_strategist(cfg: Config, doc: dict, cards: list, releases: list, base: 
 
 ## Как судить
 1. Вход. accept — карточка ведёт к шагу видения (назови его в why). rewrite — цель верная, но критерий ведёт не туда по документу (например, оставляет решение человеку там, где по стратегии его должен делать продукт): дай новый criterion до 320 знаков — что изменится для пользователя и как это проверить; карточка будет принята с ним. rewrite и тогда, когда в критерии чужие общие проверки любого выпуска (лента новостей и объявления, маршруты шлюза и nginx, вход в систему, стандартный smoke) или закреплены точный образ или коммит: убери их из критерия — общие проверки делает шаг выпуска, версия живёт в поле candidate. reject — работа противоречит миссии или стратегии или не ведёт ни к одному шагу видения: close "deferred" (отложить, может пригодиться) или "done" (не нужна); если автору нужно что-то уточнить — question до 240.
-2. Выход. ok — итог (result, изменения версии) соответствует миссии, видению и стратегии, а новость понятна пользователю: что изменилось для него — по меркам документа (например, «продукт делает сам»), без внутренних терминов и без чуши. block — итог или новость идут против стратегии (например, новость «добавили ручное подтверждение инженером», когда стратегия — чтобы продукт решал сам), или новость непонятна; в why — что именно не так и что исправить.
+2. Выход. ok — итог (result, изменения версии) соответствует миссии, видению и стратегии, а новость понятна пользователю: что изменилось для него — по меркам документа (например, «продукт делает сам»), без внутренних терминов и без чуши. block — итог или новость идут против стратегии (например, новость «добавили ручное подтверждение инженером», когда стратегия — чтобы продукт решал сам), или новость непонятна; в why — что именно не так и что исправить. block_scope: "news" — само изменение соответствует стратегии, исправить нужно только заголовок или текст новости; "change" — против стратегии сам итог или изменение версии (так же, если сомневаешься).
 3. Не придумывай фактов: нет данных — reject на входе с вопросом или block на выходе с причиной. Каждая карточка пакета получает вердикт.
 
 ## Ответ
 Последним сообщением — ровно один JSON-объект без текста вокруг (если можешь писать файлы, тот же JSON запиши в файл из переменной окружения LEAN_LAST):
 {{"cards": [{{"id": "<id>", "verdict": "accept|rewrite|reject", "why": "<до 320>", "criterion": "<только для rewrite>", "close": "deferred|done", "question": "<необязательно>"}}],
- "releases": [{{"id": "<id>", "candidate": "<версия>", "verdict": "ok|block", "why": "<до 320>"}}]}}
+ "releases": [{{"id": "<id>", "candidate": "<версия>", "verdict": "ok|block", "why": "<до 320>", "block_scope": "news|change (только для block)"}}]}}
 Поле {crit_field} карточки — её критерий приёмки.
 """
 
@@ -5245,6 +5322,8 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
                 effect = (release_effect(cfg, state, board, run_id, r, fresh, out) if r["role"] == "release"
                           else strategist_effect(cfg, state, board, run_id, r, fresh) if r["role"] == "strategist"
                           else decider_effect(cfg, state, board, run_id, r, fresh))
+                if r["role"] == "release" and r.get("violation"):
+                    r["warn_cards"] = release_warn_snapshot(r, fresh)
         r["effect"] = effect
         state.event("exit", run_id=run_id, role=r["role"], task_id=tid, effect=effect, quota=bool(r.get("quota")),
                     tail=clip(out.replace("\n", " ")[-200:], 200))
@@ -5843,7 +5922,7 @@ def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dic
     by_rel = {str(x.get("id")): x for x in answer_items(answer, "releases")}
     enforce = cfg.enforced("strategy")
     crit_field = cfg.raw["board"]["criterion_fields"][0]
-    done = {"accept": [], "rewrite": [], "reject": [], "ok": [], "block": [], "rework": []}
+    done = {"accept": [], "rewrite": [], "reject": [], "ok": [], "block": [], "rework": [], "news": []}
     missing, changed, failed = [], [], []
 
     def write(t: dict, fields: dict) -> bool:
@@ -5923,8 +6002,20 @@ def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dic
             continue
         fields = {"strategy_release": verdict, "strategy_release_why": why or ("соответствует стратегии" if verdict == "ok" else "противоречит стратегии"),
                   "strategy_release_candidate": cand, "strategy_release_fp": fp, "strategy_release_at": iso()}
-        rework = verdict == "block" and strategy_rework_due(cfg, state, tid, cand, t)
-        if rework:
+        scope = block_scope(v) if verdict == "block" else ""
+        if scope or str(t.get("strategy_release_scope") or "").strip():
+            fields["strategy_release_scope"] = scope  # only on a board that already carries it, or with a block
+        news_crit = strategy_crit(cfg, t)
+        news_rework = scope == "news" and news_rework_due(state, tid, news_crit)
+        rework = verdict == "block" and not news_rework and scope != "news" and strategy_rework_due(cfg, state, tid, cand, t)
+        if news_rework:
+            # The change itself is approved, only the news text is off: the card goes back for the news, the version
+            # stays, and the defect budget (limits.max_returns) is not spent — a small budget of its own per criterion.
+            fields.update({"status": "open", "next": clip("Исправить новость по стратегии: " + fields["strategy_release_why"], 320),
+                           "lean_note": clip(f"Конвейер: стратег остановил выпуск {cand} из-за новости — карточка возвращена "
+                                             "исправить новость: " + fields["strategy_release_why"], 320),
+                           **stale_release_fields(t)})
+        elif rework:
             # The first block on a card is work, not a question: the strategist already said what to fix. Back to the
             # queue (status open, like fix_candidate), the why as the rework instruction; once per card.
             fields.update({"status": "open", "next": clip("Доработать по стратегии: " + fields["strategy_release_why"], 320),
@@ -5933,7 +6024,9 @@ def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dic
                            **stale_release_fields(t)})
         elif verdict == "block":
             n_r, total_r, _ = card_returns(cfg, state, t)
-            why_left = (f" Возвратов на доработку не осталось: {total_r} за все версии критерия (предел {returns_cap(cfg)})."
+            why_left = (f" Исправлений новости не осталось: {news_reworks_used(state, tid, news_crit)} на текущем критерии "
+                        f"(предел {NEWS_REWORK_LIMIT})." if scope == "news" else
+                        f" Возвратов на доработку не осталось: {total_r} за все версии критерия (предел {returns_cap(cfg)})."
                         if total_r >= returns_cap(cfg) else
                         f" Возвратов на доработку не осталось: {n_r} на текущем критерии (limits.max_returns {cfg.limits['max_returns']})."
                         if n_r >= int(cfg.limits["max_returns"]) else "")
@@ -5945,6 +6038,14 @@ def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dic
                                            "strategy_release_fp, статус ready) или снять карточку.", 500)})
         if write(t, fields):
             tries.pop(key, None)
+            if news_rework:
+                if not isinstance(state.data.get("news_reworks"), dict):
+                    state.data["news_reworks"] = {}
+                state.data["news_reworks"][f"{tid}:{news_crit}"] = news_reworks_used(state, tid, news_crit) + 1
+                state.data["returns"][f"strategy-news-rework:{tid}:{cand}:{fp}"] = iso()
+                done["news"].append(tid)
+                strategy_log(state, tid, "news-rework", why)
+                continue
             if rework:
                 count_return(cfg, state, t, {"retries": 0, "at": iso(), "returned": "strategy",
                                              "rework_crit": strategy_crit(cfg, t)})
@@ -5962,7 +6063,8 @@ def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dic
         parts.append(f"вход: принято {len(done['accept'])}, переписано {len(done['rewrite'])}, отклонено {len(done['reject'])}")
     if rels:
         parts.append(f"выпуск: допущено {len(done['ok'])}, остановлено {len(done['block'])}"
-                     + (f", на доработку {len(done['rework'])}" if done["rework"] else ""))
+                     + (f", на доработку {len(done['rework'])}" if done["rework"] else "")
+                     + (f", исправить новость {len(done['news'])}" if done["news"] else ""))
     if answer is None:
         parts.append("ответа JSON нет")
     if missing:
