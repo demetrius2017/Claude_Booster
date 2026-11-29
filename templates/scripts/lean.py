@@ -575,6 +575,12 @@ DECIDER_DEFAULTS = {"enabled": False, "owner_names": [], "batch": 5}
 # Generic addressees the conveyor itself writes, plus the decider's own role names: workers address questions to
 # "lean-decider" / "решающий" by role, and such a hold must reach the decider, not sit unanswered.
 DECIDER_FALLBACKS = ("владелец", "автор задачи", "lean-decider", "decider", "решающий")
+# Workers also invent names for lean's own roles ("Диспетчер lean", "lean-dispatcher", "технологу"): an addressee part
+# that starts with "lean-"/"lean " or holds one of these role words (whole word, any form) is the line itself — the
+# decider answers it. A [people] person is never a role, whatever their alias says.
+LEAN_ROLE_RE = re.compile(
+    r"^lean[\s-]|(?<!\w)(?:dispatchers?|deciders?|technologists?|диспетчер(?:а|у|ом|е|ы|ов|ам|ами|ах)?"
+    r"|технолог(?:а|у|ом|е|и|ов|ам|ами|ах)?|решающ(?:ий|его|ему|им|ем|ая|ей|ую|ие|их|ими))(?!\w)", re.I)
 
 
 def load_decider(value: Any) -> dict:
@@ -4244,16 +4250,24 @@ def planner_gate(cfg: Config, state: State, now_: datetime, idle_for: timedelta 
 
 def is_owner_ask(cfg: Config, q: dict) -> bool:
     """An ask is the owner's when its addressee or its [people] names one of decider.owner_names (whole word, any
-    case), or the addressee is exactly a generic fallback the conveyor writes ("владелец", "автор задачи")."""
+    case), the addressee is exactly a generic fallback the conveyor writes ("владелец", "автор задачи"), or an
+    addressee part names one of lean's own roles (LEAN_ROLE_RE: "lean-dispatcher", "Диспетчер lean", "технологу") —
+    unless the ask names a [people] person who is not an owner: then it is that person's question."""
     to = collapse(q.get("to"))
-    parts = {x.strip().casefold() for x in addressee_name(to).split(",")} | {collapse(p).casefold() for p in q.get("people") or []}
+    heads = [x.strip() for x in addressee_name(to).split(",") if x.strip()]
+    named = q["people"] if "people" in q else people_in(to, people_patterns(cfg))
+    parts = {h.casefold() for h in heads} | {collapse(p).casefold() for p in named or []}
     if parts & set(DECIDER_FALLBACKS):
         return True
-    for name in cfg.decider.get("owner_names") or []:
+    owners = [n for n in cfg.decider.get("owner_names") or [] if str(n).strip()]
+    for name in owners:
         body = r"\s+".join(map(re.escape, name.split()))
         if name.casefold() in parts or re.search(rf"(?<!\w){body}(?!\w)", to, re.I):
             return True
-    return False
+    if any(collapse(p).casefold() not in {o.casefold() for o in owners} for p in named or []):
+        return False  # a named non-owner person: their question, not the line's
+    pats = people_patterns(cfg)
+    return any(LEAN_ROLE_RE.search(h) and not people_in(h, pats) for h in heads)
 
 
 def gate_andon(state: State, now_: datetime, role: str, subject: str, why: str | None, waiting: list, waits_label: str,
@@ -4444,6 +4458,20 @@ def kind_route_line(cfg: Config) -> str:
             "новости.")
 
 
+def line_addressee_line() -> str:
+    """One rule every worker brief shares: a question for the line itself goes to "владелец" (the decider answers)."""
+    return "вопрос к линии — \"владелец\", роли не выдумывай"
+
+
+def already_passes_line(cfg: Config) -> str:
+    """Executor rule (change route): a criterion that already passes on the base is not a hold. A criterion invisible to
+    users becomes a check; a user-visible one (the result probe's step 1a would FAIL a check «это изменение») or a card
+    with news_title / news_for / product probes stays a change with candidate = base, so the UI/API probes confirm it."""
+    return (f"Критерий уже проходит на основе — не hold, кода не меняй, result «уже проходит на основе». Не виден пользователю, "
+            f"без news_title, news_for и проб UI/API — {kind_field(cfg)} \"check\" (1a); виден (ответ API, расчёт) — ready, "
+            "candidate = base, news_skip «изменения нет».")
+
+
 def criterion_scope_line() -> str:
     """One rule every card-writing brief shares: a card's criterion covers only this card's change."""
     return ("Критерий — только об изменении этой карточки: общие для любого выпуска проверки (лента новостей и объявления, "
@@ -4466,17 +4494,18 @@ def executor_steps(cfg: Config, t: dict, base: dict | None = None) -> str:
 2. {KIND_WORK_STEP[kind].format(id=tid)} Квитанции — в outputs/lean/{tid}/.
 3. candidate — один идентификатор результата без пробелов: коммит документа, id квитанции или sha256 файла квитанции. После каждой переделки — новый.
 4. Запиши на доску: status "ready", candidate, {f} "{kind}", result (итог против критерия), evidence (пути квитанций), next (что сверить проверяющему). Продукт не меняй: если для критерия нужно изменение, которое надо выпустить, — это карточка {f} = change; опиши её в next. Проверка результата вернула FAIL «это изменение» — поставь {f} = change и веди карточку по маршруту изменения: пробы, выпуск, новость.
-5. Не хватает факта или решения человека — hold: blocker, blocker_owner, due. Не выдавай догадку за факт.
+5. Не хватает факта или решения человека — hold: blocker, blocker_owner ({line_addressee_line()}), due. Не выдавай догадку за факт.
 """
     return f"""## Что сделать
 1. Прочитай критерий карточки и её доказательства (только их). Сформулируй в одном абзаце, что изменится для пользователя и как это проверить на конкретном примере.
-1a. {kind_route_line(cfg)} У карточки {"вид не задан — это изменение" if not str(t.get(f) or "").strip() else "вид change"}. Если работа оказалась проверкой, документом или операцией без изменения для выпуска — запиши {f} (check, doc или ops) и иди по маршруту этого вида: ready с candidate = идентификатор результата (квитанция или коммит документа), result и evidence; конвейер запустит одну проверку результата вместо проб и выпуска.
-1b. {criterion_scope_line()} Если критерий требует чужой общей проверки или точной версии — не подгоняй работу под это: проверь своё изменение, а в next отметь, какую часть критерия оставил шагу выпуска.
+1a. {kind_route_line(cfg)} У карточки {"вид не задан — это изменение" if not str(t.get(f) or "").strip() else "вид change"}. Если работа оказалась проверкой, документом или операцией без изменения для выпуска — запиши {f} (check, doc или ops) и иди по его маршруту: ready с candidate = id квитанции или коммит документа, result и evidence; конвейер запустит одну проверку результата вместо проб и выпуска.
+1b. {criterion_scope_line()} Критерий требует общей проверки или точной версии — проверь только своё изменение, остаток для шага выпуска отметь в next.
+1c. {already_passes_line(cfg)}
 2. Сделай изменение в коде/данных проекта по правилам репозитория (AGENTS.md проекта). Собери точную версию: коммит, образ или сборку. Это поле candidate.
 3. Проверь сам затронутый сценарий на точной версии и сохрани квитанцию с кодом выхода в outputs/lean/{tid}/.
 {news_step(cfg, t)}{precheck_step(cfg, t, base)}4. Запиши на доску: status "ready", candidate, base,{" precheck_candidate," if cfg.release.get("precheck_cmd") else ""} result (что сделано и как проверено), evidence (пути квитанций), next (что проверить пробам). Независимые пробы UI и бэкенда запустит конвейер, не ты.
-5. Если части работы не хватает факта или решения человека — сначала выпусти то, что можно сделать и проверить без него (ready с candidate), а недостающее опиши в next и blocker как следующий шаг. hold только если без человека нельзя сделать ничего полезного: blocker (чего не хватает), blocker_owner (кто снимает), due (срок). Не придумывай обходную работу и не выдавай догадку за факт.
-5a. Нечего выпускать: правильный путь — {f} (шаг 1a). Прежний путь тоже принимается: status "done", release_skip (до {RELEASE_SKIP_CHARS} знаков: почему выпускать нечего), result, evidence (квитанции с кодом выхода) — но без независимой проверки. Если критерий виден пользователю (страница, ответ API, расчёт, отчёт для клиента) или изменение должно дойти до пользователей (у карточки есть news_title или news_for) — только ready: пробы, затем выпуск.
+5. Если части работы не хватает факта или решения человека — сначала выпусти то, что можно сделать и проверить без него (ready с candidate), а недостающее опиши в next и blocker как следующий шаг. hold только если без человека нельзя сделать ничего полезного: blocker (чего не хватает), blocker_owner (кто снимает; {line_addressee_line()}), due (срок). Не выдумывай обходную работу и факты.
+5a. Нечего выпускать: правильный путь — {f} (шаг 1a). Прежний путь допустим: status "done", release_skip (до {RELEASE_SKIP_CHARS} знаков: почему выпускать нечего), result, evidence (квитанции с кодом выхода) — но без независимой проверки. Если критерий виден пользователю (страница, ответ API, расчёт, отчёт для клиента) или изменение должно дойти до пользователей (у карточки есть news_title или news_for) — только ready: пробы, затем выпуск.
 {release_line(cfg)}"""
 
 
@@ -4564,6 +4593,7 @@ def brief_probe_result(cfg: Config, t: dict, candidate: str, audit_id: str, acto
 3. Запиши ровно одну запись аудита: POST {cfg.url}/api/workspace с JSON
    {{"kind":"audit","id":"{audit_id}","actor":"{actor}","fields":{{"title":"Проверка результата · {clip(t.get('title',''),60)}","task_id":"{t['id']}","probe":"{RESULT_PROBE}","candidate":"{candidate}","criterion":"<критерий, до 320>","verdict":"PASS|FAIL|НЕ ПРОВЕРЕНО","timing":"<когда, до 160>","result":"<факт, до 600>","body":"<что сверено, до 1200>","next":"<что исправить, до 320>","evidence":["outputs/lean/{t['id']}/probe-result/..."]}}}}
    FAIL только с конкретным расхождением: что заявлено, что найдено. PASS только с квитанцией своей проверки.
+4. В next {line_addressee_line()}.
 {resources_block(cfg)}"""
 
 
@@ -4589,6 +4619,7 @@ def brief_probe(cfg: Config, t: dict, kind: str, candidate: str, audit_id: str, 
 3. Запиши ровно одну запись аудита: POST {cfg.url}/api/workspace с JSON
    {{"kind":"audit","id":"{audit_id}","actor":"{actor}","fields":{{"title":"Проба {kind.upper()} · {clip(t.get('title',''),60)}","task_id":"{t['id']}","probe":"{kind}","candidate":"{candidate}","criterion":"<критерий, до 320>","verdict":"PASS|FAIL|НЕ ПРОВЕРЕНО","timing":"<когда, до 160>","result":"<факт, до 600>","body":"<шаги и ожидание, до 1200>","next":"<что исправить или подтвердить, до 320>","evidence":["outputs/lean/{t['id']}/probe-{kind}/..."]}}}}
    FAIL только с воспроизведением: шаги, ожидание, факт. PASS только с квитанцией на точной версии.
+4. В next {line_addressee_line()}.
 {resources_block(cfg)}"""
 
 
@@ -5085,6 +5116,7 @@ def brief_planner(cfg: Config, data: dict, a: Assessment, actor: str, low: bool 
 1. Каждая карточка — POST {cfg.url}/api/workspace с JSON {{"kind":"task","id":"<новый латинский id>","actor":"{actor}","version":0,"fields":{{"title":"<ясное название>","status":"open","priority":"P1|P2|P3","workstream":"<если очевидно>","criterion":"<до 320: что изменится для пользователя и как проверить>","{kind_field(cfg)}":"change|check|doc|ops","tags":["{tag}"],"proposed_by":"{actor}","proposed_at":"{stamp}"}}}}. proposed_at — ровно эта строка; version 0 — только создание; занятый id возьми другой.
 1a. {criterion_scope_line()}
 2. Не больше {pl.get('max_cards', 2)} карточек: лишние конвейер не выдаст и отдаст владельцу. Не дублируй смысл существующих карточек и не меняй другие карточки.
+1b. change — только если на рабочей версии критерий сейчас НЕ проходит (доказательство — в evidence); уже проходит — не предлагай (или check, если ценен замер).
 2a. Не всё идёт к выпуску: задай {kind_field(cfg)} каждой карточке — change (изменение к выпуску), check (проверка, репетиция, замер), doc (документ, исследование), ops (операция по процедуре проекта); check/doc/ops закрывает одна проверка результата, без выпуска.
 3. Предлагай шаги, которые исполнитель доводит до результата сам (изменение — до выпуска), примерно за 45 минут, без внешних данных, ответов людей, денег владельца и реальных заявок. Большую или зависимую от людей работу режь: возьми часть, которую можно выпустить сейчас и которая видна пользователю; остаток не предлагай. Работа, которой нужны люди или деньги, — вопрос в заметке lean-plan, не карточка.
 4. Нечего предлагать — запиши заметку журнала: POST {{"kind":"journal","id":"lean-plan","actor":"{actor}","fields":{{"title":"Планировщик · {stamp[:16]}","timing":"{stamp[:16]}","result":"<почему нечего предложить, до 600>","next":"<вопрос владельцу, до 320>"}}}} (без version).

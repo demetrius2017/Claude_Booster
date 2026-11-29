@@ -2596,6 +2596,84 @@ def test_is_owner_ask_matches_names_and_generic_fallbacks_only(tmp_path):
     assert all(mod.is_owner_ask(cfg, q) for q in yes) and not any(mod.is_owner_ask(cfg, q) for q in no)
 
 
+def test_is_owner_ask_takes_invented_lean_role_names_but_not_people(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[decider]\nenabled = true\nowner_names = ["ГИП"]\n'
+                               '[people]\n"Пётр Технолог" = ["Технолог Пётр"]\n"Татьяна" = ["Таня"]')
+    yes = [{"to": "lean-decider"}, {"to": "Диспетчер lean"}, {"to": "lean-dispatcher — решить"}, {"to": "LEAN planner"},
+           {"to": "технологу конвейера"}, {"to": "Решающему"}, {"to": "dispatcher"}, {"to": "Technologist"},
+           {"to": "диспетчер; ГИП"}, {"to": "Диспетчер lean", "people": []}]
+    no = [{"to": "Технолог Пётр"}, {"to": "Пётр Технолог — ревью"}, {"to": "Диспетчер lean; Таня"},
+          {"to": "lean-dispatcher", "people": ["Татьяна"]}, {"to": "технологический отдел"}, {"to": "leaner"},
+          {"to": "Инженер"}, {"to": "диспетчерская"}]
+    assert [q for q in yes if not mod.is_owner_ask(cfg, q)] == [] and [q for q in no if mod.is_owner_ask(cfg, q)] == []
+    # Through assess: a hold to an invented role name reaches the decider; a person's hold does not.
+    tasks = [{"id": "r1", "version": 2, "status": "hold", "title": "Р", "blocker": "что делать", "blocker_owner": "Диспетчер lean",
+              "due": mod.iso(mod.now() + mod.timedelta(days=1))},
+             {"id": "r2", "version": 2, "status": "hold", "title": "П", "blocker": "что делать", "blocker_owner": "Таня",
+              "due": mod.iso(mod.now() + mod.timedelta(days=1))}]
+    a = mod.assess({"tasks": tasks, "entries": []}, cfg, state)
+    assert a.metrics["owner_asks"] == 1, a.metrics
+
+
+def test_briefs_address_the_line_to_owner_and_check_criterion_against_base(tmp_path):
+    mod, cfg, state = _planner_cfg(tmp_path, planner='enabled = true\nsources = ["roadmap.md"]')
+    rule = mod.line_addressee_line()
+    assert '"владелец"' in rule and "роли не выдумывай" in rule and "blocker_owner (кто снимает; " + rule in mod.brief_executor(cfg, {"id": "x", "criterion": "к"}, "e")
+    t = {"id": "c1", "version": 1, "status": "in_progress", "title": "Кабель", "criterion": "кабель считается"}
+    ex = mod.brief_executor(cfg, t, "lean-executor")
+    assert rule in ex and "1c. " + mod.already_passes_line(cfg) in ex and len(ex) < 6000, len(ex)
+    assert "уже проходит на основе" in ex and 'work_kind "check"' in ex and "news_title" in mod.already_passes_line(cfg)
+    chk = mod.brief_executor(cfg, dict(t, work_kind="check"), "lean-executor")
+    assert rule in chk and mod.already_passes_line(cfg) not in chk
+    for kind in ("ui", "api", "result"):
+        pr = mod.brief_probe(cfg, dict(t, status="ready"), kind, "r9", mod.probe_audit_id(kind, "c1", "r9"), "lean-probe")
+        assert "4. В next " + rule in pr
+    data = {"tasks": [], "entries": []}
+    pl = mod.brief_planner(cfg, data, mod.assess(data, cfg, state), "lean-planner")
+    assert "1b. change — только если на рабочей версии критерий сейчас НЕ проходит" in pl and "сейчас НЕ проходит" in pl
+    assert "уже проходит — не предлагай" in pl and "в evidence" in pl
+
+
+def test_change_card_already_passing_on_base_switches_to_check_and_closes(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml=NEWS_IN_RELEASE)
+    cfg.enforce = True
+    card = {"id": "vp", "version": 3, "status": "ready", "candidate": "base-rcpt1", "criterion": "превью читается",
+            "work_kind": "check", "result": "критерий уже проходит на основе v41"}
+    mod.assess({"tasks": [dict(card, version=2, status="in_progress", work_kind="")], "entries": []}, cfg, state)
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    assert [(x["type"], x.get("probe")) for x in a.actions if x.get("task_id") == "vp"] == [("probe", "result")], a.actions
+    a = mod.assess({"tasks": [card], "entries": _result_audit("vp", "base-rcpt1")}, cfg, state)
+    assert [x["type"] for x in a.actions if x.get("task_id") == "vp"] == ["close_kind"], a.actions
+    # The same switch on a card with news_title: kind_conflict holds it for the owner, never closes.
+    st2 = mod.State(tmp_path / "s2")
+    nt = dict(card, id="vn", news_title="Превью читается")
+    mod.assess({"tasks": [dict(nt, version=2, status="in_progress", work_kind="")], "entries": []}, cfg, st2)
+    a = mod.assess({"tasks": [nt], "entries": _result_audit("vn", "base-rcpt1")}, cfg, st2)
+    mine = [x for x in a.actions if x.get("task_id") == "vn"]
+    assert [x["type"] for x in mine] == ["probe_blocked"] and "news_title" in mine[0]["blocker"], mine
+    assert mod.kind_conflict(nt, {}) and not mod.kind_conflict(card, {})
+
+
+def test_already_passing_user_visible_criterion_stays_change_with_candidate_base(tmp_path):
+    # Regression: 1c used to switch every already-passing card to check; the result probe (step 1a) FAILs a check whose
+    # criterion is user-visible «это изменение», the check route sets change again, 1c switches back — a loop to returns_cap.
+    mod, cfg, state = _offline(tmp_path, extra_toml=NEWS_IN_RELEASE)
+    rule = mod.already_passes_line(cfg)
+    assert "candidate = base" in rule and "кода не меняй" in rule and "news_for" in rule and "не hold" in rule
+    for visible in ("ответ API", "расчёт"):  # the same user-visible markers probe 1a FAILs a check on
+        assert visible in rule
+        assert visible in mod.brief_probe(cfg, {"id": "c", "status": "ready", "work_kind": "check", "candidate": "r1"},
+                                          "result", "r1", mod.probe_audit_id("result", "c", "r1"), "p")
+    cfg.enforce = True
+    card = {"id": "pv", "version": 3, "status": "ready", "candidate": "v41", "base": "v41", "criterion": "превью читается",
+            "news_skip": "изменения нет", "result": "критерий уже проходит на основе v41"}
+    mod.assess({"tasks": [dict(card, version=2, status="in_progress")], "entries": []}, cfg, state)
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    mine = [(x["type"], x.get("probe")) for x in a.actions if x.get("task_id") == "pv"]
+    assert mine and all(t == "probe" and p != mod.RESULT_PROBE for t, p in mine), a.actions
+    assert mod.required_for(cfg, card) == list(cfg.probes.get("required") or [])
+
+
 def test_throughput_andon_on_off_and_warmup(tmp_path, monkeypatch):
     mod, cfg, state = _offline(tmp_path, "idle_minutes = 60\ntarget_releases_per_hour = 2")
     tasks = [{"id": "x1", "version": 1, "status": "released", "title": "В", "released_at": _at(mod, -0.2)},
