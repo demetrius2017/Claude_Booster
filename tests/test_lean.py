@@ -8212,3 +8212,38 @@ def test_rnd_edited_study_title_keeps_its_record(tmp_path):
     swapped = RND_CHARTER.replace("1. **Инвентаризация", "3. **Инвентаризация").replace("2. **Правила", "1. **Правила")
     path.write_text(swapped, encoding="utf-8")
     assert mod.rnd_next(cfg, state, mod.rnd_charter(cfg))["title"] == "Правила по умолчанию"
+
+
+def test_cleanup_removes_only_what_production_contains(tmp_path):
+    # Merged + clean + idle worktree and merged branch go; unmerged, edited and the project root stay and are counted.
+    mod, cfg, state = _enforced_offline(tmp_path)
+    repo = Path(cfg.root)
+    def git(*a, cwd=repo):
+        return subprocess.run(["git", "-C", str(cwd), *a], capture_output=True, text=True, check=True).stdout.strip()
+    if not (repo / ".git").exists():
+        git("init", "-q"); git("config", "user.email", "t@t"); git("config", "user.name", "t")
+    (repo / "f.txt").write_text("a"); git("add", "-A"); git("commit", "-qm", "base")
+    wt = tmp_path / "wt"
+    git("worktree", "add", "-q", "-b", "lean/done", str(wt / "done"))
+    git("worktree", "add", "-q", "-b", "lean/open", str(wt / "open"))
+    git("worktree", "add", "-q", "-b", "lean/edited", str(wt / "edited"))
+    (wt / "open" / "g.txt").write_text("x"); git("add", "-A", cwd=wt / "open"); git("commit", "-qm", "wip", cwd=wt / "open")
+    (wt / "edited" / "f.txt").write_text("changed")
+    git("branch", "lean/merged-loose")
+    prod = git("rev-parse", "HEAD")
+    state.data["base"] = {"version": prod + "/sha256:abc"}
+    cfg.cleanup = {**mod.CLEANUP_DEFAULTS, "enabled": True, "roots": [str(wt.resolve())], "branch_prefixes": ["lean/"],
+                   "idle_hours": 1}
+    old = mod.now().timestamp() - 7200
+    for d in ("done", "open", "edited"):
+        gitdir = git("rev-parse", "--absolute-git-dir", cwd=wt / d)
+        for x in (Path(gitdir) / "index", Path(gitdir) / "HEAD", wt / d):
+            os.utime(x, (old, old))
+    out = mod.cleanup_pass(cfg, state, force=True)
+    assert out["worktrees_removed"] == 1 and not (wt / "done").exists(), out
+    assert (wt / "open").exists() and (wt / "edited").exists() and repo.exists()
+    assert out["kept_unmerged"] == 1 and out["kept_edited"] == 1, out
+    branches = git("for-each-ref", "--format=%(refname:short)", "refs/heads").split()
+    assert "lean/done" not in branches and "lean/merged-loose" not in branches, branches   # merged, checked out nowhere
+    assert "lean/open" in branches and "lean/edited" in branches, branches                  # unmerged / still checked out
+    assert mod.cleanup_pass(cfg, state) is None                                               # not due again yet

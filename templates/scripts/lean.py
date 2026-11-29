@@ -284,6 +284,7 @@ class Config:
     strategy: dict = field(default_factory=lambda: {**STRATEGY_DEFAULTS, "exempt_sources": []})
     resources: list = field(default_factory=list)
     rnd: dict = field(default_factory=lambda: {**RND_DEFAULTS, "study_per_day": per_day_for(RND_DEFAULTS["study_cooldown_minutes"])})
+    cleanup: dict = field(default_factory=lambda: dict(CLEANUP_DEFAULTS))
 
     def enforced(self, action: str) -> bool:
         if action in ("notes", "resources"):  # own notes and closing idle shared resources work in observe mode too
@@ -425,6 +426,7 @@ def load_config(path: Path) -> Config:
         decider=load_decider(raw.get("decider")), strategy=load_strategy(raw.get("strategy")),
         resources=load_resources(raw.get("resources")),
         rnd=load_rnd(raw.get("rnd")),
+        cleanup=load_cleanup(raw.get("cleanup")),
     )
     if cfg.release["mode"] != "owner" and not list(cfg.probes.get("required") or []):
         raise LeanError(f"release.mode = \"{cfg.release['mode']}\" при probes.required = []: выпуск стартует только после PASS всех "
@@ -698,6 +700,38 @@ RND_SETTLE_TRIES = 5          # ticks lean retries a finished study's cards (boa
 RND_RENAME_RATIO = 0.6        # a charter study whose title was edited (same number, similar title) keeps its record
 # Workers whose role yields to the conveyor's accounts: everything the line itself runs (not the R&D lab).
 RND_CONVEYOR_SPAWNS = ("dispatch", "redispatch", "probe", "release", "plan", "decide", "strategize", "news")
+
+
+CLEANUP_DEFAULTS = {"enabled": False, "roots": [], "branch_prefixes": [], "idle_hours": 2.0, "every_minutes": 30,
+                    "max_per_pass": 40}
+CLEANUP_GIT_TIMEOUT = 60  # seconds per git call of the cleanup pass
+
+
+def load_cleanup(value: Any) -> dict:
+    """[cleanup]: {enabled, roots, branch_prefixes, idle_hours, every_minutes, max_per_pass}. After releases lean removes
+    git worktrees under `roots` and local branches named with `branch_prefixes` whose work production already contains
+    (an ancestor of the production version), with no tracked changes and idle for idle_hours. Anything unmerged or
+    edited is only counted in the status. Refuses (code 2) unknown keys or wrong types."""
+    if value is None:
+        return dict(CLEANUP_DEFAULTS)
+    if not isinstance(value, dict):
+        raise LeanError(f"[cleanup] должен быть таблицей, сейчас {value!r}", 2)
+    extra = set(value) - set(CLEANUP_DEFAULTS)
+    if extra:
+        raise LeanError(f"[cleanup]: неизвестные ключи {sorted(extra)}", 2)
+    out = {**CLEANUP_DEFAULTS, **value}
+    if type(out["enabled"]) is not bool:
+        raise LeanError(f"cleanup.enabled должен быть true/false, сейчас {out['enabled']!r}", 2)
+    for key in ("roots", "branch_prefixes"):
+        if not isinstance(out[key], list) or not all(isinstance(x, str) and x.strip() for x in out[key]):
+            raise LeanError(f"cleanup.{key} должен быть списком непустых строк, сейчас {out[key]!r}", 2)
+    for key in ("idle_hours", "every_minutes", "max_per_pass"):
+        if type(out[key]) not in (int, float) or out[key] <= 0:
+            raise LeanError(f"cleanup.{key} должен быть положительным числом, сейчас {out[key]!r}", 2)
+    if out["enabled"] and not out["roots"] and not out["branch_prefixes"]:
+        raise LeanError("cleanup.enabled = true без roots и branch_prefixes: убирать нечего, укажите хотя бы одно", 2)
+    out["roots"] = [str(Path(os.path.expanduser(x)).resolve()) for x in out["roots"]]
+    return out
 
 
 def load_rnd(value: Any) -> dict:
@@ -8768,6 +8802,12 @@ def standing_lines(cfg: Config, a: Assessment, state: State | None = None) -> li
                    f"на доработку {m.get('strategy_reworked_24h', 0)}")
     if rnd_on(cfg) and a.metrics.get("rnd_line"):
         out.append(a.metrics["rnd_line"])
+    cl = state.data.get("cleanup") if state is not None and isinstance(state.data.get("cleanup"), dict) else None
+    if cfg.cleanup.get("enabled") and cl:
+        out.append(f"Уборка {str(cl.get('at') or '')[11:16]}: убрано копий {cl.get('worktrees_removed', 0)}, веток "
+                   f"{cl.get('branches_removed', 0)} (уже в продакшне {cl.get('production', '?')}); оставлено: не влито "
+                   f"{cl.get('kept_unmerged', 0)}, с правками {cl.get('kept_edited', 0)}, недавние {cl.get('kept_recent', 0)}"
+                   + (f", ошибок {cl['errors']}" if cl.get("errors") else ""))
     if news_line(cfg, a):
         out.append(news_line(cfg, a))
     out.extend(feed_guard_status(state))
@@ -8849,6 +8889,96 @@ def mark_ticking(cfg: Config, state: State, now_: datetime) -> None:
         state.data["ticking_since"] = iso(now_)
 
 
+def _git(cfg: Config, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(cfg.root), *args], capture_output=True, text=True, timeout=CLEANUP_GIT_TIMEOUT)
+
+
+def cleanup_pass(cfg: Config, state: State, force: bool = False) -> dict | None:
+    """Remove what production already contains ([cleanup]): `git worktree prune`; worktrees under cleanup.roots whose HEAD
+    is an ancestor of the production version, with no tracked changes, not locked, idle for idle_hours and not the
+    project root; then local branches named with branch_prefixes that are such ancestors and checked out nowhere. At
+    most max_per_pass removals per pass, a pass every every_minutes (force: now). Unmerged or edited work is never
+    touched — only counted (state["cleanup"]). Returns the pass record, None when it is not due or has no production
+    version."""
+    c = cfg.cleanup
+    if not c.get("enabled"):
+        return None
+    rec = state.data.get("cleanup") if isinstance(state.data.get("cleanup"), dict) else {}
+    last = parse_ts(rec.get("at"))
+    if not force and last and (now() - last).total_seconds() < float(c["every_minutes"]) * 60:
+        return None
+    m = re.search(r"\b[0-9a-f]{40}\b", str((state.data.get("base") or {}).get("version") or ""))
+    if not m:
+        return None
+    prod = m.group(0)
+    if _git(cfg, "cat-file", "-e", prod + "^{commit}").returncode != 0:
+        return None
+    _git(cfg, "worktree", "prune")
+    root = str(Path(cfg.root).resolve())
+    roots = [r.rstrip("/") + "/" for r in c["roots"]]
+    budget = int(c["max_per_pass"])
+    idle_before = now().timestamp() - float(c["idle_hours"]) * 3600
+    out = {"at": iso(), "production": prod[:12], "worktrees_removed": 0, "branches_removed": 0,
+           "kept_unmerged": 0, "kept_edited": 0, "kept_recent": 0, "errors": 0, "removed": []}
+    blocks = _git(cfg, "worktree", "list", "--porcelain").stdout.strip().split("\n\n")
+    checked_out = set()
+    for i, blk in enumerate(blocks):
+        info = {}
+        for line in blk.splitlines():
+            k, _, v = line.partition(" ")
+            info[k] = v or True
+        path, head = str(info.get("worktree") or ""), str(info.get("HEAD") or "")
+        branch = str(info.get("branch") or "").removeprefix("refs/heads/")
+        keep = True
+        if i and path and head and os.path.isdir(path) and str(Path(path).resolve()) != root and "locked" not in info \
+                and any((str(Path(path).resolve()) + "/").startswith(r) for r in roots):
+            if subprocess.run(["git", "-C", str(cfg.root), "merge-base", "--is-ancestor", head, prod],
+                              capture_output=True, timeout=CLEANUP_GIT_TIMEOUT).returncode != 0:
+                out["kept_unmerged"] += 1
+            else:
+                gitdir = subprocess.run(["git", "-C", path, "rev-parse", "--absolute-git-dir"], capture_output=True,
+                                        text=True, timeout=CLEANUP_GIT_TIMEOUT).stdout.strip()
+                # read before `git status`, which rewrites the index (its stat cache) and would look like fresh work
+                touched = max([os.path.getmtime(x) for x in (os.path.join(gitdir, "index"), os.path.join(gitdir, "HEAD"), path)
+                               if gitdir and os.path.exists(x)] or [now().timestamp()])
+                st = subprocess.run(["git", "-C", path, "status", "--porcelain", "--untracked-files=no"],
+                                    capture_output=True, text=True, timeout=CLEANUP_GIT_TIMEOUT)
+                if st.returncode != 0 or st.stdout.strip():
+                    out["kept_edited"] += 1
+                elif touched > idle_before:
+                    out["kept_recent"] += 1
+                elif budget > 0:
+                    rm = _git(cfg, "worktree", "remove", "--force", path)
+                    if rm.returncode == 0:
+                        keep = False
+                        budget -= 1
+                        out["worktrees_removed"] += 1
+                        out["removed"].append(path)
+                    else:
+                        out["errors"] += 1
+        if keep and branch:
+            checked_out.add(branch)
+    prefixes = tuple(c["branch_prefixes"])
+    if prefixes:
+        for b in _git(cfg, "for-each-ref", "--format=%(refname:short)", "refs/heads").stdout.split():
+            if budget <= 0:
+                break
+            if not b.startswith(prefixes) or b in checked_out:
+                continue
+            if subprocess.run(["git", "-C", str(cfg.root), "merge-base", "--is-ancestor", b, prod],
+                              capture_output=True, timeout=CLEANUP_GIT_TIMEOUT).returncode != 0:
+                continue
+            if _git(cfg, "branch", "-D", b).returncode == 0:
+                out["branches_removed"] += 1
+                budget -= 1
+    out["removed"] = out["removed"][-20:]
+    state.data["cleanup"] = out
+    if out["worktrees_removed"] or out["branches_removed"] or out["errors"]:
+        state.event("cleanup", worktrees=out["worktrees_removed"], branches=out["branches_removed"],
+                    kept_unmerged=out["kept_unmerged"], kept_edited=out["kept_edited"], errors=out["errors"])
+    return out
+
+
 def tick(cfg: Config, state: State, board: Board) -> Assessment:
     mark_ticking(cfg, state, now())
     closed: list = []
@@ -8864,6 +8994,12 @@ def tick(cfg: Config, state: State, board: Board) -> Assessment:
     except Exception as error:  # noqa: BLE001 - the base is advice to workers, never a reason to stop the line
         state.event("error", what="base", error=f"{type(error).__name__}: {error}")
     done = apply(cfg, state, board, data, a)
+    try:  # after the line's own work: remove worktrees and branches production already contains ([cleanup])
+        cl = cleanup_pass(cfg, state)
+        if cl and (cl["worktrees_removed"] or cl["branches_removed"]):
+            done.append(f"уборка: копий {cl['worktrees_removed']}, веток {cl['branches_removed']} (уже в продакшне)")
+    except Exception as error:  # noqa: BLE001 - cleanup is housekeeping, never a reason to stop the line
+        state.event("error", what="cleanup", error=f"{type(error).__name__}: {error}")
     done += [f"ресурс {x['resource']}: " + ("закрыт после простоя" if x["action"] == "stopped" else
                                             f"не закрылся ({clip(x.get('error') or x.get('rc'), 80)})") for x in closed]
     try:
