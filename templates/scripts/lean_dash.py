@@ -109,8 +109,8 @@ SWIM_ROLES = [
 ]
 ROLE_STATION = {"executor": "work", "probe-ui": "check", "probe-api": "check", "probe-result": "check", "release": "release",
                 "news": "site", "planner": "queue", "decider": "people",
-                "strategist": "queue"}
-ROLE_LABEL = dict(SWIM_ROLES)
+                "strategist": "queue", "rnd": "rnd"}  # rnd: the R&D lab's own lane, never a station of the line
+ROLE_LABEL = {**dict(SWIM_ROLES), "rnd": "R&D"}
 RESOLUTION_LABEL = {"criterion": "нет критерия", "not_verified": "подтвердить", "self-repeat": "повтор удержания",
                     "external": "внешнее", "mixed": "удержание", "systemic": "системное"}
 # lean metric names the panel depends on, in one place (older saved ticks may lack some of them).
@@ -363,12 +363,13 @@ def build_snapshot(lean, cfg, state, data: dict | None, history: list[dict], now
                for x in (base.get("pending") or []) if isinstance(x, dict) and x.get("candidate")]
     base_view = {"version": lean.clip(short_ids(str(base.get("version") or "")), 48), "line": lean.base_status(base) if base else "",
                  "pending": pending}
+    rnd = rnd_block(lean, cfg, state, a, agents)
     snap = {
         "schema": 1, "project": cfg.name, "generated_at": _iso(now_), "board_url": cfg.url,
         "board_ok": data is not None and not error, "error": error, "stale_board_at": stale_at,
         "andon": andon, "flow": flow, "stations": [stations[k] for k, _ in STATIONS], "siding": stations["people"],
         "agents": agents, "takt": takt, "cfd": cfd, "swimlanes": swim, "asks": asks, "resources": resources,
-        "base": base_view, "counts": _counts(stations),
+        "base": base_view, "counts": _counts(stations), "rnd": rnd,
         "metrics": {k: a.metrics.get(k) for k in ("queue", "in_progress", "ready", "holds", "asks", "asks_overdue",
                                                   "released_24h", "released_7d", "lead_hours_median", "idle_minutes",
                                                   "closed_by_kind_24h", "closed_no_release_24h", "strategist",
@@ -382,6 +383,22 @@ def build_snapshot(lean, cfg, state, data: dict | None, history: list[dict], now
         "poll_seconds": REFRESH_SECONDS,
     }
     return snap
+
+
+def rnd_block(lean, cfg, state, a, agents: list) -> dict:
+    """The R&D lab ([rnd]) as a lane of its own beside the line: its studies, the running study's agent and the cards
+    it proposed. Not a station: never in counts, WIP, the CFD, throughput or pace. {"enabled": False} without it (or on
+    a lean without [rnd]); a failure becomes {"enabled": True, "error": ...}."""
+    view = getattr(lean, "rnd_view", None)
+    if view is None:
+        return {"enabled": False}
+    try:
+        out = view(cfg, state, a.metrics)
+    except Exception as error:  # noqa: BLE001 - a display never stops the panel
+        return {"enabled": True, "error": f"{type(error).__name__}: {error}", "studies": [], "agents": []}
+    if out.get("enabled"):
+        out["agents"] = [x for x in agents if x.get("role") == "rnd"]
+    return out
 
 
 def resources_block(lean, cfg, state, now_: datetime) -> list:
@@ -510,7 +527,8 @@ def andon_state(lean, cfg, state, a, agents: list, tech: dict | None, error: str
         cause = _andon_cause(a.violations, "АНДОН темпа:")
         return {"level": "stop", "text": "Темп ниже цели: " + (cause or f"за час выпущено {m.get(M_RELEASED_1H, 0)}"),
                 "minutes": None, "causes": [cause]}
-    live = [x for x in agents if x["kind"] == "run" and x["level"] not in {"dead"}]
+    # The R&D lab runs beside the line: its study never makes the line look like it is moving.
+    live = [x for x in agents if x["kind"] == "run" and x["level"] not in {"dead"} and x.get("role") != "rnd"]
     waiting = [x for x in agents if x["kind"] == "watch" and x["level"] == "waiting"]
     queue_n = len(a.queue)
     human_causes = [human_cause(v) for v in a.violations if not v.startswith("АНДОН")][:6]
@@ -674,7 +692,7 @@ def swim_block(lean, cfg, state, health: list, history: list[dict], now_: dateti
         if began is None or (ended or now_) < start:
             continue
         if role not in lanes:
-            lanes[role] = {"id": role, "label": role, "bars": []}
+            lanes[role] = {"id": role, "label": ROLE_LABEL.get(role, role), "bars": []}
         if running:
             outcome, words = "run", "работает"
         else:

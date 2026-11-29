@@ -430,3 +430,57 @@ def test_gate_andon_stops_the_dashboard_with_the_lean_line(dash, lean, project):
     a.metrics = {"andon_gate": False, "gate_andons": []}
     a.violations = []
     assert dash.andon_state(lean, project, None, a, [], {"level": "green", "age_minutes": 1}, "", lean.now())["level"] != "stop"
+
+
+def test_rnd_lab_is_a_lane_of_its_own_not_counted_in_the_flow(dash, lean, project):
+    now_ = lean.now()
+    board = fixture_board(now_)
+    plain = dash.build_snapshot(lean, project, fixture_state(lean, project, now_), board, [], now_)
+    assert plain["rnd"] == {"enabled": False}
+    # The same line with the lab on and a study running.
+    (project.root / "docs").mkdir(exist_ok=True)
+    (project.root / "docs" / "rnd.md").write_text("## Миссия\nноль вопросов\n## Метрика\nвопросов на смету\n## Исследования\n"
+                                                 "1. **Инвентаризация вопросов.** каталог\n2. **Шкафы с запасом.** 565 -> 800\n",
+                                                 encoding="utf-8")
+    project.rnd = lean.load_rnd({"enabled": True, "charter": "docs/rnd.md"})
+    state = lean.State(project.state_dir)
+    key = lean.rnd_key("Инвентаризация вопросов")
+    run_dir = project.state_dir / "runs" / "rnd-x"
+    run_dir.mkdir(parents=True)
+    (run_dir / "stdout.log").write_text("", encoding="utf-8")
+    state.data["runs"]["rnd-x"] = {"role": "rnd", "task_id": "", "status": "running", "dir": str(run_dir), "pid": os.getpid(),
+                                   "expect": "", "started_at": iso(now_ - timedelta(minutes=5)), "study": key,
+                                   "study_title": "Инвентаризация вопросов", "account": "acct"}
+    state.data["rnd"] = {"studies": {key: {"title": "Инвентаризация вопросов", "n": 1, "status": "running",
+                                           "run": "rnd-x", "report": "reports/rnd/2026-11-29_study-1.md"}}, "cards_total": 2}
+    snap = dash.build_snapshot(lean, project, state, board, [], now_)
+    json.dumps(snap, ensure_ascii=False)
+    r = snap["rnd"]
+    assert r["enabled"] and r["cards_total"] == 2 and [s["status"] for s in r["studies"]] == ["running", "pending"]
+    assert r["line"].startswith("R&D: исследование 1 — Инвентаризация вопросов (идёт), карточек предложено 2"), r["line"]
+    assert [a["role"] for a in r["agents"]] == ["rnd"] and r["agents"][0]["station"] == "rnd" and r["agents"][0]["label"] == "R&D"
+    # Not a station, not WIP: stations, counts and flow metrics are those of the line without the lab.
+    assert [s["id"] for s in snap["stations"]] == [s["id"] for s in plain["stations"]]
+    assert snap["counts"] == plain["counts"] and snap["metrics"]["in_progress"] == plain["metrics"]["in_progress"]
+    assert "rnd" not in dash.sample_of(snap)["counts"]
+    lane = next(x for x in snap["swimlanes"]["lanes"] if x["id"] == "rnd")
+    assert lane["label"] == "R&D" and lane["bars"][0]["outcome"] == "run"
+    page = (Path(dash.__file__).parent / "lean_dash.html").read_text(encoding="utf-8")
+    assert 'id="rnd-panel"' in page and "renderRnd()" in page
+
+
+def test_a_lone_rnd_study_does_not_make_an_idle_line_look_moving(dash, lean, project):
+    now_ = lean.now()
+    project.rnd = lean.load_rnd({"enabled": True, "charter": "docs/rnd.md"})
+    idle = {"tasks": [], "entries": []}
+    state = lean.State(project.state_dir)
+    state.data["last_tick"] = {"at": iso(now_ - timedelta(seconds=20)), "actions": [], "violations": []}
+    before = dash.build_snapshot(lean, project, state, idle, [], now_)
+    run_dir = project.state_dir / "runs" / "rnd-y"
+    run_dir.mkdir(parents=True)
+    (run_dir / "stdout.log").write_text("", encoding="utf-8")
+    state.data["runs"]["rnd-y"] = {"role": "rnd", "task_id": "", "status": "running", "dir": str(run_dir), "pid": os.getpid(),
+                                   "expect": "", "started_at": iso(now_ - timedelta(minutes=2)), "study": "s1", "account": "a"}
+    after = dash.build_snapshot(lean, project, state, idle, [], now_)
+    assert after["andon"]["level"] == before["andon"]["level"] and after["andon"]["text"] == before["andon"]["text"]
+    assert after["flow"]["state"] == before["flow"]["state"] and "R&D" not in after["andon"]["text"]

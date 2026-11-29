@@ -195,6 +195,22 @@ svg[data-flow="stop"] .rail { stroke: rgba(139,147,184,0.45); }
 .rs li { font-size: 12px; color: var(--muted); padding: 3px 0; border-top: 1px solid rgba(139,147,184,0.1); overflow-wrap: anywhere; }
 .rs li b { color: var(--text); font-weight: 500; }
 
+/* R&D lab ([rnd]): a lane of its own beside the line — not a station, not in WIP or the flow */
+.rnd-line { color: var(--text); font-size: 14px; margin: 0 0 8px; overflow-wrap: anywhere; }
+.rnd-line.bad { color: #FF8197; }
+.rnd { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px 14px; }
+.rd { border-radius: 10px; background: rgba(11,16,38,0.4); border: 1px dashed var(--panel-line); padding: 9px 12px; min-width: 0; }
+.rd[data-status="running"] { border: 1px solid rgba(92,225,255,0.5); }
+.rd[data-status="done"] { border-style: solid; }
+.rd[data-status="failed"] { border: 1px solid rgba(255,77,106,0.55); }
+.rd .head { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; }
+.rd .nm { font-weight: 500; font-size: 14px; overflow-wrap: anywhere; }
+.rd .sw { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.rd[data-status="running"] .sw { color: var(--flow); }
+.rd[data-status="done"] .sw { color: var(--run); }
+.rd[data-status="failed"] .sw { color: var(--stop); }
+.rd .st { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; margin-top: 4px; }
+
 /* Tooltip */
 .tip { position: fixed; z-index: 10; max-width: 360px; pointer-events: none; opacity: 0; transform: translateY(4px);
   transition: opacity .12s, transform .12s; padding: 12px 14px; border-radius: 12px; font-size: 13px;
@@ -214,6 +230,7 @@ svg[data-flow="stop"] .rail { stroke: rgba(139,147,184,0.45); }
   header.top h1 { font-size: 18px; }
   .people { grid-template-columns: 1fr; }
   .res { grid-template-columns: 1fr; }
+  .rnd { grid-template-columns: 1fr; }
 }
 @media (prefers-reduced-motion: reduce) {
   .ecg, .flowline, .andon[data-level="stop"] .lamp { animation: none !important; }
@@ -271,6 +288,12 @@ svg[data-flow="stop"] .rail { stroke: rgba(139,147,184,0.45); }
   <section class="panel" style="margin-top:16px">
     <h2>Люди<span class="hint" id="people-hint"></span></h2>
     <div class="people" id="people"></div>
+  </section>
+
+  <section class="panel" style="margin-top:16px" id="rnd-panel" hidden aria-label="R&D-лаборатория — параллельно линии, вне потока">
+    <h2>R&amp;D-лаборатория<span class="hint" id="rnd-hint"></span></h2>
+    <div class="rnd-line" id="rnd-line"></div>
+    <div class="rnd" id="rnd"></div>
   </section>
 
   <section class="panel" style="margin-top:16px" id="res-panel" hidden>
@@ -1177,6 +1200,31 @@ function renderResources() {
   }
 }
 
+const RND_WORD = { pending: "в очереди", running: "идёт", done: "готово", failed: "не удалось" };
+function renderRnd() {
+  const r = snap.rnd || {};
+  const panel = document.getElementById("rnd-panel");
+  panel.hidden = !r.enabled;
+  const box = document.getElementById("rnd"); box.replaceChildren();
+  if (!r.enabled) return;
+  document.getElementById("rnd-hint").textContent = `вне потока линии · карточек предложено ${r.cards_total || 0}`;
+  const line = document.getElementById("rnd-line");
+  line.textContent = r.error ? `Устав не читается: ${r.error}` : (r.line || r.gate || "");
+  line.classList.toggle("bad", !!r.error);
+  const live = (r.agents || [])[0];
+  for (const st of (r.studies || [])) {
+    const card = h("div", "rd", null, box);
+    card.dataset.status = st.status || "pending";
+    const head = h("div", "head", null, card);
+    h("span", "nm", `${st.n ? st.n + ". " : "доп. "}${st.title}`, head);
+    h("span", "sw", RND_WORD[st.status] || st.status || "", head);
+    if (st.report) h("div", "st", `отчёт ${st.report}`, card);
+    if ((st.cards || []).length) h("div", "st", `карточки: ${st.cards.join(", ")}`, card);
+    if (st.status === "running" && live) h("div", "st", `${live.indicator || ""} ${clipText(live.message || "", 140)}`.trim(), card);
+  }
+  if (!(r.studies || []).length) h("div", "empty", "В уставе нет исследований", box);
+}
+
 /* ───────────── loop ───────────── */
 function render() {
   renderAndon();
@@ -1185,6 +1233,7 @@ function render() {
   renderCfd();
   renderSwim();
   renderPeople();
+  renderRnd();
   renderResources();
 }
 function setConn(text) {

@@ -96,6 +96,20 @@ if "· стратег ·" in first:
             answer["releases"].append({"id": cid, "candidate": cand, **plan.get("releases", {}).get(cid, {"verdict": "ok", "why": "по стратегии"})})
     print("Готово.\n```json\n" + json.dumps(answer, ensure_ascii=False) + "\n```")
     sys.exit(0)
+if "· R&D ·" in first:
+    # scenario["rnd"] = {"silent": bool, "cards": [...], "next_study": "..."}: writes the report lean dictated
+    plan = scenario.get("rnd", {})
+    report = re.search(r"^1\. Файл отчёта: (\S+)$", brief, re.M).group(1)
+    with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"first": first, "tid": "rnd", "report": report, "home": os.environ.get("CODEX_HOME", "")}) + "\n")
+    if plan.get("silent"):
+        sys.exit(0)
+    path = os.path.join(os.environ["LEAN_PROJECT_ROOT"], report)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    answer = {"next_study": plan.get("next_study", ""), "cards": plan.get("cards", [])}
+    open(path, "w", encoding="utf-8").write("# Отчёт\nВопросов 12 из 40 смет.\n\n```json\n" + json.dumps(answer, ensure_ascii=False) + "\n```\n")
+    print("Отчёт записан.")
+    sys.exit(0)
 tid = re.search(r'карточка (\S+)', first).group(1)
 with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as fh:
     fh.write(json.dumps({"first": first, "tid": tid, "home": os.environ.get("CODEX_HOME", "")}) + "\n")
@@ -7708,3 +7722,423 @@ def test_feed_guard_merge_base_failure_is_unchecked_not_a_drop(tmp_path):
     assert res["checked"] is False and "merge-base" in res["why"] and not res["final"] and not res.get("entries"), res
     res = mod.feed_guard(cfg, state, released, _ready(c["dropped"]), c["dropped"], c["base"], "probe")
     assert res["missing"], res  # checked again once git answers
+
+
+# ───────────── R&D lab: parallel to the line, its own budget, proposals through the strategist ─────────────
+
+RND_CHARTER = ("# R&D — ноль вопросов\n\n## Миссия лаборатории\nСвести вопросы сметчику к нулю.\n\n## Метрика\nВопросов на смету.\n\n"
+               "## Исследования (очередь)\n1. **Инвентаризация вопросов.** Все места, где продукт спрашивает\n"
+               "   сметчика, сведённые в каталог.\n2. **Правила по умолчанию** для шкафов: 565 мм -> 800.\n\n## Как работает\n- отчёты\n")
+RND_ON = 'enabled = true\ncharter = "docs/rnd.md"'
+
+
+RND_TWO = '[executors]\naccounts = ["/tmp/acct-a", "/tmp/acct-b"]'
+
+
+def _rnd(tmp_path, rnd=RND_ON, limits="", extra="", charter=RND_CHARTER):
+    """An offline project with the lab on; two executor accounts unless ``extra`` sets [executors] (the lab never
+    spends the last usable account)."""
+    if "[executors]" not in extra:
+        extra = f"{RND_TWO}\n{extra}"
+    mod, cfg, state = _offline(tmp_path, limits, extra_toml=f"[rnd]\n{rnd}\n{extra}")
+    if charter is not None:
+        (cfg.root / "docs").mkdir(exist_ok=True)
+        (cfg.root / "docs" / "rnd.md").write_text(charter, encoding="utf-8")
+    return mod, cfg, state
+
+
+@pytest.mark.parametrize("toml,needle", [
+    ('[rnd]\nenabled = true', "rnd.enabled = true требует rnd.charter"),
+    ('[rnd]\nenabled = "yes"\ncharter = "c.md"', "rnd.enabled"),
+    ('[rnd]\ncharter = "/etc/c.md"', "rnd.charter"),
+    ('[rnd]\nout_dir = "../out"', "rnd.out_dir"),
+    ('[rnd]\nnotebooks_dir = ""', "rnd.notebooks_dir"),
+    ('[rnd]\nstudy_cooldown_minutes = 0', "rnd.study_cooldown_minutes"),
+    ('[rnd]\nstudy_per_day = 0', "rnd.study_per_day"),
+    ('[rnd]\nmax_minutes = 0', "rnd.max_minutes"),
+    ('[rnd]\nmax_cards = 11', "rnd.max_cards"),
+    ('[rnd]\ntag = " "', "rnd.tag"),
+    ('[rnd]\nstudies = []', "[rnd]: неизвестные ключи"),
+])
+def test_rnd_config_validation(tmp_path, toml, needle):
+    with pytest.raises(Exception) as info:
+        _offline(tmp_path, extra_toml=toml)
+    assert type(info.value).__name__ == "LeanError" and needle in str(info.value) and info.value.code == 2, info.value
+
+
+def test_rnd_config_defaults_and_derived_daily_cap(tmp_path):
+    mod, cfg, _ = _offline(tmp_path)
+    assert cfg.rnd == {"enabled": False, "charter": "", "out_dir": "reports/rnd", "notebooks_dir": "notebooks/rnd",
+                       "study_cooldown_minutes": 60, "study_per_day": 24, "max_minutes": 120, "max_cards": 3, "tag": "rnd"}
+    mod, cfg, _ = _rnd(tmp_path / "b", RND_ON + "\nstudy_cooldown_minutes = 30\nmax_cards = 0\nout_dir = \"reports/lab/\"")
+    assert cfg.rnd["study_per_day"] == 48 and cfg.rnd["max_cards"] == 0 and cfg.rnd["out_dir"] == "reports/lab"
+
+
+def test_rnd_disabled_changes_nothing(tmp_path):
+    def run(sub, toml):
+        mod, cfg, state = _offline(tmp_path / sub, "idle_minutes = 60", extra_toml=toml, extra_board='enforce = true')
+        (cfg.root / "docs").mkdir(exist_ok=True)
+        (cfg.root / "docs" / "rnd.md").write_text(RND_CHARTER, encoding="utf-8")
+        data = {"tasks": [_open_card("c1"), {"id": "h1", "version": 1, "status": "hold", "title": "Ждёт", "blocker": "x",
+                                             "blocker_owner": "Инженер", "due": _at(mod, 48)}], "entries": []}
+        a = mod.assess(data, cfg, state)
+        _, notes = _notes(mod, cfg, state, a)
+        a.metrics.pop("rnd", None), a.metrics.pop("rnd_line", None)
+        return [(x["type"], x.get("task_id")) for x in a.actions], a.violations, mod.standing_lines(cfg, a), notes["lean-status"]["body"]
+    base = run("none", "")
+    assert base == run("off", '[rnd]\nenabled = false\ncharter = "docs/rnd.md"')
+    assert ("dispatch", "c1") in base[0] and not any("R&D" in x for x in base[1] + base[2]) and "R&D" not in base[3]
+
+
+def test_rnd_charter_studies_and_doctor_warnings(tmp_path, capsys):
+    mod, cfg, state = _rnd(tmp_path)
+    ch = mod.rnd_charter(cfg)
+    assert not ch["error"] and ch["missing"] == []
+    assert [(s["n"], s["title"]) for s in ch["studies"]] == [(1, "Инвентаризация вопросов"), (2, "Правила по умолчанию")]
+    assert "сведённые в каталог" in ch["studies"][0]["text"]  # a wrapped item stays one study
+    assert ch["studies"][0]["key"] == mod.rnd_key("Инвентаризация  вопросов")  # identity = the title, not the number
+    mod.doctor(cfg)
+    report = json.loads(capsys.readouterr().out)
+    assert report["rnd"]["studies"] == 2 and not any(w.startswith("rnd.charter") for w in report["warnings"]), report["warnings"]
+    (cfg.root / "docs" / "rnd.md").write_text("## Миссия\nx\n## Как работает\n- y\n", encoding="utf-8")
+    assert mod.doctor(cfg) in (0, 1)  # a warning, never a failure of its own
+    report = json.loads(capsys.readouterr().out)
+    assert report["rnd"]["missing_sections"] == ["Метрика", "Исследования"]
+    assert any("нет разделов «Метрика», «Исследования»" in w for w in report["warnings"]), report["warnings"]
+    assert any("нет нумерованного списка исследований" in w for w in report["warnings"]), report["warnings"]
+    (cfg.root / "docs" / "rnd.md").unlink()
+    mod.doctor(cfg)
+    report = json.loads(capsys.readouterr().out)
+    assert any(w.startswith("rnd.charter: docs/rnd.md не читается") and "не запускаются" in w for w in report["warnings"])
+    a = mod.assess({"tasks": [], "entries": []}, cfg, state)
+    assert not _types(a, "rnd") and a.metrics["rnd"].startswith("устав не читается"), a.metrics["rnd"]
+
+
+def test_rnd_enabled_picks_the_first_study_on_its_own_budget(tmp_path):
+    mod, cfg, state = _rnd(tmp_path)
+    a = mod.assess({"tasks": [], "entries": []}, cfg, state)
+    act = _types(a, "rnd")
+    assert len(act) == 1 and act[0]["study"]["n"] == 1 and act[0]["study"]["title"] == "Инвентаризация вопросов", a.actions
+    assert a.metrics["rnd"] == "запуск" and a.metrics["idle_minutes"] is not None
+    line = next(x for x in mod.standing_lines(cfg, a) if x.startswith("R&D:"))
+    assert line.startswith("R&D: исследований ещё не было, карточек предложено 0 · далее 1 — Инвентаризация вопросов"), line
+    # One run at a time, then its own cooldown; a running study never counts as flow (the idle andon still runs).
+    state.data["runs"]["rnd-x"] = {"role": "rnd", "task_id": "", "status": "running", "pid": 1, "dir": str(tmp_path),
+                                   "started_at": mod.iso(), "study": act[0]["study"]["key"], "account": "acct"}
+    a = mod.assess({"tasks": [], "entries": []}, cfg, state)
+    assert not _types(a, "rnd") and a.metrics["rnd"] == "уже работает" and a.metrics["idle_minutes"] is not None
+    state.data["runs"]["rnd-x"]["status"] = "exited"
+    a = mod.assess({"tasks": [], "entries": []}, cfg, state)
+    assert not _types(a, "rnd") and a.metrics["rnd"].startswith("пауза после запуска"), a.metrics["rnd"]
+    assert mod.slot_class(run="rnd-s08da424794-20261129-101500-3") == "rnd" and mod.slot_class(role="rnd") == "rnd"
+    # The lab's own time budget, not limits.max_minutes.
+    state.data["runs"]["rnd-x"].update(status="running", started_at=mod.iso(mod.now() - mod.timedelta(minutes=125)))
+    a = mod.assess({"tasks": [], "entries": []}, cfg, state)
+    kill = [x for x in _types(a, "kill") if x["run_id"] == "rnd-x"]
+    assert kill and "rnd.max_minutes 120" in kill[0]["why"], a.actions
+
+
+def test_rnd_yields_when_the_conveyor_needs_the_accounts(tmp_path):
+    mod, cfg, state = _rnd(tmp_path)  # two accounts
+    a, b = "/tmp/acct-a", "/tmp/acct-b"
+    state.data["runs"]["planner-x"] = {"role": "planner", "task_id": "", "status": "running", "pid": 1, "account": a,
+                                       "dir": str(tmp_path), "started_at": mod.iso()}  # holds one account, not the WIP
+    a_ = mod.assess({"tasks": [_open_card("c1")], "entries": []}, cfg, state)
+    assert [x["task_id"] for x in _types(a_, "dispatch")] == ["c1"]
+    assert not _types(a_, "rnd") and a_.metrics["rnd"].startswith("уступает конвейеру: свободных аккаунтов 1, конвейеру в этом такте нужно 1"), a_.metrics["rnd"]
+    state.data["runs"]["executor-c1"] = {"role": "executor", "task_id": "c1", "status": "running", "pid": 1, "account": b,
+                                         "dir": str(tmp_path), "started_at": mod.iso()}
+    busy = {"id": "c1", "version": 2, "status": "in_progress", "title": "К", "criterion": "к", "lead": "lean"}
+    a_ = mod.assess({"tasks": [busy], "entries": []}, cfg, state)
+    assert not _types(a_, "rnd") and a_.metrics["rnd"] == "уступает конвейеру: свободных аккаунтов 0, все заняты линией"
+    state.data["runs"].clear()
+    # Regression (review): one usable account — idle line or not, the lab never spends the quota the line works on
+    # (a study that runs it dry cools it down and stops dispatch, probes and releases).
+    state.data["accounts"][a] = {"cooldown_until": mod.iso(mod.now() + mod.timedelta(hours=1))}
+    a_ = mod.assess({"tasks": [], "entries": []}, cfg, state)
+    assert not _types(a_, "rnd") and a_.metrics["rnd"].startswith("уступает конвейеру: рабочий аккаунт 1"), a_.metrics["rnd"]
+    one, cfg1, state1 = _rnd(tmp_path / "one", extra="[executors]\nkind = \"codex\"")  # CODEX_HOME only
+    a_ = one.assess({"tasks": [], "entries": []}, cfg1, state1)
+    assert not _types(a_, "rnd") and a_.metrics["rnd"].startswith("уступает конвейеру: рабочий аккаунт 1"), a_.metrics["rnd"]
+    state.data["accounts"][b] = {"cooldown_until": mod.iso(mod.now() + mod.timedelta(hours=1))}
+    a_ = mod.assess({"tasks": [], "entries": []}, cfg, state)
+    assert not _types(a_, "rnd") and a_.metrics["rnd"] == "аккаунты на паузе"
+    # Two accounts: the conveyor takes one this tick, the lab the other — and never one a conveyor run holds.
+    mod2, cfg2, state2 = _rnd(tmp_path / "two")
+    a = mod2.assess({"tasks": [_open_card("c1")], "entries": []}, cfg2, state2)
+    assert _types(a, "dispatch") and _types(a, "rnd"), a.actions
+    state2.data["runs"]["executor-c1"] = {"role": "executor", "task_id": "c1", "status": "running", "account": "/tmp/acct-a"}
+    assert mod2.pick_account(cfg2, state2, "rnd") == "/tmp/acct-b" and mod2.pick_account(cfg2, state2, "rnd") == "/tmp/acct-b"
+
+
+def test_rnd_cards_are_not_exempt_and_wait_for_the_owners_veto(tmp_path):
+    mod, cfg, state = _rnd(tmp_path, extra=f'[strategy]\n{STRATEGY_ON}\nexempt_sources = ["lean-rnd"]', charter=RND_CHARTER)
+    (cfg.root / "docs" / "strategy.md").write_text(STRATEGY_DOC, encoding="utf-8")
+    card = _open_card("r1", proposed_by="lean-rnd", proposed_at=mod.iso(), tags=["rnd"])
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    assert mod.strategy_input_state(cfg, card) == "need"
+    assert [p["task_id"] for p in a.proposed] == ["r1"] and not _types(a, "dispatch")
+    assert _types(a, "strategize")[0]["task_ids"] == ["r1"]
+
+
+def _rnd_harness(tmp_path, extra=""):
+    h = Harness(tmp_path)
+    h.edit_toml("[probes]", f"[rnd]\n{RND_ON}\n{extra}\n[strategy]\n{STRATEGY_ON}\n[probes]")
+    (h.root / "docs").mkdir(exist_ok=True)
+    (h.root / "docs" / "rnd.md").write_text(RND_CHARTER, encoding="utf-8")
+    (h.root / "docs" / "strategy.md").write_text(STRATEGY_DOC, encoding="utf-8")
+    return h
+
+
+def test_rnd_study_writes_state_and_creates_cards_through_the_input_gate(tmp_path):
+    h = _rnd_harness(tmp_path)
+    try:
+        h.post("task", "old", {"title": "Шкаф с запасом 800", "status": "done", "criterion": "к"}, 0)
+        h.post("task", "taken", {"title": "Другое", "status": "done", "criterion": "к"}, 0)
+        h.set_scenario(rnd={"next_study": "Частота вопросов по шкафам", "cards": [
+            {"id": "rnd-cabinet", "title": "Шкаф подбирается с запасом без вопроса", "criterion": "565 мм -> 800 сразу, правка сметчика сохраняется; 0 вопросов на 10 схемах", "priority": "P1", "why": "12 из 40 смет"},
+            {"id": "dup-title", "title": "шкаф с запасом 800", "criterion": "к"},
+            {"id": "taken", "title": "Совсем новое", "criterion": "к"},
+            {"id": "no-crit", "title": "Без критерия"},
+            {"id": "rnd-rating", "title": "Номинал по расчёту КЗ без вопроса", "criterion": "номинал из ведомости, 0 вопросов", "priority": "P2"},
+            {"id": "rnd-third", "title": "Резерв по умолчанию", "criterion": "резерв 20 %, 0 вопросов"},
+            {"id": "rnd-fourth", "title": "Сверх лимита", "criterion": "к"}]})
+        out = h.tick()
+        assert any(x.startswith("сделано · rnd: R&D: исследование 1 — Инвентаризация вопросов") for x in out["actions"]), out
+        run = _run_of(h, "rnd")[0]
+        assert run["task_id"] == "" and run["report"].startswith("reports/rnd/") and run["report"].endswith("_study-1.md")  # Cyrillic title -> study-<n>
+        brief = (Path(run["dir"]) / "brief.md").read_text(encoding="utf-8")
+        assert brief.startswith("# Задание конвейера · R&D · исследование 1 — Инвентаризация вопросов")
+        assert "Не меняй код продукта" in brief and "Доску не пиши" in brief and "notebooks/rnd/" in brief
+        rec = h.state()["rnd"]["studies"][run["study"]]
+        assert rec["status"] == "running" and rec["report"] == run["report"]
+        assert h.state()["runs"][next(iter(h.state()["runs"]))]["role"] == "rnd"  # nothing else took a slot
+        h.wait_workers()
+        out = h.tick()
+        run = _run_of(h, "rnd")[0]
+        assert run["effect"].startswith(f"исследование «Инвентаризация вопросов»: отчёт {run['report']} · предложено 3 карточек: "
+                                        "rnd-cabinet, rnd-rating, rnd-third"), run["effect"]
+        assert "dup-title: такая карточка уже есть" in run["effect"] and "taken: такая карточка уже есть" in run["effect"]
+        assert "следующее: «Частота вопросов по шкафам»" in run["effect"]
+        card = h.task("rnd-cabinet")
+        assert card["status"] == "open" and card["tags"] == ["rnd"] and card["proposed_by"] == "lean-rnd"
+        assert card["work_kind"] == "change" and card["criterion"].startswith("565 мм -> 800") and card["priority"] == "P1"
+        assert card["rnd_report"] == run["report"] and card["evidence"] == [run["report"]] and card["rnd_why"] == "12 из 40 смет"
+        for missing in ("dup-title", "no-crit", "rnd-fourth"):
+            with pytest.raises(urllib.error.HTTPError):
+                h.task(missing)
+        st = h.state()["rnd"]
+        assert st["cards_total"] == 3 and st["studies"][run["study"]]["status"] == "done"
+        follow = [v for v in st["studies"].values() if v.get("source") == "follow-up"]
+        assert len(follow) == 1 and follow[0]["status"] == "pending" and follow[0]["requested_by"] == run["study"]
+        # The new cards go through the strategist's input gate (not exempt) and the owner's veto window.
+        assert any(x.startswith("сделано · strategize") and "rnd-cabinet" in x for x in out["actions"]), (out["actions"], out["violations"], out["metrics"].get("strategist"))
+        assert not any(x.startswith("сделано · dispatch rnd-") for x in out["actions"]), out["actions"]
+        status_md = (h.root / "outputs" / "lean" / "status.md").read_text(encoding="utf-8")
+        assert f"R&D: исследование 1 — Инвентаризация вопросов (готово, отчёт {run['report']}), карточек предложено 3" in status_md
+        assert "далее доп. — Частота вопросов по шкафам: пауза после запуска" in status_md
+        rows = json.loads(h.line("agents", "--json").stdout)
+        assert any(r["kind"] == "finished" and r["role"] == "rnd" and r["status_text"].startswith("исследование") for r in rows), rows
+    finally:
+        h.close()
+
+
+def test_rnd_without_report_retries_then_fails_and_never_runs_twice(tmp_path):
+    h = _rnd_harness(tmp_path, "study_cooldown_minutes = 0.0001")
+    try:
+        h.set_scenario(rnd={"silent": True})
+        out = h.tick()
+        assert sum(x.startswith("сделано · rnd") for x in out["actions"]) == 1
+        out = h.tick()  # the study still runs (or was just reaped): never a second one in parallel
+        assert sum(1 for r in h.state()["runs"].values() if r["role"] == "rnd" and r["status"] == "running") <= 1
+        h.wait_workers()
+        for _ in range(4):
+            h.tick()
+            h.wait_workers()
+        st = h.state()["rnd"]["studies"]
+        first = next(v for v in st.values() if v.get("n") == 1)
+        assert first["status"] == "failed" and first["tries"] == 2, st
+        assert any(v.get("n") == 2 for v in st.values())  # the queue moved on to study 2
+        runs = [r for r in h.state()["runs"].values() if r["role"] == "rnd"]
+        assert any("отчёт не записан" in (r.get("effect") or "") for r in runs)
+    finally:
+        h.close()
+
+
+def _rnd_finished(mod, cfg, state, tmp_path, study, report_text=None, log="", quota=False, depth=None):
+    """A finished rnd run record for rnd_effect (report written after the start unless report_text is None)."""
+    run_dir = tmp_path / ("run-" + study["key"])
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "stdout.log").write_text(log, encoding="utf-8")
+    rel = mod.rnd_report_rel(cfg, study)
+    rec = mod.rnd_state(state)["studies"].setdefault(study["key"], {})
+    rec.update({"title": study["title"], "n": study.get("n"), "source": study.get("source", "charter"), "status": "running",
+                "report": rel, "tries": rec.get("tries", 0)})
+    if depth is not None:
+        rec["depth"] = depth
+    if report_text is not None:
+        (cfg.root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (cfg.root / rel).write_text(report_text, encoding="utf-8")
+    r = {"role": "rnd", "task_id": "", "status": "exited", "dir": str(run_dir), "study": study["key"], "report": rel,
+         "started_at": mod.iso(mod.now() - mod.timedelta(minutes=5)), **({"quota": True} if quota else {})}
+    return r, rec
+
+
+def test_rnd_quota_exit_is_not_a_failed_try(tmp_path):
+    mod, cfg, state = _rnd(tmp_path)
+    study = mod.rnd_charter(cfg)["studies"][0]
+    r, rec = _rnd_finished(mod, cfg, state, tmp_path, study, quota=True)
+    for _ in range(3):
+        rec["status"] = "running"
+        effect = mod.rnd_effect(cfg, state, None, "rnd-q", r, {"tasks": []})
+    assert "лимит" in effect and rec["status"] == "pending" and rec["tries"] == 0, (effect, rec)
+    assert mod.rnd_next(cfg, state, mod.rnd_charter(cfg))["key"] == study["key"]
+
+
+def test_rnd_brief_example_is_never_a_card_or_a_study(tmp_path):
+    mod, cfg, state = _rnd(tmp_path)
+    study = mod.rnd_charter(cfg)["studies"][0]
+    brief = mod.brief_rnd(cfg, mod.rnd_charter(cfg), study, mod.rnd_report_rel(cfg, study), state, {"tasks": []})
+    r, rec = _rnd_finished(mod, cfg, state, tmp_path, study, report_text="# Отчёт без блока\n", log=brief)
+    effect = mod.rnd_effect(cfg, state, None, "rnd-b", r, {"tasks": []})
+    assert rec["status"] == "done" and rec["cards"] == [] and "бы 0 карточек" in effect and "нет названия или критерия" in effect, effect
+    assert not any(v.get("source") == "follow-up" for v in mod.rnd_state(state)["studies"].values())
+
+
+def test_rnd_follow_up_chain_is_bounded_and_the_charter_moves_on(tmp_path):
+    mod, cfg, state = _rnd(tmp_path)
+    study = mod.rnd_charter(cfg)["studies"][0]
+    block = lambda t: '# О\n```json\n' + json.dumps({"next_study": t, "cards": []}, ensure_ascii=False) + '\n```\n'  # noqa: E731
+    r, rec = _rnd_finished(mod, cfg, state, tmp_path, study, report_text=block("Продолжение 1"))
+    mod.rnd_effect(cfg, state, None, "rnd-1", r, {"tasks": []})
+    for i in range(1, 4):
+        nxt = mod.rnd_next(cfg, state, mod.rnd_charter(cfg))
+        if nxt["source"] != "follow-up":
+            break
+        r, rec = _rnd_finished(mod, cfg, state, tmp_path, nxt, report_text=block(f"Продолжение {i + 1}"))
+        effect = mod.rnd_effect(cfg, state, None, f"rnd-f{i}", r, {"tasks": []})
+    follow = [v for v in mod.rnd_state(state)["studies"].values() if v.get("source") == "follow-up"]
+    assert len(follow) == mod.RND_FOLLOWUP_DEPTH and "цепочка продолжений уже 2" in effect, (effect, follow)
+    assert mod.rnd_next(cfg, state, mod.rnd_charter(cfg))["n"] == 2  # back to the charter queue
+    assert mod.rnd_report_rel(cfg, {"key": "k", "n": 2, "title": "Правила для B"}).endswith("_study-2-pravila-dlya-b.md") is False
+    assert mod.rnd_report_rel(cfg, {"key": "k", "n": 3, "title": "Top kinds A"}).endswith("_study-3-top-kinds-a.md")
+    assert mod.rnd_report_rel(cfg, {"key": "k", "n": 2, "title": "Правила для B"}).endswith("_study-2.md")
+
+
+def test_rnd_slot_waiter_never_overtakes_the_conveyor_and_keeps_a_place_free(tmp_path, monkeypatch):
+    """Regression (review): an R&D waiter (class rnd) never ages past a conveyor waiter and never takes the last free
+    place — a probe or release arriving while a study holds its place is not kept waiting by the lab."""
+    mod = _load_module()
+    at = mod.now()
+    adm = lambda q, h, cap, res, mine: mod.slot_admitted(q, h, cap, res, mine, at)  # noqa: E731
+    old_rnd, probe = _q(1, "rnd", minutes_ago=600), _q(2, "probe", minutes_ago=1)
+    assert [x["ticket"] for x in mod.slot_order([old_rnd, probe, _q(3, "other")], at)] == [2, 3, 1]
+    assert mod.slot_rank(old_rnd, at) == mod.SLOT_CLASSES.index("rnd")  # no aging
+    assert adm([old_rnd, probe], [], 1, 0, 2) == (True, 0) and adm([old_rnd, probe], [], 1, 0, 1)[0] is False
+    assert adm([old_rnd], [], 1, 0, 1)[0] is False          # capacity 1: the only place stays the line's
+    assert adm([old_rnd], [], 2, 0, 1) == (True, 0)         # two free: the lab takes one, one stays free
+    assert adm([old_rnd], [{"slot": 0, "class": "other"}], 2, 0, 1)[0] is False
+    assert adm([old_rnd], [], 3, 1, 1) == (True, 0) and adm([old_rnd], [], 2, 1, 1)[0] is False
+    # slot itself refuses at once (code 125) where the lab could never get a place, instead of waiting out its study.
+    root, cfg_path, env = _res_project(tmp_path, "capacity = 1")
+    monkeypatch.setenv("XDG_STATE_HOME", env["XDG_STATE_HOME"])
+    monkeypatch.setenv("LEAN_RUN_ID", "rnd-s0123456789-20261129-101500-1")
+    cfg = mod.load_config(cfg_path)
+    with pytest.raises(mod.LeanError) as info:
+        mod.slot_run(cfg, "vm", ["true"])
+    assert info.value.code == mod.SLOT_ERROR_CODE and "лаборатория R&D не берёт последнее место" in str(info.value)
+
+
+def test_rnd_cards_the_worker_wrote_itself_are_held_for_the_owner(tmp_path):
+    """Regression (review): a card the R&D worker POSTed itself during the study (forged proposed_by / strategy_verdict)
+    skips neither the veto window nor the strategist: lean holds it for the owner as the lab's proposal."""
+    mod, cfg, state = _rnd(tmp_path, extra='[enforce]\nrnd = true')
+    study = mod.rnd_charter(cfg)["studies"][0]
+    block = '# О\n```json\n' + json.dumps({"next_study": "", "cards": []}) + '\n```\n'
+    r, rec = _rnd_finished(mod, cfg, state, tmp_path, study, report_text=block)
+    (Path(r["dir"]) / "before_ids.json").write_text(json.dumps({"old": 1}), encoding="utf-8")
+    state.data["runs"]["rnd-w"] = r
+    writes = []
+
+    class B:
+        def write(self, kind, key, fields, version=None, actor=None):
+            writes.append((key, fields, version))
+            return {"record": {"version": (version or 0) + 1}}
+    tasks = [{"id": "old", "version": 1, "status": "open", "title": "Было", "actor": "lean-rnd"},
+             {"id": "forged", "version": 1, "status": "open", "title": "Сам", "actor": "lean-rnd", "proposed_by": "владелец",
+              "strategy_verdict": "accept"},
+             {"id": "marked", "version": 3, "status": "open", "title": "Без автора", "tags": ["rnd"]},
+             {"id": "person", "version": 1, "status": "open", "title": "Человек", "actor": "Инженер"},
+             {"id": "anon", "version": 2, "status": "open", "title": "Аноним"}]
+    effect = mod.rnd_effect(cfg, state, B(), "rnd-w", r, {"tasks": tasks})
+    held = {k: f for k, f, _ in writes}
+    assert set(held) == {"forged", "marked"}, writes
+    assert held["forged"]["status"] == "hold" and held["forged"]["proposed_by"] == "lean-rnd" and held["forged"]["strategy_verdict"] == ""
+    assert "исследователь сам записал на доску forged, marked: отложено владельцу 2" in effect, effect
+    assert "в обход паузы владельца и стратега" in r["violation"]
+    assert state.data["planner_cards"]["anon"]["source"] == "rnd" and "person" not in state.data["planner_cards"]
+    assert "settle" not in rec
+
+
+def test_rnd_cards_survive_a_board_failure_and_are_retried(tmp_path):
+    """Regression (review): the study is done, but cards an unread board or a refused write left are created on later
+    ticks (rnd_settle), bounded by RND_SETTLE_TRIES, never duplicated."""
+    mod, cfg, state = _rnd(tmp_path, extra='[enforce]\nrnd = true')
+    study = mod.rnd_charter(cfg)["studies"][0]
+    cards = [{"id": "rnd-a", "title": "Шкаф с запасом", "criterion": "565 -> 800"},
+             {"id": "rnd-b", "title": "Номинал по КЗ", "criterion": "без вопроса"}]
+    block = '# О\n```json\n' + json.dumps({"next_study": "", "cards": cards}, ensure_ascii=False) + '\n```\n'
+    r, rec = _rnd_finished(mod, cfg, state, tmp_path, study, report_text=block)
+    (Path(r["dir"]) / "before_ids.json").write_text("{}", encoding="utf-8")
+    state.data["runs"]["rnd-f"] = r
+    board = {"fail": {"rnd-a", "rnd-b"}, "made": []}
+
+    class B:
+        def write(self, kind, key, fields, version=None, actor=None):
+            if key in board["fail"]:
+                raise mod.LeanError("Доска недоступна для записи: timeout")
+            board["made"].append(key)
+            return {}
+    effect = mod.rnd_effect(cfg, state, B(), "rnd-f", r, None)  # board not re-read: nothing lost
+    assert rec["status"] == "done" and rec["settle"]["items"] and "в следующем такте" in effect, effect
+    mod.rnd_settle(cfg, state, B(), {"tasks": []})  # both writes refused: kept
+    assert len(rec["settle"]["items"]) == 2 and board["made"] == []
+    board["fail"] = {"rnd-b"}
+    mod.rnd_settle(cfg, state, B(), {"tasks": []})
+    assert board["made"] == ["rnd-a"] and rec["cards"] == ["rnd-a"] and [x["id"] for x in rec["settle"]["items"]] == ["rnd-b"]
+    board["fail"] = set()
+    mod.rnd_settle(cfg, state, B(), {"tasks": [{"id": "rnd-a", "version": 1, "status": "open", "title": "Шкаф с запасом",
+                                                 "actor": "lean-rnd"}]})
+    assert board["made"] == ["rnd-a", "rnd-b"] and rec["cards"] == ["rnd-a", "rnd-b"] and "settle" not in rec
+    assert mod.rnd_state(state)["cards_total"] == 2 and "позже:" in r["effect"] and "rnd-b" in r["effect"]
+    # A write refused on every pass is given up after RND_SETTLE_TRIES, said so.
+    study2 = mod.rnd_charter(cfg)["studies"][1]
+    block2 = '# О\n```json\n' + json.dumps({"cards": [{"id": "rnd-c", "title": "Резерв", "criterion": "20 %"}]}, ensure_ascii=False) + '\n```\n'
+    r2, rec2 = _rnd_finished(mod, cfg, state, tmp_path, study2, report_text=block2)
+    (Path(r2["dir"]) / "before_ids.json").write_text("{}", encoding="utf-8")
+    state.data["runs"]["rnd-g"] = r2
+    board["fail"] = {"rnd-c"}
+    mod.rnd_effect(cfg, state, B(), "rnd-g", r2, {"tasks": []})
+    for _ in range(mod.RND_SETTLE_TRIES):
+        mod.rnd_settle(cfg, state, B(), {"tasks": []})
+    assert "settle" not in rec2 and "не созданы после" in r2["effect"] and "rnd-c" not in board["made"]
+
+
+def test_rnd_edited_study_title_keeps_its_record(tmp_path):
+    """Regression (review): fixing a typo in a finished study's title does not run it again; a really new study at
+    the same number (dissimilar title) is new; renumbering keeps the state by title."""
+    mod, cfg, state = _rnd(tmp_path)
+    first = mod.rnd_charter(cfg)["studies"][0]
+    mod.rnd_state(state)["studies"][first["key"]] = {"title": first["title"], "n": 1, "source": "charter", "status": "done",
+                                                     "report": "reports/rnd/x.md"}
+    path = cfg.root / "docs" / "rnd.md"
+    path.write_text(RND_CHARTER.replace("Инвентаризация вопросов", "Инвентаризация вопросов сметчику"), encoding="utf-8")
+    nxt = mod.rnd_next(cfg, state, mod.rnd_charter(cfg))
+    assert nxt["n"] == 2, nxt
+    view = mod.rnd_view(cfg, state)
+    assert view["studies"][0]["status"] == "done" and view["studies"][0]["report"] == "reports/rnd/x.md"
+    path.write_text(RND_CHARTER.replace("Инвентаризация вопросов", "Тарифы на кабель"), encoding="utf-8")
+    assert mod.rnd_next(cfg, state, mod.rnd_charter(cfg))["title"] == "Тарифы на кабель"
+    swapped = RND_CHARTER.replace("1. **Инвентаризация", "3. **Инвентаризация").replace("2. **Правила", "1. **Правила")
+    path.write_text(swapped, encoding="utf-8")
+    assert mod.rnd_next(cfg, state, mod.rnd_charter(cfg))["title"] == "Правила по умолчанию"

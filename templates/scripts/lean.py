@@ -42,6 +42,12 @@ class: release > probe > other, FIFO within a class, aging, optional ``reserve_r
 ``idle_stop_minutes`` (a failed stop is retried after ``retry_stop_minutes``; ``lean.py stop`` closes idle ones at
 once); an optional ``cleanup_cmd`` removes what dead runs left behind (``LEAN_LIVE_RUNS``; workers label their
 containers ``lean.project=$LEAN_PROJECT_ID`` + ``lean.run=$LEAN_RUN_ID``; a cleanup touches only its own project's).
+With ``[rnd] enabled`` (opt-in) an R&D lab runs parallel to the line: one-off ``rnd`` studies from the project's
+charter (``rnd.charter``: mission, metric, a numbered queue of studies) on their own budget (one at a time, own
+cooldown and daily cap, never an executor/probe/release slot, started last in a tick and only when the accounts the
+conveyor needs are not tight); reports go to ``rnd.out_dir``, prototypes to ``rnd.notebooks_dir``, and lean turns the
+report's JSON tail into up to ``rnd.max_cards`` proposal cards (proposed_by ``lean-rnd``) that pass the owner's veto
+window and the strategist like any card; state ``rnd.studies``.
 
 Contract
 --------
@@ -143,6 +149,7 @@ import signal
 import subprocess
 import time
 import threading
+from difflib import SequenceMatcher
 import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -276,6 +283,7 @@ class Config:
     decider: dict = field(default_factory=lambda: dict(DECIDER_DEFAULTS))
     strategy: dict = field(default_factory=lambda: {**STRATEGY_DEFAULTS, "exempt_sources": []})
     resources: list = field(default_factory=list)
+    rnd: dict = field(default_factory=lambda: {**RND_DEFAULTS, "study_per_day": per_day_for(RND_DEFAULTS["study_cooldown_minutes"])})
 
     def enforced(self, action: str) -> bool:
         if action in ("notes", "resources"):  # own notes and closing idle shared resources work in observe mode too
@@ -411,6 +419,7 @@ def load_config(path: Path) -> Config:
         planner=load_planner(raw.get("planner")), release=release,
         decider=load_decider(raw.get("decider")), strategy=load_strategy(raw.get("strategy")),
         resources=load_resources(raw.get("resources")),
+        rnd=load_rnd(raw.get("rnd")),
     )
     if cfg.release["mode"] != "owner" and not list(cfg.probes.get("required") or []):
         raise LeanError(f"release.mode = \"{cfg.release['mode']}\" при probes.required = []: выпуск стартует только после PASS всех "
@@ -669,6 +678,69 @@ def load_strategy(value: Any) -> dict:
     if not isinstance(names, list) or not all(isinstance(x, str) and x.strip() for x in names):
         raise LeanError(f"strategy.exempt_sources должен быть списком непустых строк (proposed_by или actor), сейчас {names!r}", 2)
     out["exempt_sources"] = [x.strip() for x in names]
+    return out
+
+
+RND_DEFAULTS = {"enabled": False, "charter": "", "out_dir": "reports/rnd", "notebooks_dir": "notebooks/rnd",
+                "study_cooldown_minutes": 60, "study_per_day": None, "max_minutes": 120, "max_cards": 3, "tag": "rnd"}
+RND_TRIES = 2                 # runs of one study without a report before it is marked failed (the owner restarts it)
+RND_FOLLOWUPS_MAX = 20        # follow-up studies kept in the queue (older requests beyond it are not added)
+RND_FOLLOWUP_DEPTH = 2        # follow-ups of follow-ups: a chain longer than this is refused (the charter queue moves on)
+RND_CHARTER_CHARS = 6000      # characters of the charter in an R&D brief
+RND_STUDY_CHARS = 1500        # characters of one study's text in an R&D brief
+RND_CARDS_LIMIT = 10          # upper bound of rnd.max_cards
+RND_SETTLE_TRIES = 5          # ticks lean retries a finished study's cards (board unread, a refused write) before it gives up
+RND_RENAME_RATIO = 0.6        # a charter study whose title was edited (same number, similar title) keeps its record
+# Workers whose role yields to the conveyor's accounts: everything the line itself runs (not the R&D lab).
+RND_CONVEYOR_SPAWNS = ("dispatch", "redispatch", "probe", "release", "plan", "decide", "strategize", "news")
+
+
+def load_rnd(value: Any) -> dict:
+    """[rnd]: {enabled, charter, out_dir, notebooks_dir, study_cooldown_minutes, study_per_day, max_minutes, max_cards,
+    tag}. The R&D lab runs parallel to the line on its own budget: it studies what the line already built against the
+    project's charter (``charter``, relative to the project root) and proposes cards. Refuses (code 2) a non-table,
+    unknown keys, a non-bool enabled, paths that are not project-relative strings (absolute or escaping the root),
+    enabled without a charter, empty out_dir / notebooks_dir, a cooldown or max_minutes that is not a positive number
+    (max_minutes up to 1440), study_per_day that is not an integer from 1, max_cards outside 0..10 and an empty tag. A
+    missing charter file or section is not an error here: doctor warns and the lab stops ("устав не читается")."""
+    if value is None:
+        return {**RND_DEFAULTS, "study_per_day": per_day_for(RND_DEFAULTS["study_cooldown_minutes"])}
+    if not isinstance(value, dict):
+        raise LeanError(f"[rnd] должен быть таблицей, сейчас {value!r}", 2)
+    unknown = set(value) - set(RND_DEFAULTS)
+    if unknown:
+        raise LeanError(f"[rnd]: неизвестные ключи {sorted(unknown)} (допустимы {', '.join(RND_DEFAULTS)})", 2)
+    out = {**RND_DEFAULTS, **value}
+    if not isinstance(out["enabled"], bool):
+        raise LeanError(f"rnd.enabled должен быть true или false, сейчас {out['enabled']!r}", 2)
+    for key in ("charter", "out_dir", "notebooks_dir"):
+        if not isinstance(out[key], str):
+            raise LeanError(f"rnd.{key} должен быть строкой (путь от корня проекта), сейчас {out[key]!r}", 2)
+        out[key] = out[key].strip().rstrip("/")
+        rel = Path(out[key])
+        if out[key] and (rel.is_absolute() or ".." in rel.parts):
+            raise LeanError(f"rnd.{key}: «{out[key]}» должен быть путём внутри проекта (относительным, без ..)", 2)
+    for key in ("out_dir", "notebooks_dir"):
+        if not out[key] or out[key] == ".":
+            raise LeanError(f"rnd.{key} должен быть папкой внутри проекта (например {RND_DEFAULTS[key]}), сейчас {out[key]!r}", 2)
+    if out["enabled"] and not out["charter"]:
+        raise LeanError("rnd.enabled = true требует rnd.charter — устав лаборатории с разделами «Миссия», «Метрика», "
+                        "«Исследования»", 2)
+    cool = out["study_cooldown_minutes"]
+    if isinstance(cool, bool) or not isinstance(cool, (int, float)) or not math.isfinite(cool) or not cool > 0:
+        raise LeanError(f"rnd.study_cooldown_minutes должен быть положительным числом, сейчас {cool!r}", 2)
+    if out["study_per_day"] is None and "study_per_day" not in value:
+        out["study_per_day"] = per_day_for(cool)  # like a gate role: the cap is never below what the cooldown allows
+    if type(out["study_per_day"]) is not int or out["study_per_day"] < 1:
+        raise LeanError(f"rnd.study_per_day должен быть целым числом от 1, сейчас {out['study_per_day']!r}", 2)
+    mm = out["max_minutes"]
+    if isinstance(mm, bool) or not isinstance(mm, (int, float)) or not math.isfinite(mm) or not 0 < mm <= 1440:
+        raise LeanError(f"rnd.max_minutes должен быть числом от 0 до 1440 (минут на исследование), сейчас {mm!r}", 2)
+    if type(out["max_cards"]) is not int or not 0 <= out["max_cards"] <= RND_CARDS_LIMIT:
+        raise LeanError(f"rnd.max_cards должен быть целым числом от 0 до {RND_CARDS_LIMIT}, сейчас {out['max_cards']!r}", 2)
+    if not isinstance(out["tag"], str) or not out["tag"].strip():
+        raise LeanError(f"rnd.tag должен быть непустой строкой, сейчас {out['tag']!r}", 2)
+    out["tag"] = out["tag"].strip()
     return out
 
 
@@ -1777,6 +1849,8 @@ def strategy_exempt(cfg: Config, t: dict, rec: dict | None = None) -> bool:
         rec.setdefault("strategy_source", str(t.get("actor") or "").strip())
         first = str(rec.get("strategy_source") or "")
     source = str(t.get("proposed_by") or "").strip() or first
+    if source.casefold() == rnd_actor(cfg).casefold():
+        return False  # the R&D lab's proposals always go through the strategist, whatever exempt_sources lists
     return bool(names) and source.casefold() in names
 
 
@@ -2137,8 +2211,10 @@ RESOURCE_STOP_TIMEOUT = 300        # seconds for stop_cmd
 RESOURCE_CLEANUP_TIMEOUT = 120     # seconds for cleanup_cmd (it runs inside the technologist's tick)
 # Queue priority of a slot waiter by the run's role class: release (incl. trains) > probe-* > executor and the rest;
 # FIFO by ticket within a class. A place that frees goes to the best waiter; a running holder is never interrupted.
-SLOT_CLASSES = ("release", "probe", "other")          # rank 0 = highest
-SLOT_CLASS_LABEL = {"release": "выпуск", "probe": "проба", "other": "прочее"}
+# The R&D lab ("rnd-…" runs) waits below everything and never ages: it takes a place only when no conveyor waiter is
+# ahead, and never the last free one (see slot_admitted) — a study never delays a release, probe or executor.
+SLOT_CLASSES = ("release", "probe", "other", "rnd")          # rank 0 = highest
+SLOT_CLASS_LABEL = {"release": "выпуск", "probe": "проба", "other": "прочее", "rnd": "лаборатория"}
 SLOT_AGING_MINUTES = 30            # starvation guard: each 30 min of waiting lifts a waiter one class (ordering only)
 SLOT_RELEASE_TIMEOUT_MINUTES = 30  # the brief tells a release run to wait at least this long for a place
 
@@ -2286,6 +2362,8 @@ def slot_class(run: str = "", role: str = "", override: str = "") -> str:
             return "release"
         if name.startswith("probe-"):
             return "probe"
+        if name == "rnd" or name.startswith("rnd-"):
+            return "rnd"
         if name:
             return "other"
     return "other"
@@ -2298,6 +2376,8 @@ def _waiter_class(x: dict) -> str:
 def slot_rank(x: dict, at: datetime) -> int:
     """Effective rank of a waiter (0 = release): its class lifted one step per SLOT_AGING_MINUTES of waiting."""
     base = SLOT_CLASSES.index(_waiter_class(x))
+    if _waiter_class(x) == "rnd":
+        return base  # the lab never ages past the conveyor: its wait is never the line's delay
     since = parse_ts(x.get("since"))
     waited = max(0.0, (at - since).total_seconds() / 60) if since else 0.0
     return max(0, base - int(waited // SLOT_AGING_MINUTES))
@@ -2311,15 +2391,16 @@ def slot_order(queue: list[dict], at: datetime) -> list[dict]:
 def slot_admitted(queue: list[dict], holders: list[dict], capacity: int, reserve: int, mine: int, at: datetime) -> tuple[bool, int]:
     """(admitted, waiters ahead) for ticket ``mine``: the free places (never above capacity, holders above a lowered
     capacity count) go to waiters in slot_order; a waiter that is not a release run (by its own class — aging reorders
-    but never opens the reserve) cannot take the last ``reserve`` places minus those release runs already hold. Running
-    holders are never displaced. Pure: the same view gives every waiter the same answer."""
+    but never opens the reserve) cannot take the last ``reserve`` places minus those release runs already hold; an R&D
+    waiter (last in the order, it never ages) also leaves one more place free, so a conveyor run arriving while a study
+    holds its place is not kept waiting by the lab. Running holders are never displaced. Pure: the same view gives every waiter the same answer."""
     held = {h.get("slot") for h in holders}
     room = min(len([i for i in range(capacity) if i not in held]), max(0, capacity - len(holders)))
     kept = max(0, reserve - sum(1 for h in holders if _waiter_class(h) == "release"))
     ahead = 0
     for x in slot_order(queue, at):
         release = _waiter_class(x) == "release"
-        fits = room > 0 if release else room > kept
+        fits = room > 0 if release else room > kept + (1 if _waiter_class(x) == "rnd" else 0)
         if x["ticket"] == mine:
             return fits, ahead
         ahead += 1
@@ -2597,6 +2678,9 @@ def slot_run(cfg: Config, name: str, command: list[str], timeout_minutes: float 
     run = os.environ.get("LEAN_RUN_ID", "") or os.path.basename(os.environ.get("LEAN_RUN_DIR", ""))
     cls = slot_class(run, role, klass)
     label = SLOT_CLASS_LABEL[cls]
+    if cls == "rnd" and r["capacity"] - r["reserve_release"] < 2:
+        raise LeanError(f"{name}: мест {r['capacity']} (резерв выпуска {r['reserve_release']}) — лаборатория R&D не берёт "
+                        "последнее место конвейера; возьми подвыборку без этого ресурса", SLOT_ERROR_CODE)
     info = {"pid": os.getpid(), "role": role, "task_id": os.environ.get("LEAN_TASK_ID", "") or run_task_id(run, role),
             "run": run, "since": iso(), "class": cls,
             "command": clip(shlex.join(command), 200)}
@@ -4232,9 +4316,12 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                     continue
                 else:
                     strat_need_in.append(t)
-        if str(t.get("proposed_by") or "").endswith("-planner") or pc is not None:
+        if str(t.get("proposed_by") or "").endswith("-planner") or str(t.get("proposed_by") or "") == rnd_actor(cfg) \
+                or pc is not None:  # planner and R&D proposals: the owner's veto window first
             if pc is not None and not str(t.get("proposed_by") or "").endswith("-planner"):
-                violations.append(f"{t['id']}: карточка создана во время запуска планировщика без proposed_by — держу паузу как для предложения")
+                violations.append(f"{t['id']}: карточка создана во время запуска "
+                                  + ("исследования R&D" if pc.get("source") == "rnd" else "планировщика")
+                                  + " без proposed_by — держу паузу как для предложения")
             first = parse_ts(seen.get(t["id"], {}).get("first_seen")) or now_
             at = parse_ts(t.get("proposed_at"))
             if at is None or at > now_ + timedelta(minutes=5):
@@ -4280,6 +4367,14 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                             "why": f"команда выпуска дольше {int(hard)} мин (limits.max_minutes)"})
         elif cmd_release:
             pass
+        elif r.get("role") == "rnd":
+            # The R&D lab has its own time budget (rnd.max_minutes), never the line's max_minutes.
+            if hard > float(cfg.rnd["max_minutes"]):
+                actions.append({"type": "kill", "run_id": rid, "task_id": r.get("task_id"),
+                                "why": f"исследование R&D дольше {int(hard)} мин (rnd.max_minutes {float(cfg.rnd['max_minutes']):g})"})
+            elif minutes > float(cfg.limits["stall_minutes"]):
+                actions.append({"type": "kill", "run_id": rid, "task_id": r.get("task_id"),
+                                "why": f"исследование R&D без вывода {int(minutes)} мин (всего {int(hard)} мин)"})
         elif r.get("role") in {"executor", "planner", "release", "decider", "strategist"} and (minutes > float(cfg.limits["stall_minutes"]) or hard > float(cfg.limits["max_minutes"])):
             who = {"executor": "исполнитель без записи на доску", "planner": "планировщик без вывода",
                    "release": "выпуск без вывода и записи", "decider": "агент решений без вывода",
@@ -4442,7 +4537,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     # Andon: nothing flows (no card in work, no ready card the line still works on, nothing dispatchable, no live run)
     # for longer than idle_minutes. Ready cards waiting only for the owner, planner proposals in their grace window and
     # a live planner run are not flow: the idle clock keeps running (the planner's own guards keep it to one run).
-    running_any = any(r.get("status") == "running" and r.get("role") not in {"planner", "decider"} for r in state.data["runs"].values())
+    running_any = any(r.get("status") == "running" and r.get("role") not in {"planner", "decider", "rnd"} for r in state.data["runs"].values())
     flowing_ready = [t for t in ready if t["id"] not in owner_wait]
     # Queue work counts as flow only while it can be pulled: behind a full check column it stands like everything else.
     ready_full = len(checking) >= lim_ready
@@ -4504,6 +4599,14 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     if escalation:
         head.append(escalation)
     violations[:0] = head  # the line-level signals stay visible ahead of per-card violations
+    # R&D lab: last, after every conveyor action of this tick — it only takes what the conveyor leaves (accounts),
+    # never an executor, probe or release slot.
+    rnd_charter_now = rnd_charter(cfg) if rnd_on(cfg) else None
+    rnd_study = rnd_next(cfg, state, rnd_charter_now) if rnd_charter_now is not None and not rnd_charter_now["error"] else None
+    rnd_why = rnd_gate(cfg, state, now_, rnd_charter_now, rnd_study, accounts_ok, actions)
+    if rnd_why is None and rnd_study is not None:
+        actions.append({"type": "rnd", "study": rnd_study,
+                        "why": f"R&D: исследование {rnd_label(rnd_study)} — {clip(rnd_study['title'], 80)}"})
 
     # Metrics.
     released = [(k, v) for k, v in seen.items() if v.get("released_at") and v.get("started_at")]
@@ -4524,6 +4627,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         "andon_release": andon_release, "awaiting_probes_decision": probe_waits, "proposed": len(proposed),
         "andon_gate": bool(gate_andons), "gate_andons": gate_andons,
         "planner": planner_why or "запуск",
+        "rnd": (rnd_why or "запуск") if rnd_on(cfg) else "выключен",
+        "rnd_line": rnd_line(cfg, state, rnd_why, rnd_study) if rnd_on(cfg) else "",
         "released_1h": released_1h, "target": target, "andon_pace": andon_pace,
         "closed_no_release_24h": len(closed_no_release), "closed_no_release_ids": closed_no_release[:10],
         "closed_by_kind_24h": len(closed_by_kind_ids), "closed_by_kind_ids": closed_by_kind_ids[:10],
@@ -5465,6 +5570,10 @@ def pick_account(cfg: Config, state: State, role: str) -> str:
     usable = [a for a in accounts if parse_ts(cool.get(a, {}).get("cooldown_until")) is None
               or parse_ts(cool[a]["cooldown_until"]) < now()]
     pool = usable or accounts
+    if role == "rnd":  # the lab takes an account no conveyor run is using, when there is one
+        busy = {str(r.get("account") or "") for r in state.data["runs"].values() if isinstance(r, dict)
+                and r.get("status") == "running" and r.get("role") != "rnd"}
+        pool = [a for a in pool if a not in busy] or pool
     idx = state.data.setdefault("rr", {}).get("all", 0)
     chosen = pool[idx % len(pool)]
     state.data["rr"]["all"] = idx + 1
@@ -5893,12 +6002,13 @@ def _run_row(cfg: Config, run_id: str, r: dict, task: dict | None, now_: datetim
     over = False
     if not pid_ok:
         level, indicator = "dead", "⚫ снят технологом" if r.get("kill_requested") else "⚫ процесс не найден"
-    elif hard > float(cfg.limits["max_minutes"]):  # assess() removes any role past max_minutes
+    elif hard > float(cfg.rnd["max_minutes"] if r.get("role") == "rnd" else cfg.limits["max_minutes"]):  # assess() removes it
         level, indicator, over = "red", f"🔴 дольше лимита {fmt_minutes(hard)}", True
     if r.get("kill_requested") and pid_ok:
         indicator += " · снимается"
     return {"kind": "run", "id": run_id, "name": r.get("role", "?"), "role": r.get("role", "?"),
             "task_id": r.get("task_id") or "", "account": os.path.basename(str(r.get("account") or "")) or "—",
+            **({"study": clip(r.get("study_title") or r.get("study") or "", 60)} if r.get("role") == "rnd" else {}),
             "started_at": r.get("started_at"), "last_activity": iso(last), "age_minutes": round(minutes, 1),
             "age": fmt_age(last, now_), "level": level, "indicator": indicator, "pid": r.get("pid"), "alive": pid_ok,
             "over_limit": over, "last_message": log["message"] or NO_DATA, "bucket": _bucket(minutes)}
@@ -5944,6 +6054,10 @@ def finished_status(r: dict) -> tuple[str, str]:
         if "без вердикта" in effect or "запись не прошла" in effect:
             return "⚠", "сверка неполная · " + clip(effect, 120)
         return "✓", "сверка · " + clip(effect, 140)
+    if r.get("role") == "rnd" and r.get("status") == "exited":
+        if "отчёт не записан" in effect:
+            return "⚠", "исследование без отчёта"
+        return "✓", "исследование · " + clip(effect, 140)
     if r.get("role") == "planner" and "ничего не записано" in effect:
         return "⚠", "завершился без карточек и заметки"
     if r.get("role") == "planner" and any(x in effect for x in ("сверх лимита", "без proposed_by", "без автора", "изменил существующие", "предложено ?")):
@@ -6156,7 +6270,8 @@ def agents_note(rows: list[dict], now_: datetime | None = None, beat: tuple | No
         step = max(float(window), 1.0) * 60  # agents_note_minutes = 0 is valid: bucket by the minute
         beat_key = [int(at.timestamp() // step), bool(on_time)]
     live = [r for r in rows if r["kind"] in {"run", "watch"}]  # already in urgency order, waiting first
-    heads = [" · ".join([note_label(r, now_), r["role"] if r["kind"] == "run" else r["name"]] + ([r["task_id"]] if r.get("task_id") else []))
+    heads = [" · ".join([note_label(r, now_), ("R&D" if r.get("role") == "rnd" else r["role"]) if r["kind"] == "run" else r["name"]]
+                        + ([r["task_id"]] if r.get("task_id") else [f"исследование {r['study']}"] if r.get("study") else []))
              for r in live]
 
     def build(limit: int) -> list[str]:
@@ -6228,6 +6343,11 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
     of the tick works on: a fresh read when a planner run was reaped (it holds the cards the run posted at its end and
     the conveyor's own holds on them), otherwise the tick's read."""
     current = data
+    if rnd_on(cfg) and isinstance(data, dict) and isinstance(data.get("tasks"), list):
+        try:  # cards of a finished study that an unread board or a refused write left pending
+            rnd_settle(cfg, state, board, data)
+        except Exception as error:  # noqa: BLE001 - the lab's bookkeeping never stops the line's reap
+            state.event("error", what="rnd-settle", error=f"{type(error).__name__}: {error}")
     for run_id, r in list(state.data["runs"].items()):
         if r.get("status") != "running" or alive(int(r["pid"]), r.get("expect", "")):
             continue
@@ -6302,6 +6422,23 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
                 fresh, stale = current, f" · доска не перечитана ({clip(error, 80)}), счёт по чтению такта"
             effect = planner_effect(cfg, state, board, run_id, r, fresh) + stale
             current = fresh
+        elif r["role"] == "rnd":
+            try:  # the duplicate guard judges against the board as it is now, and the tick sees the new cards
+                fresh = board.read()
+                if not isinstance(fresh, dict) or not isinstance(fresh.get("tasks"), list):
+                    raise LeanError(f"ответ доски без списка tasks ({type(fresh).__name__})")
+                current = fresh
+            except LeanError as error:
+                fresh = None
+                state.event("error", what="rnd-read", error=str(error))
+            effect = rnd_effect(cfg, state, board, run_id, r, fresh)
+            if fresh is not None and r.get("proposed"):
+                try:  # the cards lean just created: this tick's assess sees them (strategist gate, veto window)
+                    again = board.read()
+                    if isinstance(again, dict) and isinstance(again.get("tasks"), list):
+                        current = again
+                except LeanError as error:
+                    state.event("error", what="rnd-reread", error=str(error))
         elif r["role"] in {"release", "decider", "strategist"}:
             try:  # the run wrote at its very end: judge it by a fresh read, and hand that read to the rest of the tick
                 fresh = board.read()
@@ -6332,7 +6469,7 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
         if cfg.enforced("receipts") if "receipts" in cfg.enforce_overrides else cfg.enforce:
             try:
                 board.write("journal", f"lean-run-{run_id}"[:96], {
-                    "title": f"Конвейер · {r['role']} · {clip(task.get('title','') if task else (tid or ('решения владельца' if r['role'] == 'decider' else 'сверка со стратегией' if r['role'] == 'strategist' else 'пустая очередь')), 50)}",
+                    "title": f"Конвейер · {r['role']} · {clip(task.get('title','') if task else (tid or ('решения владельца' if r['role'] == 'decider' else 'сверка со стратегией' if r['role'] == 'strategist' else ('R&D · ' + str(r.get('study_title') or r.get('study') or '')) if r['role'] == 'rnd' else 'пустая очередь')), 50)}",
                     "task_id": tid, "timing": f"{r['started_at'][11:16]}–{r['ended_at'][11:16]}",
                     "result": clip(f"Запуск {r['role']} завершён. Эффект: {effect}. Аккаунт {os.path.basename(r['account'])}."
                                    + (f" Токены: вход {r['usage']['input_tokens']}, выход {r['usage']['output_tokens']}, ходов {r['usage']['turns']}." if r.get("usage", {}).get("turns") else ""), 600),
@@ -7182,6 +7319,577 @@ def planner_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
     return " · ".join(parts)
 
 
+# ───────────────────────────── R&D lab ───────────────────────────────
+# A lab parallel to the line ([rnd], opt-in): one-off studies of what the line already built, against the project's
+# charter (mission, metric, a queue of studies). It never takes an executor, probe or release slot, yields the
+# accounts to the conveyor, writes only reports (rnd.out_dir) and prototypes (rnd.notebooks_dir); lean turns the
+# study's JSON tail into proposal cards that go through the strategist and the owner's veto window like any card.
+
+RND_STEMS = {"Миссия": ("мисси", "mission"), "Метрика": ("метрик", "metric"), "Исследования": ("исследовани", "stud")}
+RND_ITEM_RE = re.compile(r"^[ \t]{0,3}(\d{1,3})[.)][ \t]+(\S.*)$")
+RND_HEADING_RE = re.compile(r"^[ \t]{0,3}(#{1,6})[ \t]+(.*)$")
+
+
+def rnd_on(cfg: Config) -> bool:
+    return bool((getattr(cfg, "rnd", None) or {}).get("enabled"))
+
+
+def rnd_actor(cfg: Config) -> str:
+    return cfg.actor + "-rnd"
+
+
+def rnd_sections(text: str) -> list[str]:
+    """Charter sections that are missing: a Markdown heading naming Миссия / Метрика / Исследования (any case, any form
+    of the word, the English names too)."""
+    missing = []
+    for name, stems in RND_STEMS.items():
+        pat = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+[^\n]*?(?<!\w)(?:" + "|".join(stems) + r")", re.I | re.M)
+        if not pat.search(text or ""):
+            missing.append(name)
+    return missing
+
+
+def rnd_key(title: str) -> str:
+    """Stable identity of a study: a digest of its title (renumbering the charter keeps the state)."""
+    return "s" + sha(collapse(title).casefold())[:10]
+
+
+def rnd_parse_studies(text: str) -> list[dict]:
+    """The numbered list under the studies heading: [{"key", "n", "title", "text"}] in charter order. A wrapped item
+    (indented continuation lines) is one study; the title is the item's bold lead (``**Title.**``) or its first
+    sentence. Never raises."""
+    lines = str(text or "").splitlines()
+    stems = RND_STEMS["Исследования"]
+    start, level = None, 0
+    for i, line in enumerate(lines):
+        m = RND_HEADING_RE.match(line)
+        if m and re.search(r"(?<!\w)(?:" + "|".join(stems) + r")", m.group(2), re.I):
+            start, level = i + 1, len(m.group(1))
+            break
+    if start is None:
+        return []
+    items: list = []
+    for line in lines[start:]:
+        m = RND_HEADING_RE.match(line)
+        if m and len(m.group(1)) <= level:
+            break
+        item = RND_ITEM_RE.match(line)
+        if item:
+            items.append({"n": int(item.group(1)), "lines": [item.group(2).strip()]})
+        elif items and line.strip() and (line[:1] in " \t" or not RND_HEADING_RE.match(line)):
+            items[-1]["lines"].append(line.strip())
+        elif items and not line.strip():
+            items[-1]["lines"].append("")
+    out, seen = [], set()
+    for it in items:
+        body = collapse(" ".join(x for x in it["lines"] if x))
+        bold = re.match(r"\*\*(.+?)\*\*", body)
+        title = bold.group(1) if bold else re.split(r"(?<=[.!?])\s", body, maxsplit=1)[0]
+        title = clip(title.strip().rstrip(".:;—- ").strip(), 120)
+        if not title:
+            continue
+        key = rnd_key(title)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"key": key, "n": it["n"], "title": title, "text": clip(body, RND_STUDY_CHARS), "source": "charter"})
+    return out
+
+
+def rnd_charter(cfg: Config) -> dict:
+    """{"path", "text", "missing", "studies", "error"} of the lab's charter. Never raises."""
+    rel = str((cfg.rnd or {}).get("charter") or "")
+    out = {"path": rel, "text": "", "missing": [], "studies": [], "error": ""}
+    if not rel:
+        out["error"] = "rnd.charter не задан"
+        return out
+    try:
+        f = (cfg.root / rel).resolve()
+        if not f.is_relative_to(cfg.root.resolve()):
+            raise OSError("путь вне проекта")
+        out["text"] = f.read_text(encoding="utf-8", errors="replace")
+    except OSError as error:
+        out["error"] = f"{rel} не читается: {type(error).__name__}: {clip(error, 120)}"
+        return out
+    if not out["text"].strip():
+        out["error"] = f"{rel} пуст"
+        return out
+    out["missing"] = rnd_sections(out["text"])
+    out["studies"] = rnd_parse_studies(out["text"])
+    return out
+
+
+def rnd_state(state: State) -> dict:
+    """state["rnd"] = {"studies": {key: record}, "cards_total": int}; a record: title, source (charter | follow-up),
+    n, text, status (pending | running | done | failed), tries, report, run, started_at, done_at, cards, requested_by."""
+    rs = state.data.get("rnd")
+    if not isinstance(rs, dict):
+        rs = state.data["rnd"] = {}
+    if not isinstance(rs.get("studies"), dict):
+        rs["studies"] = {}
+    if type(rs.get("cards_total")) is not int:
+        rs["cards_total"] = 0
+    return rs
+
+
+def rnd_status(state: State, rec: dict) -> str:
+    """A study record's status as the line sees it: "running" only while its run still runs (a record left "running"
+    by a run the state no longer holds is "pending" again, never a study that blocks the queue forever)."""
+    st = str(rec.get("status") or "pending")
+    if st == "running":
+        run = state.data["runs"].get(str(rec.get("run") or ""))
+        if not (isinstance(run, dict) and run.get("status") == "running"):
+            return "pending"
+    return st
+
+
+def rnd_record(recs: dict, st: dict, studies: list[dict]) -> dict:
+    """The state record of charter study ``st``: by its key (the title digest), else — the title was edited (a typo) —
+    the one charter record with the same number whose own title left the charter and reads similar
+    (RND_RENAME_RATIO), so a finished study is not run again. {} = a new study."""
+    rec = recs.get(st["key"])
+    if isinstance(rec, dict):
+        return rec
+    present = {x["key"] for x in studies}
+    near = [v for k, v in recs.items() if isinstance(v, dict) and k not in present and v.get("source", "charter") == "charter"
+            and st.get("n") is not None and v.get("n") == st.get("n")
+            and SequenceMatcher(None, collapse(v.get("title")).casefold(), collapse(st["title"]).casefold()).ratio() >= RND_RENAME_RATIO]
+    return near[0] if len(near) == 1 else {}
+
+
+def rnd_next(cfg: Config, state: State, charter: dict | None) -> dict | None:
+    """The study the lab takes next: a pending follow-up a previous study asked for (oldest first), else the first
+    charter study that is neither done nor failed. None = the queue is empty. Pure (state is not changed)."""
+    rs = state.data.get("rnd") if isinstance(state.data.get("rnd"), dict) else {}
+    recs = rs.get("studies") if isinstance(rs.get("studies"), dict) else {}
+    follow = [dict(v, key=k) for k, v in recs.items() if isinstance(v, dict) and v.get("source") == "follow-up"
+              and rnd_status(state, v) == "pending"]
+    if follow:
+        follow.sort(key=lambda x: (str(x.get("requested_at") or ""), x["key"]))
+        x = follow[0]
+        return {"key": x["key"], "n": None, "title": str(x.get("title") or x["key"]), "text": str(x.get("text") or ""),
+                "source": "follow-up", "requested_by": str(x.get("requested_by") or "")}
+    studies = (charter or {}).get("studies") or []
+    for st in studies:
+        rec = rnd_record(recs, st, studies)
+        if rnd_status(state, rec) not in {"done", "failed", "running"}:
+            return dict(st)
+    return None
+
+
+def rnd_label(study: dict | None) -> str:
+    if not study:
+        return "—"
+    return str(study["n"]) if study.get("n") else "доп."
+
+
+def rnd_accounts(cfg: Config, state: State) -> tuple[list[str], set]:
+    """(usable executor accounts, accounts held by running conveyor runs) — what the lab may take."""
+    accounts = [os.path.expanduser(a) for a in (cfg.executors.get("accounts") or [])] or \
+        [os.path.expanduser(os.environ.get("CODEX_HOME", "~/.codex"))]
+    cool = state.data.get("accounts") or {}
+    usable = [a for a in accounts if parse_ts((cool.get(a) or {}).get("cooldown_until")) is None
+              or parse_ts(cool[a]["cooldown_until"]) < now()]
+    busy = {str(r.get("account") or "") for r in state.data["runs"].values() if isinstance(r, dict)
+            and r.get("status") == "running" and r.get("role") != "rnd"}
+    return usable, busy
+
+
+def rnd_gate(cfg: Config, state: State, now_: datetime, charter: dict | None, study: dict | None, accounts_ok: bool,
+             actions: list) -> str | None:
+    """None when an R&D study may start now; otherwise why not (metrics["rnd"]). One run at a time, a readable
+    charter, a study in the queue, rnd.study_cooldown_minutes after the last start, rnd.study_per_day in 24 h (failed
+    starts count: state["rnd_failures"]). The lab yields to the conveyor: no start while every account is paused, nor
+    while the accounts left free by running conveyor runs do not exceed the conveyor's own starts of this tick
+    (``actions``) — a study never takes the account an executor, probe or release needs now — nor while only one
+    account is usable: a study that runs its account dry cools it down (reap), and the line must keep one to work on."""
+    if not rnd_on(cfg):
+        return "выключен"
+    if any(r.get("role") == "rnd" and r.get("status") == "running" for r in state.data["runs"].values() if isinstance(r, dict)):
+        return "уже работает"
+    if charter is None or charter.get("error"):
+        return "устав не читается" + (f": {charter['error']}" if charter and charter.get("error") else "")
+    if study is None:
+        return "очередь исследований пуста"
+    budget = run_budget(state, "rnd", "rnd_failures", cfg.rnd["study_cooldown_minutes"], cfg.rnd["study_per_day"], now_)
+    if budget:
+        return budget
+    if not accounts_ok:
+        return ACCOUNTS_PAUSED
+    usable, busy = rnd_accounts(cfg, state)
+    if len(usable) < 2:
+        return (f"уступает конвейеру: рабочий аккаунт {len(usable)} — лаборатория не тратит лимит последнего "
+                "(нужно два и больше: executors.accounts)")
+    need = sum(1 for x in actions if x.get("type") in RND_CONVEYOR_SPAWNS
+               and not (x.get("type") == "release" and cfg.release.get("mode") == "cmd"))
+    free = [a for a in usable if a not in busy]
+    if len(free) <= need:
+        return (f"уступает конвейеру: свободных аккаунтов {len(free)}"
+                + (f", конвейеру в этом такте нужно {need}" if need else ", все заняты линией"))
+    return None
+
+
+def rnd_line(cfg: Config, state: State, why: str | None, nxt: dict | None) -> str:
+    """«R&D: исследование N — <тема> (идёт | готово, отчёт …), карточек предложено K» plus what comes next."""
+    rs = state.data.get("rnd") if isinstance(state.data.get("rnd"), dict) else {}
+    recs = rs.get("studies") if isinstance(rs.get("studies"), dict) else {}
+    total = int(rs.get("cards_total") or 0) if type(rs.get("cards_total")) is int else 0
+    running = [dict(v, key=k) for k, v in recs.items() if isinstance(v, dict) and rnd_status(state, v) == "running"]
+    done = sorted((dict(v, key=k) for k, v in recs.items() if isinstance(v, dict) and v.get("status") in {"done", "failed"}),
+                  key=lambda x: str(x.get("done_at") or ""))
+    cur = running[0] if running else (done[-1] if done else None)
+    if cur is not None:
+        label = rnd_label({"n": cur.get("n")})
+        if cur.get("status") == "running":
+            state_words = "идёт"
+        elif cur.get("status") == "failed":
+            state_words = f"не удалось: отчёта нет после {int(cur.get('tries') or 0)} попыток"
+        else:
+            state_words = f"готово, отчёт {cur.get('report') or '—'}"
+        line = f"R&D: исследование {label} — {clip(cur.get('title') or cur['key'], 80)} ({state_words}), карточек предложено {total}"
+    else:
+        line = f"R&D: исследований ещё не было, карточек предложено {total}"
+    if not running:
+        if nxt is not None:
+            line += f" · далее {rnd_label(nxt)} — {clip(nxt['title'], 60)}: {why or 'запуск'}"
+        elif why:
+            line += f" · {why}"
+    return line
+
+
+def rnd_report_rel(cfg: Config, study: dict, now_: datetime | None = None) -> str:
+    """The exact report path lean dictates: <out_dir>/<date>_<slug>.md (a title without Latin letters -> study-<n>)."""
+    s = slug(study.get("title") or "")
+    base = f"study-{study['n']}" if study.get("n") else f"study-{study['key']}"
+    s = base if s == "project" or len(s) < 4 else f"{base}-{s}"
+    return f"{cfg.rnd['out_dir']}/{(now_ or now()).astimezone().strftime('%Y-%m-%d')}_{s}.md"
+
+
+def brief_rnd(cfg: Config, charter: dict, study: dict, report_rel: str, state: State, data: dict) -> str:
+    """Brief of one R&D study: the charter, the study, what earlier studies found, the board's cards (no duplicates),
+    and hard limits: reports and prototypes only, no production code, migrations, deploy or board writes."""
+    rnd = cfg.rnd
+    rs = rnd_state(state)
+    earlier = [f"- {rnd_label({'n': v.get('n')})} {clip(v.get('title'), 80)} — отчёт {v.get('report') or '—'}"
+               for v in sorted((v for v in rs["studies"].values() if isinstance(v, dict) and v.get("status") == "done"),
+                               key=lambda v: str(v.get("done_at") or ""))][-10:]
+    tasks = [t for t in data.get("tasks", []) if isinstance(t, dict) and t.get("id")]
+    cards, used = [], 0
+    for t in sorted(tasks, key=lambda t: str(t.get("updated_at") or ""), reverse=True):
+        line = f"- {t['id']} · {t.get('status')} · {clip(collapse(t.get('title')), 80)}"
+        if used + len(line) > 1500:
+            cards.append(f"- … ещё {len(tasks) - len(cards)} (GET {cfg.url}/api/workspace)")
+            break
+        cards.append(line)
+        used += len(line) + 1
+    limit = int(rnd["max_cards"])
+    req = f" (продолжение исследования {study.get('requested_by')})" if study.get("requested_by") else ""
+    slots = resources_block(cfg, "rnd")
+    return f"""# Задание конвейера · R&D · исследование {rnd_label(study)} — {clip(study['title'], 100)}
+Проект {cfg.name}, корень {cfg.root}. Ты одноразовый исследователь лаборатории R&D, работающей параллельно конвейеру{req}. Ты не выпускаешь код: исследуешь, измеряешь и доказываешь на реальных данных проекта, а реализацию предлагаешь конвейеру карточками.
+
+## Исследование
+{study.get('text') or study['title']}
+
+## Устав лаборатории ({charter['path']})
+{clip(charter['text'], RND_CHARTER_CHARS)}
+
+## Уже сделано лабораторией
+{chr(10).join(earlier) or "- ничего"}
+
+## Карточки на доске (не предлагай то же самое)
+{chr(10).join(cards) or "- нет"}
+
+## Правила
+1. Файл отчёта: {report_rel}
+   Markdown: вопрос, метод, данные (числитель/знаменатель, что свежий расчёт, что повтор сохранённого), выводы, что изменит решение. Создай папку, если её нет.
+2. Прототипы, скрипты, ноутбуки — только в {rnd['notebooks_dir']}/. Не меняй код продукта, тесты продукта, миграции, конфигурацию выпуска и деплоя; не коммить и не пушь; ничего не выпускай.
+3. Доску не пиши: карточки создаст конвейер из твоего ответа (правило 5). Вопросы людям не задавай — неизвестное опиши в отчёте как неопределённость и какой факт её снимет.
+4. Время — не больше {float(rnd['max_minutes']):g} мин. Не успеваешь — сократи охват, запиши честный частичный отчёт и попроси продолжение в next_study.
+5. Последним в отчёте (и последним сообщением) — блок ```json {{"next_study": "<тема продолжения или пусто>", "cards": [{{"id": "<латинский id>", "title": "<правило одной строкой>", "criterion": "<до 320: что изменится для пользователя и как проверить на реальных схемах>", "priority": "P1|P2|P3", "why": "<до 300: доказательство из отчёта>"}}]}}```. Не больше {limit} карточек: одна карточка — одно доказанное правило, вид работы — изменение (change). Не доказано — "cards": [].
+6. Тяжёлые прогоны (полный корпус, модели, сборки) — только через общие ресурсы ниже, если они есть; твой класс очереди — «лаборатория»: ниже выпуска, проб и исполнителей, место даётся, только когда их никто не ждёт и одно место остаётся свободным для конвейера (ресурс с одним местом лаборатории недоступен — код {SLOT_ERROR_CODE}). Не дождался или отказ — бери подвыборку, полный прогон не запускай.
+
+{slots}{authorizations_block(cfg)}"""
+
+
+def rnd_placeholder(text: str) -> bool:
+    """A value copied from the brief's example block ("<правило одной строкой>"): never a card or a study."""
+    return str(text or "").strip().startswith("<")
+
+
+def rnd_answer(cfg: Config, report: Path, run_dir: Path) -> dict | None:
+    """The study's JSON block: the report's tail first, then the worker's last answer / output. Never raises."""
+    keys = ("next_study", "cards")
+    try:
+        size = report.stat().st_size
+        with report.open("rb") as fh:
+            fh.seek(max(0, size - 256 * 1024))
+            got = parse_json_answer(fh.read().decode("utf-8", "replace"), keys)
+        if got is not None:
+            return got
+    except OSError:
+        pass
+    return worker_answer(run_dir, keys)
+
+
+def rnd_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, data: dict | None) -> str:
+    """A finished study: done when its report file exists and is not empty (written after the start), else one more
+    try (RND_TRIES, then failed). From the JSON block lean creates up to rnd.max_cards open cards (kind change, tag
+    rnd.tag, proposed_by lean-rnd, criterion, link to the report) unless a card with the same id or title exists, and
+    queues the follow-up study. ``data`` None = the board was not re-read: no cards this time (said in the effect)."""
+    rs = rnd_state(state)
+    key = str(r.get("study") or "")
+    rec = rs["studies"].setdefault(key, {"title": key, "source": "charter"})
+    rel = str(r.get("report") or rec.get("report") or "")
+    path = (cfg.root / rel) if rel else None
+    started = parse_ts(r.get("started_at"))
+    try:
+        st = path.stat() if path else None
+        ok = bool(st and st.st_size > 0 and (started is None
+                                             or datetime.fromtimestamp(st.st_mtime, timezone.utc) >= started - timedelta(minutes=1)))
+    except OSError:
+        ok = False
+    title = clip(rec.get("title") or key, 80)
+    if not ok and r.get("quota"):
+        rec["status"] = "pending"  # the account ran dry, not the study: no try is counted, it runs again later
+        return f"исследование «{title}»: аккаунт упёрся в лимит, отчёта нет — повтор без счёта попытки"
+    if not ok:
+        rec["tries"] = int(rec.get("tries") or 0) + 1
+        rec["status"] = "failed" if rec["tries"] >= RND_TRIES else "pending"
+        r["violation"] = (f"R&D: исследование «{title}» завершилось без отчёта {rel or '?'}"
+                          + (f" {rec['tries']} раза — остановлено, решает владелец" if rec["status"] == "failed" else ""))
+        return f"исследование «{title}»: отчёт не записан ({rel or '?'}), попытка {rec['tries']} из {RND_TRIES}"
+    rec.update({"status": "done", "done_at": iso(), "report": rel, "run": run_id})
+    answer = rnd_answer(cfg, path, Path(r["dir"])) or {}
+    parts = [f"исследование «{title}»: отчёт {rel}"]
+    # Follow-up study requested by this one (deduplicated by title against everything the lab knows).
+    nxt = answer.get("next_study")
+    if isinstance(nxt, dict):
+        nxt_title, nxt_text = collapse(nxt.get("title")), collapse(nxt.get("why") or nxt.get("text"))
+    else:
+        nxt_title, nxt_text = collapse(nxt if isinstance(nxt, str) else ""), ""
+    if rnd_placeholder(nxt_title):
+        nxt_title = ""  # the brief's own example ("<тема продолжения …>"), not an answer
+    depth = int(rec.get("depth") or 0) + 1
+    if nxt_title and depth > RND_FOLLOWUP_DEPTH:
+        parts.append(f"продолжение «{clip(nxt_title, 60)}» не добавлено: цепочка продолжений уже {depth - 1} "
+                     f"(предел {RND_FOLLOWUP_DEPTH}), дальше — очередь устава")
+        nxt_title = ""
+    if nxt_title:
+        fkey = rnd_key(nxt_title)
+        known = set(rs["studies"]) | {s["key"] for s in rnd_charter(cfg).get("studies") or []}
+        pending = sum(1 for v in rs["studies"].values() if isinstance(v, dict) and v.get("source") == "follow-up"
+                      and v.get("status") == "pending")
+        if fkey in known:
+            parts.append(f"продолжение «{clip(nxt_title, 60)}» уже в очереди или сделано")
+        elif pending >= RND_FOLLOWUPS_MAX:
+            parts.append(f"продолжение не добавлено: в очереди уже {pending}")
+        else:
+            rs["studies"][fkey] = {"title": clip(nxt_title, 120), "text": clip(nxt_text or nxt_title, RND_STUDY_CHARS),
+                                   "source": "follow-up", "status": "pending", "tries": 0, "requested_by": key,
+                                   "requested_at": iso(), "depth": depth}
+            parts.append(f"следующее: «{clip(nxt_title, 60)}»")
+    items = answer.get("cards") if isinstance(answer.get("cards"), list) else []
+    rec["cards"] = []
+    # Cards and the check of what the worker wrote on the board itself are settled against a fresh board read; one
+    # that is not there (board unread, a refused write) is retried on the next ticks (rnd_settle), never lost.
+    rec["settle"] = {"run": run_id, "dir": str(r.get("dir") or ""), "items": [x for x in items if isinstance(x, dict)][:50],
+                     "foreign": True, "tries": 0}
+    if data is None:
+        parts.insert(1, "доска не перечитана: карточки и проверка доски — в следующем такте")
+        return " · ".join(parts)
+    parts[1:1] = rnd_settle_one(cfg, state, board, key, rec, data)
+    return " · ".join(parts)
+
+
+def rnd_foreign(cfg: Config, state: State, board: Any, key: str, rec: dict, s: dict, tasks: list[dict]) -> list[str]:
+    """Cards the R&D worker wrote on the board itself (the brief forbids it): absent from the {id: version} snapshot
+    taken at spawn, not created by lean for this study, written by the lab's actor (record actor or proposed_by) or by
+    no named actor. Such a card skipped the veto window, the strategist (a forged strategy_verdict = accept), max_cards
+    and the duplicate guard: lean puts it on hold for the owner as a proposal of the lab (proposed_by lean-rnd, the
+    verdict emptied), so returning it to open goes through both gates. A card by another named writer is not touched."""
+    try:
+        raw = json.loads((Path(s["dir"]) / "before_ids.json").read_text(encoding="utf-8"))
+        before = {str(k) for k in (raw if isinstance(raw, (dict, list)) else [])}
+        if not isinstance(raw, (dict, list)):
+            raise ValueError(type(raw).__name__)
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        return [f"проверка доски пропущена: снимок до запуска не читается ({type(error).__name__})"]
+    actor = rnd_actor(cfg)
+    ours = set(rec.get("cards") or [])
+    fresh = [t for t in tasks if str(t["id"]) not in before and str(t["id"]) not in ours and str(t.get("status") or "") != "hold"]
+    def by_lab(t: dict) -> bool:  # the lab's actor, or no named actor but the lab's own marks on the card
+        who = str(t.get("actor") or "").strip()
+        tags = t.get("tags") if isinstance(t.get("tags"), list) else []
+        return who == actor or not who and (str(t.get("proposed_by") or "").strip() == actor or cfg.rnd["tag"] in tags
+                                             or bool(str(t.get("rnd_study") or "").strip()))
+    foreign = [t for t in fresh if by_lab(t)]
+    # A card without a named writer and without the lab's marks may be a person's: the owner's veto pause, as for a
+    # card created during a planner run, never a hold.
+    if not isinstance(state.data.get("planner_cards"), dict):
+        state.data["planner_cards"] = {}
+    for t in fresh:
+        if not by_lab(t) and not str(t.get("actor") or "").strip():
+            state.data["planner_cards"].setdefault(str(t["id"]), {"run": str(s.get("run") or ""), "version": t.get("version"),
+                                                                  "excess": False, "source": "rnd"})
+    if not foreign:
+        return []
+    ids = sorted(str(t["id"]) for t in foreign)
+    run = state.data["runs"].get(str(s.get("run") or ""))
+    if isinstance(run, dict):
+        run["violation"] = (f"R&D: исследователь сам записал на доску {len(ids)} карточк(и) в обход паузы владельца и стратега: "
+                            f"{', '.join(ids[:5])} — отложены владельцу")
+    if not cfg.enforced("rnd"):
+        return [f"наблюдение: исследователь сам записал на доску {', '.join(ids[:5])}"]
+    held = []
+    for t in foreign:
+        fields = {"status": "hold", "hold_resolution": "mixed", "blocker_owner": "владелец", "due": iso(now() + timedelta(days=1)),
+                  "proposed_by": actor, "proposed_at": iso(), "rnd_study": key,
+                  "blocker": clip("Конвейер: исследователь R&D записал эту карточку на доску сам, в обход паузы владельца и "
+                                  "сверки со стратегией. Верните в open, если она нужна (пройдёт обе проверки), или снимите.", 500)}
+        for f in ("strategy_verdict", "strategy_crit"):
+            if str(t.get(f) or "").strip():
+                fields[f] = ""
+        try:
+            board.write("task", t["id"], fields, t.get("version"))
+            held.append(str(t["id"]))
+        except LeanError as error:
+            state.event("error", what="rnd-foreign-hold", task_id=t["id"], error=str(error))
+    return [f"исследователь сам записал на доску {', '.join(ids[:5])}: отложено владельцу {len(held)}"
+            + ("" if len(held) == len(ids) else f", не отложено {len(ids) - len(held)} (повтор в следующем такте)")]
+
+
+def rnd_settle_one(cfg: Config, state: State, board: Any, key: str, rec: dict, data: dict) -> list[str]:
+    """One settling pass of a finished study (rec["settle"]) against board ``data``: the worker's own board writes
+    (rnd_foreign), then up to rnd.max_cards open cards (kind change, tag rnd.tag, proposed_by lean-rnd, criterion,
+    link to the report) unless a card with the same id or title exists. A refused write stays for the next pass, up
+    to RND_SETTLE_TRIES; then it is dropped and said so. Returns the effect parts."""
+    s = rec.get("settle") if isinstance(rec.get("settle"), dict) else None
+    if s is None:
+        return []
+    tasks = [t for t in data.get("tasks", []) if isinstance(t, dict) and t.get("id")]
+    out: list[str] = []
+    if s.get("foreign"):
+        found = rnd_foreign(cfg, state, board, key, rec, s, tasks)
+        out += found
+        s["foreign"] = bool(found and "повтор в следующем такте" in found[0])
+    items = s.get("items") if isinstance(s.get("items"), list) else []
+    s["tries"] = int(s.get("tries") or 0) + 1
+    if not items and not rec.get("cards"):
+        out.insert(0, "карточек не предложено")
+    rel = str(rec.get("report") or "")
+    ids = {str(t["id"]).casefold() for t in tasks}
+    titles = {collapse(t.get("title")).casefold() for t in tasks if collapse(t.get("title"))}
+    crit_field = cfg.raw["board"]["criterion_fields"][0]
+    limit, actor = int(cfg.rnd["max_cards"]), rnd_actor(cfg)
+    have = list(rec.get("cards") or [])
+    created, skipped, retry = [], [], []
+    for i, x in enumerate(items, 1):
+        ctitle, crit = clip(collapse(x.get("title")), 160), clip(collapse(x.get("criterion")), 320)
+        cid = str(x.get("id") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", cid):
+            cid = f"rnd-{key}-{i}"
+        if not ctitle or not crit or rnd_placeholder(ctitle) or rnd_placeholder(crit):
+            skipped.append(f"{cid}: нет названия или критерия")
+            continue
+        if cid.casefold() in ids or ctitle.casefold() in titles:
+            skipped.append(f"{cid}: такая карточка уже есть")
+            continue
+        if len(have) + len(created) >= limit:
+            skipped.append(f"{cid}: сверх rnd.max_cards {limit}")
+            continue
+        prio = str(x.get("priority") or "").strip().upper()
+        fields = {"title": ctitle, "status": "open", "priority": prio if prio in {"P1", "P2", "P3"} else "P2",
+                  crit_field: crit, kind_field(cfg): "change", "tags": [cfg.rnd["tag"]], "proposed_by": actor,
+                  "proposed_at": iso(), "rnd_study": key, "rnd_report": rel, "evidence": [rel]}
+        why = clip(collapse(x.get("why")), 300)
+        if why:
+            fields["rnd_why"] = why
+        if not cfg.enforced("rnd"):
+            created.append(cid)  # observe mode: counted as "would propose", nothing written
+            ids.add(cid.casefold())
+            titles.add(ctitle.casefold())
+            continue
+        try:
+            board.write("task", cid, fields, 0, actor=actor)  # create-only: an id taken meanwhile is refused, not overwritten
+        except LeanError as error:
+            skipped.append(f"{cid}: запись отклонена ({clip(error, 80)})")
+            retry.append(x if str(x.get("id") or "").strip() == cid else {**x, "id": cid})
+            continue
+        created.append(cid)
+        ids.add(cid.casefold())
+        titles.add(ctitle.casefold())
+    rec["cards"] = have + created
+    if cfg.enforced("rnd"):
+        rs = rnd_state(state)
+        rs["cards_total"] = int(rs.get("cards_total") or 0) + len(created)
+        run = state.data["runs"].get(str(s.get("run") or ""))
+        if isinstance(run, dict):
+            run["proposed"] = list(rec["cards"])
+        if items:
+            out.insert(0, f"предложено {len(created)} карточек" + (": " + ", ".join(created[:5]) if created else ""))
+    elif items:
+        out.insert(0, f"наблюдение: предложил бы {len(created)} карточек" + (": " + ", ".join(created[:5]) if created else ""))
+    if skipped:
+        out.append("пропущено: " + "; ".join(skipped[:4]))
+    if retry and s["tries"] < RND_SETTLE_TRIES:
+        s["items"] = retry
+        out.append(f"повтор записи {len(retry)} в следующем такте (попытка {s['tries']} из {RND_SETTLE_TRIES})")
+    elif retry:
+        s["items"] = []
+        out.append(f"не созданы после {RND_SETTLE_TRIES} попыток: {', '.join(str(x.get('id')) for x in retry[:5])}")
+    else:
+        s["items"] = []
+    if not s["items"] and (not s.get("foreign") or s["tries"] >= RND_SETTLE_TRIES):
+        rec.pop("settle", None)
+    return out
+
+
+def rnd_settle(cfg: Config, state: State, board: Any, data: dict) -> None:
+    """Start of reap(): finish the studies whose cards or board check are still pending (rnd_effect found the board
+    unread or a write refused) against this tick's read. The result goes to the study run's effect."""
+    rs = state.data.get("rnd") if isinstance(state.data.get("rnd"), dict) else {}
+    recs = rs.get("studies") if isinstance(rs.get("studies"), dict) else {}
+    for key, rec in list(recs.items()):
+        if not isinstance(rec, dict) or not isinstance(rec.get("settle"), dict):
+            continue
+        run = state.data["runs"].get(str(rec["settle"].get("run") or ""))
+        if isinstance(run, dict) and run.get("status") == "running":
+            continue
+        parts = rnd_settle_one(cfg, state, board, key, rec, data)
+        if parts:
+            text = " · ".join(parts)
+            if isinstance(run, dict):
+                run["effect"] = clip(f"{run.get('effect') or ''} · позже: {text}".strip(" ·"), 1200)
+            state.event("rnd", study=key, effect=text)
+
+
+def rnd_view(cfg: Config, state: State, metrics: dict | None = None) -> dict:
+    """The lab for the dashboard: its own lane, outside the line (not in WIP, throughput or pace). Never raises."""
+    if not rnd_on(cfg):
+        return {"enabled": False}
+    rs = state.data.get("rnd") if isinstance(state.data.get("rnd"), dict) else {}
+    recs = rs.get("studies") if isinstance(rs.get("studies"), dict) else {}
+    try:
+        charter = rnd_charter(cfg)
+    except Exception as error:  # noqa: BLE001 - a display never stops the panel
+        charter = {"error": f"{type(error).__name__}: {error}", "studies": []}
+    studies = []
+    for st in charter.get("studies") or []:
+        rec = rnd_record(recs, st, charter.get("studies") or [])
+        studies.append({"key": st["key"], "n": st["n"], "title": st["title"], "status": rnd_status(state, rec),
+                        "report": rec.get("report") or "", "cards": list(rec.get("cards") or []), "source": "charter"})
+    for k, rec in recs.items():
+        if isinstance(rec, dict) and rec.get("source") == "follow-up":
+            studies.append({"key": k, "n": None, "title": str(rec.get("title") or k), "status": rnd_status(state, rec),
+                            "report": rec.get("report") or "", "cards": list(rec.get("cards") or []), "source": "follow-up"})
+    m = metrics or {}
+    return {"enabled": True, "charter": charter.get("path") or cfg.rnd.get("charter"), "error": charter.get("error") or "",
+            "missing": charter.get("missing") or [], "gate": m.get("rnd") or "", "line": m.get("rnd_line") or "",
+            "cards_total": int(rs.get("cards_total") or 0) if type(rs.get("cards_total")) is int else 0,
+            "studies": studies}
+
+
 # ───────────────────────────── actions ───────────────────────────────
 
 STATUS_ACTIONS = {"park", "unpark", "return", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate", "release_exhausted", "fix_precheck", "fix_feed",
@@ -7407,7 +8115,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                                 "release": "release", "adopt_release": "release", "decide": "decide",
                                 "fix_news": "news", "news_catchup": "news", "news_link": "news", "close_kind": "close",
                                 "strategize": "strategy", "strategy_hold": "strategy", "base_advance": "release",
-                                "rebuild_alone": "release"}.get(kind, kind))
+                                "rebuild_alone": "release", "rnd": "rnd"}.get(kind, kind))
         if not enforce:
             done.append("наблюдение · " + label)
             continue
@@ -7700,6 +8408,33 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                     fields["released_at"] = iso()
                 state.data["releases"].setdefault(act["key"], {})["adopted"] = iso()  # once, even if the write is refused
                 board.write("task", tid, fields, t["version"])
+            elif kind == "rnd":
+                study = act["study"]
+                charter = rnd_charter(cfg)
+                rel = rnd_report_rel(cfg, study)
+                try:
+                    try:
+                        brief = brief_rnd(cfg, charter, study, rel, state, data)
+                    except Exception as error:  # noqa: BLE001 - an odd charter must not abort the tick before the notes
+                        raise LeanError(f"бриф R&D не собран: {type(error).__name__}: {error}")
+                    run_id = spawn(cfg, state, "rnd", {"id": study["key"]}, brief, task_id="", study=study["key"],
+                                   study_title=clip(study["title"], 80), report=rel, actor=rnd_actor(cfg))
+                except LeanError:
+                    note_failed_start(state, "rnd_failures")  # counts like a run for the cooldown and the daily cap
+                    raise
+                before = {t["id"]: t.get("version") for t in data.get("tasks", []) if isinstance(t, dict) and t.get("id")}
+                try:  # rnd_foreign() finds the cards the worker wrote itself against this snapshot
+                    (Path(state.data["runs"][run_id]["dir"]) / "before_ids.json").write_text(json.dumps(before), encoding="utf-8")
+                except OSError as error:
+                    state.event("error", what="rnd-snapshot", error=str(error))
+                rec = rnd_state(state)["studies"].setdefault(study["key"], {})
+                rec.update({"title": study["title"], "n": study.get("n"), "source": study.get("source") or "charter",
+                            "text": clip(study.get("text") or "", RND_STUDY_CHARS), "status": "running", "run": run_id,
+                            "report": rel, "started_at": iso()})
+                rec.setdefault("tries", 0)
+                if study.get("requested_by"):
+                    rec["requested_by"] = study["requested_by"]
+                state.save()
             elif kind == "decide":
                 actor = cfg.actor + "-decider"
                 cards = [by_id[x] for x in act["task_ids"] if x in by_id]
@@ -7964,6 +8699,8 @@ def standing_lines(cfg: Config, a: Assessment, state: State | None = None) -> li
                    f"{m.get('strategy_waits_release', 0)} · за 24 ч отклонено {m.get('strategy_rejected_24h', 0)}, переписано "
                    f"{m.get('strategy_rewritten_24h', 0)}, остановлено выпусков {m.get('strategy_blocked_releases_24h', 0)}, "
                    f"на доработку {m.get('strategy_reworked_24h', 0)}")
+    if rnd_on(cfg) and a.metrics.get("rnd_line"):
+        out.append(a.metrics["rnd_line"])
     if news_line(cfg, a):
         out.append(news_line(cfg, a))
     out.extend(feed_guard_status(state))
@@ -8349,7 +9086,7 @@ kind_field = "work_kind"         # поле вида работы: change (по 
 enforce = {"true" if args.enforce else "false"}            # false = наблюдение: только заметки lean-status и lean-asks; true = действует
 poll_seconds = 30
 
-[enforce]                        # точечные переопределения режима: dispatch, probe, return, gate, park, news, notes, plan, release, decide, close, strategy
+[enforce]                        # точечные переопределения режима: dispatch, probe, return, gate, park, news, notes, plan, release, decide, close, strategy, rnd
 notes = true
 
 [limits]
@@ -8458,6 +9195,16 @@ rules = []                       # постоянные решения влад�
 # strategy_cooldown_minutes = 10 # пауза между запусками стратега
 # strategy_per_day = 144         # не больше стольких запусков за сутки; по умолчанию 24*60 / strategy_cooldown_minutes
 # exempt_sources = []            # proposed_by / actor, чьи карточки не фильтруются (например, ["владелец"])
+
+# [rnd]                          # R&D-лаборатория параллельно линии: изучает сделанное по уставу, предлагает карточки (ноль вопросов людям)
+# enabled = false                # свой бюджет: не берёт слоты исполнителей, проб и выпуска, уступает аккаунты конвейеру
+# charter = "docs/RND.md"        # устав от корня проекта; разделы «Миссия», «Метрика», «Исследования» (нумерованный список)
+# out_dir = "reports/rnd"        # отчёты <дата>_<тема>.md; прототипы — notebooks_dir; в production ничего не идёт
+# notebooks_dir = "notebooks/rnd"
+# study_cooldown_minutes = 60    # пауза между исследованиями; study_per_day по умолчанию 24*60 / пауза
+# max_minutes = 120              # время одного исследования
+# max_cards = 3                  # 0..10 карточек-предложений из одного исследования (тег tag, proposed_by lean-rnd)
+# tag = "rnd"
 
 # [[agents.watch]]               # интерактивные сеансы Codex, чьё здоровье показывать в lean-agents и outputs/lean/agents.md
 # name = "Ведущий сеанс"         # как подписать строку
@@ -8763,6 +9510,25 @@ def doctor(cfg: Config) -> int:
         elif doc["missing"]:
             warnings.append(f"strategy.path: в {st['path']} нет разделов {', '.join('«' + x + '»' for x in doc['missing'])} "
                             "(заголовок Markdown с этим словом) — стратег судит по неполному документу")
+    rd = cfg.rnd
+    report["rnd"] = {"enabled": rd["enabled"], "charter": rd["charter"], "out_dir": rd["out_dir"],
+                     "notebooks_dir": rd["notebooks_dir"], "max_cards": rd["max_cards"]}
+    if rd["charter"] or rd["enabled"]:
+        ch = rnd_charter(cfg)
+        report["rnd"].update({"readable": not ch["error"], "missing_sections": ch["missing"], "studies": len(ch["studies"])})
+        tail = " — при включённой лаборатории исследования не запускаются" if rd["enabled"] else ""
+        if ch["error"]:
+            warnings.append(f"rnd.charter: {ch['error']}{tail}")
+        else:
+            if ch["missing"]:
+                warnings.append(f"rnd.charter: в {rd['charter']} нет разделов {', '.join('«' + x + '»' for x in ch['missing'])} "
+                                "(заголовок Markdown с этим словом) — лаборатория работает по неполному уставу")
+            if not ch["studies"]:
+                warnings.append(f"rnd.charter: в {rd['charter']} нет нумерованного списка исследований под заголовком "
+                                "«Исследования» — очередь исследований пуста" + tail)
+    if rd["enabled"] and not cfg.strategy.get("enabled"):
+        warnings.append("rnd включён без [strategy]: предложения лаборатории проходят только паузу владельца "
+                        "(limits.plan_grace_minutes), стратег их не сверяет")
     if cfg.resources:
         report["resources"] = []
         for r in cfg.resources:

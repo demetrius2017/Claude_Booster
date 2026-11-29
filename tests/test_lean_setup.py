@@ -123,8 +123,8 @@ def changed_lines(old: str, new: str) -> tuple[list[str], list[str]]:
 # ── catalogue ────────────────────────────────────────────────────────
 
 def test_catalogue_in_production_chain_order(ls):
-    assert [s["id"] for s in ls.STATIONS] == ["source", "ready", "work", "holds", "check", "release", "news", "control"]
-    assert [s["n"] for s in ls.STATIONS] == list(range(1, 9))
+    assert [s["id"] for s in ls.STATIONS] == ["source", "ready", "work", "holds", "check", "release", "news", "control", "rnd"]
+    assert [s["n"] for s in ls.STATIONS] == list(range(1, 10))
     order = {"master": 0, **{s["id"]: s["n"] for s in ls.STATIONS}}
     ranks = [order[f["station"]] for f in ls.FUNCTIONS]
     assert ranks == sorted(ranks), "functions must follow the chain order"
@@ -154,7 +154,7 @@ def test_snapshot_reads_values_from_config(setup):
     assert funcs["decider"]["on"] is False  # default from lean
     assert funcs["pace"]["on"] and funcs["dash"]["values"]["dash.port"] == 18790
     assert snap["issues"] == []
-    assert [s["id"] for s in snap["stations"]] == ["source", "ready", "work", "holds", "check", "release", "news", "control"]
+    assert [s["id"] for s in snap["stations"]] == ["source", "ready", "work", "holds", "check", "release", "news", "control", "rnd"]
 
 
 # ── writer ───────────────────────────────────────────────────────────
@@ -336,13 +336,14 @@ def test_detection_without_news_modes(ls):
     stub = _stub(lambda d: not {"base_cmd", "precheck_cmd", "smoke_cmd"} & set(d.get("release", {})))
     feats = ls.detect_features(stub)
     assert feats == {"news.mode": [], "release.base_cmd": False, "release.precheck_cmd": False, "strategy": False,
-                     "resources": False, "release.news_per_release": False}
+                     "resources": False, "release.news_per_release": False, "rnd": False}
     train = next(f for f in ls.visible_functions(feats) if f["id"] == "train")  # an older lean without the news limit
     assert "release.news_per_release" not in {p["key"] for p in train["params"]} | set(train["keys"])
     assert "resources" not in [f["id"] for f in ls.visible_functions(feats)]  # an older lean without [[resources]]
     funcs = ls.visible_functions(feats)
     assert "base_cmd" not in [f["id"] for f in funcs]
     assert not {"strategy", "strategy_release"} & {f["id"] for f in funcs}  # an older lean without [strategy]
+    assert "rnd" not in {f["id"] for f in funcs}  # an older lean without [rnd]
     release = next(f for f in funcs if f["id"] == "release")
     assert not {"release.precheck_cmd", "release.smoke_cmd"} & ({p["key"] for p in release["params"]} | set(release["keys"]))
     assert "release.precheck_cmd" in {p["key"] for p in next(f for f in ls.FUNCTIONS if f["id"] == "release")["params"]}
@@ -492,7 +493,8 @@ def _states(f):
         return [{}]
     params = {"watch": {"watch": "Один = 11111111-2222-3333-4444-555555555555"}, "people": {"people": "Анна Ким: Анна"},
               "base_cmd": {"base_cmd": "git rev-parse origin/main"},
-              "resources": {"resources": '[{"name": "vm", "capacity": 2, "stop_cmd": "true"}]'}}.get(f["id"], {})
+              "resources": {"resources": '[{"name": "vm", "capacity": 2, "stop_cmd": "true"}]'},
+              "rnd": {"charter": "docs/rnd.md"}}.get(f["id"], {})
     return [{"on": True, "params": params}, {"on": False}]
 
 
@@ -727,3 +729,23 @@ def test_strategy_per_day_shows_the_cooldown_default_and_is_not_frozen_by_other_
     p = next(x for st in snap["stations"] for f in st["functions"] if f["id"] == "strategy" for x in f["params"]
              if x["key"] == "strategy.strategy_per_day")
     assert p["value"] == 100 and not p.get("derived") and "strategy.strategy_per_day" in snap["explicit"]
+
+
+def test_rnd_lab_is_its_own_station_and_toggles_with_the_charter(ls, lean, setup, cfg_path, features):
+    assert features["rnd"] is True
+    f = ls.FUNC_BY_ID["rnd"]
+    assert f["station"] == "rnd" and [x["id"] for x in ls.FUNCTIONS][-1] == "rnd" and f["key"] == "rnd.enabled"
+    funcs = {x["id"]: x for s in setup.snapshot()["stations"] for x in s["functions"]}
+    assert funcs["rnd"]["on"] is False and funcs["rnd"]["values"]["rnd.max_cards"] == 3  # opt-in, defaults from lean
+    per_day = next(p for p in funcs["rnd"]["params"] if p["key"] == "rnd.study_per_day")
+    assert per_day["value"] == 24 and per_day.get("derived")
+    res = setup.preview({"rnd": {"on": True}})
+    assert not res["ok"] and any("устав" in e["message"] for e in res["errors"]), res
+    res = setup.apply({"rnd": {"on": True, "params": {"charter": "docs/lean_rnd_charter.md", "max_cards": 2}}})
+    assert res["ok"], res
+    data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    assert data["rnd"] == {"enabled": True, "charter": "docs/lean_rnd_charter.md", "max_cards": 2}
+    cfg = lean.load_config(cfg_path)
+    assert cfg.rnd["enabled"] and cfg.rnd["charter"] == "docs/lean_rnd_charter.md" and cfg.rnd["out_dir"] == "reports/rnd"
+    res = setup.apply({"rnd": {"on": False}})
+    assert res["ok"] and tomllib.loads(cfg_path.read_text(encoding="utf-8"))["rnd"]["enabled"] is False

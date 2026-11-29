@@ -33,7 +33,7 @@ replace (tmp + ``os.replace``, file mode preserved). Optional restart of the tec
 ``start`` (detached when hosted inside the dashboard, which ``stop`` itself shuts down).
 Features the installed ``lean.py`` lacks are hidden: news modes, ``[release] base_cmd``, ``precheck_cmd``/``smoke_cmd`` and ``[strategy]`` are detected by loading
 a synthetic config in a private temp directory (a bogus news mode accepted = news modes unsupported; ``[[resources]]``
-known = ``capacity = 0`` refused).
+known = ``capacity = 0`` refused; ``[rnd]`` known = ``max_cards = -1`` refused).
 
 CLI / Examples
 --------------
@@ -138,6 +138,8 @@ STATIONS = [
     {"id": "release", "n": 6, "title": "Выпуск", "explain": "Кто выкатывает проверенную версию."},
     {"id": "news", "n": 7, "title": "Новость", "explain": "Как пользователи узнают о выпуске."},
     {"id": "control", "n": 8, "title": "Контроль", "explain": "Андоны и панель потока."},
+    {"id": "rnd", "n": 9, "title": "R&D-лаборатория",
+     "explain": "Параллельно линии, вне её потока: изучает сделанное и предлагает, как продукту решать самому."},
 ]
 
 FUNCTIONS: list[dict] = [
@@ -416,6 +418,35 @@ FUNCTIONS: list[dict] = [
      "explain": "Страница линии: андон, станции, такт и вопросы людям.",
      "control": "toggle_value", "key": "dash.port", "on_if": "gt0", "off": 0, "on_default": 18790, "keys": ["dash.port"],
      "params": [{"name": "port", "key": "dash.port", "type": "int", "min": 1024, "max": 65535, "label": "Порт панели"}]},
+    # 9 R&D lab (a lane parallel to the line)
+    {"id": "rnd", "station": "rnd", "title": "R&D-лаборатория",
+     "explain": "Одноразовые исследования по уставу лаборатории: где продукт отдаёт решение человеку (спрашивает "
+                "сметчика), и какое правило по умолчанию с запасом и правом изменить заменит вопрос. Отчёты и прототипы — "
+                "только в своих папках, в production ничего не идёт; доказанные правила становятся карточками (тег, "
+                "proposed_by lean-rnd), которые проходят стратега и паузу владельца. Свой бюджет: не занимает слоты "
+                "исполнителей, проб и выпуска и уступает аккаунты конвейеру.",
+     "control": "toggle_bool", "key": "rnd.enabled", "feature": "rnd",
+     "keys": ["rnd.enabled", "rnd.charter", "rnd.out_dir", "rnd.notebooks_dir", "rnd.max_cards", "rnd.tag",
+              "rnd.max_minutes", "rnd.study_cooldown_minutes", "rnd.study_per_day"],
+     "params": [
+         {"name": "charter", "key": "rnd.charter", "type": "str", "label": "Устав лаборатории",
+          "hint": "путь от корня проекта; разделы «Миссия», «Метрика», «Исследования» (нумерованный список)"},
+         {"name": "out_dir", "key": "rnd.out_dir", "type": "str", "label": "Папка отчётов",
+          "hint": "отчёты <дата>_<тема>.md, от корня проекта"},
+         {"name": "notebooks_dir", "key": "rnd.notebooks_dir", "type": "str", "label": "Папка прототипов"},
+         {"name": "max_cards", "key": "rnd.max_cards", "type": "int", "min": 0, "max": 10,
+          "label": "Карточек из одного исследования, не больше"},
+         {"name": "tag", "key": "rnd.tag", "type": "str", "label": "Тег карточек"},
+         {"name": "max_minutes", "key": "rnd.max_minutes", "type": "number", "positive": True, "max": 1440,
+          "label": "Минут на исследование"},
+         {"name": "study_cooldown_minutes", "key": "rnd.study_cooldown_minutes", "type": "number", "positive": True,
+          "max": 1440, "label": "Минут между исследованиями"},
+         {"name": "study_per_day", "key": "rnd.study_per_day", "type": "int", "min": 1, "max": 1440,
+          "label": "Исследований в сутки, не больше", "derived_from": "rnd.study_cooldown_minutes",
+          "hint": "по умолчанию столько, сколько позволяет пауза: 24·60 / минут между исследованиями"},
+     ],
+     "requires": [{"if": {"rnd.enabled": [True]}, "need": {"rnd.charter": "nonempty"},
+                   "msg": "Лаборатории нужен устав: укажите документ с миссией, метрикой и очередью исследований"}]},
 ]
 
 FUNC_BY_ID = {f["id"]: f for f in FUNCTIONS}
@@ -474,7 +505,7 @@ def detect_features(lean) -> dict:
     """Which optional keys the installed lean.py understands. A bogus news mode accepted = news.mode unknown."""
     base = '[board]\nadapter = "external"\nurl = "http://127.0.0.1:9"\n'
     feats: dict = {"news.mode": [], "release.base_cmd": False, "release.precheck_cmd": False, "strategy": False,
-                   "resources": False, "release.news_per_release": False}
+                   "resources": False, "release.news_per_release": False, "rnd": False}
     if not _accepts(lean, base):
         return feats
     if not _accepts(lean, base + '[news]\nmode = "__lean_setup_probe__"\n'):
@@ -497,6 +528,8 @@ def detect_features(lean) -> dict:
     # [[resources]]: a lean that knows the table refuses capacity = 0 (an older one ignores it).
     res = '[[resources]]\nname = "probe"\ncapacity = {}\n'
     feats["resources"] = _accepts(lean, base + res.format(1)) and not _accepts(lean, base + res.format(0))
+    # [rnd]: a lean that knows the table refuses max_cards = -1 (an older one ignores unknown tables).
+    feats["rnd"] = _accepts(lean, base + '[rnd]\nmax_cards = 3\n') and not _accepts(lean, base + '[rnd]\nmax_cards = -1\n')
     return feats
 
 
@@ -506,7 +539,7 @@ def visible_functions(features: dict) -> list[dict]:
     modes = features.get("news.mode") or []
     for f in FUNCTIONS:
         feat = f.get("feature")
-        if feat in {"release.base_cmd", "strategy", "resources"} and not features.get(feat):
+        if feat in {"release.base_cmd", "strategy", "resources", "rnd"} and not features.get(feat):
             continue
         hidden = [p for p in f.get("params", []) if p.get("feature") and not features.get(p["feature"])]
         if hidden:  # params of keys the installed lean.py lacks: not shown, not written
@@ -540,7 +573,7 @@ def visible_functions(features: dict) -> list[dict]:
 def effective_values(cfg, raw: dict) -> dict:
     """Effective value of every catalogue key (defaults included) as the technologist sees it."""
     sections = {"limits": cfg.limits, "planner": cfg.planner, "release": cfg.release, "decider": cfg.decider,
-                "strategy": getattr(cfg, "strategy", {}),
+                "strategy": getattr(cfg, "strategy", {}), "rnd": getattr(cfg, "rnd", {}),
                 "news": cfg.news, "probes": cfg.probes, "executors": cfg.executors,
                 "board": cfg.raw.get("board", {}), "dash": cfg.raw.get("dash", {})}
     out: dict = {}
