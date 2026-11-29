@@ -1181,17 +1181,40 @@ def after_ids(t: dict) -> list:
 
 def after_blockers(t: dict, board_by_id: dict, seen: dict, now_: datetime) -> tuple:
     """(waits, missing) for a card's ``after`` field: ids of referenced cards not yet released (status released / done,
-    or a release proof of their current candidate) and ids no board card carries. Either non-empty = the card is not
-    dispatched (and is not counted as queue for the planner)."""
+    or a release proof of their current candidate) and ids that can never release — no board card carries them, or the
+    card is rejected (a wait on it would never end). Either non-empty = the card is not dispatched (and is not counted
+    as queue for the planner); ``missing`` is a violation."""
     waits, missing = [], []
     for dep in after_ids(t):
         d = board_by_id.get(dep)
-        if not isinstance(d, dict):
+        if not isinstance(d, dict) or d.get("status") == "rejected":
             missing.append(dep)
         elif d.get("status") not in {"released", "done"} \
                 and not release_proof(d, now_, (seen.get(dep) or {}).get("release_mark") if isinstance(seen, dict) else None):
             waits.append(dep)
     return waits, missing
+
+
+def after_cycle(t: dict, board_by_id: dict) -> list:
+    """Ids of an ``after`` chain leading back to the card itself through cards not yet released / done / rejected
+    (each waits for the next: none ever starts), ending with the card's own id; [] = no cycle."""
+    start, visited = t.get("id"), set()
+
+    def walk(cur: dict, path: list) -> list:
+        for dep in after_ids(cur):
+            d = board_by_id.get(dep)
+            if not isinstance(d, dict) or d.get("status") in {"released", "done", "rejected"}:
+                continue
+            if dep == start:
+                return path + [dep]
+            if dep in visited:
+                continue
+            visited.add(dep)
+            found = walk(d, path + [dep])
+            if found:
+                return found
+        return []
+    return walk(t, [])
 
 
 def after_wait_text(deps: list) -> str:
@@ -3544,7 +3567,9 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         if not isinstance(t, dict) or not t.get("id") or t.get("status") in KNOWN_STATUSES \
                 or t["id"] in ignore_ids or (t.get("workstream") or "") in ignore_streams:
             continue
-        parent = str(t.get("sliced_from") or "").strip()
+        # Only a remainder the line never saw in a known status is normalized: one a person moved out of the line
+        # (seen in open/ready/... before) keeps the person's status and is a violation line only.
+        parent = str(t.get("sliced_from") or "").strip() if t["id"] not in seen else ""
         violations.append(f"{t['id']}: неизвестный статус «{clip(t.get('status') or 'пусто', 40)}» — карточка вне конвейера; "
                           + ("остаток нарезки, перевожу в open" if parent else
                              "допустимо: " + ", ".join(sorted(KNOWN_STATUSES))))
@@ -4400,9 +4425,13 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     for t in queue:
         waits, missing = after_blockers(t, board_by_id, seen, now_)
         if missing:
-            violations.append(f"{t['id']}: в поле after указана карточка {', '.join(missing)}, которой нет на доске — не выдаю, "
-                              "исправьте after")
+            violations.append(f"{t['id']}: в поле after указана карточка {', '.join(missing)}, которой нет на доске или она снята "
+                              "(rejected) — не выдаю, исправьте after")
             continue
+        cycle = after_cycle(t, board_by_id) if waits else []
+        if cycle:
+            violations.append(f"{t['id']}: цикл в поле after ({' → '.join([t['id'], *cycle])}) — ни одна карточка цикла не "
+                              "стартует, исправьте after")
         if waits:
             after_waits[t["id"]] = waits
             continue

@@ -8381,6 +8381,37 @@ def test_unknown_status_is_a_violation_and_a_sliced_remainder_is_normalized(tmp_
     assert any(x.startswith("наблюдение · normalize_status rest") for x in done2) and not w2.writes, done2
 
 
+def test_after_cycle_and_rejected_reference_are_violations(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    cfg.limits["in_progress"] = 3
+    a1 = {"id": "a1", "version": 1, "status": "open", "title": "А", "criterion": "к", "after": "b1"}
+    b1 = {"id": "b1", "version": 1, "status": "open", "title": "Б", "criterion": "к", "after": ["a1"]}
+    free = {"id": "f", "version": 1, "status": "open", "title": "Свободная", "criterion": "к"}
+    a = mod.assess({"tasks": [a1, b1, free], "entries": []}, cfg, state)
+    assert [x["task_id"] for x in a.actions if x["type"] == "dispatch"] == ["f"], a.actions
+    assert any(v.startswith("a1: цикл в поле after (a1 → b1 → a1)") for v in a.violations), a.violations
+    assert any(v.startswith("b1: цикл в поле after (b1 → a1 → b1)") for v in a.violations), a.violations
+    # A chain through a released card is no cycle: the waiting card is dispatched once its reference is released.
+    a = mod.assess({"tasks": [a1, dict(b1, status="released")], "entries": []}, cfg, state)
+    assert not any("цикл" in v for v in a.violations) and [x["task_id"] for x in a.actions if x["type"] == "dispatch"] == ["a1"]
+    # A plain wait (reference in work, no way back) is no cycle either.
+    a = mod.assess({"tasks": [a1, dict(b1, status="in_progress", after="")], "entries": []}, cfg, state)
+    assert not any("цикл" in v for v in a.violations) and a.metrics["after_waits"] == {"a1": ["b1"]}
+    # A rejected reference never releases: a violation, not a silent endless wait.
+    a = mod.assess({"tasks": [a1, dict(b1, status="rejected", after="")], "entries": []}, cfg, state)
+    assert any(v.startswith("a1: в поле after указана карточка b1") and "rejected" in v for v in a.violations), a.violations
+    assert not any(x["type"] == "dispatch" for x in a.actions) and a.metrics["after_waits"] == {}
+
+
+def test_sliced_remainder_a_person_moved_out_of_the_line_is_not_normalized(tmp_path):
+    mod, cfg, state = _enforced_offline(tmp_path)
+    rest = {"id": "rest", "version": 4, "status": "open", "title": "Остаток", "criterion": "к", "sliced_from": "p"}
+    mod.assess({"tasks": [rest], "entries": []}, cfg, state)  # the line saw it in open
+    a = mod.assess({"tasks": [dict(rest, status="cancelled", version=5)], "entries": []}, cfg, state)
+    assert any(v.startswith("rest: неизвестный статус «cancelled»") and "допустимо:" in v for v in a.violations), a.violations
+    assert not any(x["type"] == "normalize_status" for x in a.actions), a.actions
+
+
 def test_executor_brief_of_a_probe_return_asks_for_a_class_fix(tmp_path):
     mod, cfg, state = _offline(tmp_path)
     card = {"id": "x", "criterion": "к", "status": "in_progress"}
