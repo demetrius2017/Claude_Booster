@@ -48,6 +48,13 @@ HTTP (127.0.0.1 only): ``GET /setup`` page, ``GET /api/setup`` catalogue + value
 (diff + validation), ``POST /api/setup/apply``. POST needs the header ``X-Lean-Setup-Token`` with the token served
 inside the page, a JSON body and a loopback Host/Origin (no CORS headers are ever sent): other local pages cannot
 change the configuration. A refused preview/apply answers 422 with the same JSON body (``ok: false``, ``errors``).
+Project documents (same Host/Origin rules; the save also needs the token): ``GET /api/setup/docs`` →
+``{"docs": [{id, title, path, text, sha, sections: [{name, level, body, role}], missing, required, error}]}`` for
+``strategy.path`` (mission, vision, strategy; when ``[strategy]`` is on or the path is set) and ``rnd.charter``;
+``POST /api/setup/docs/save`` ``{id, text, base_sha}`` → 200 saved (backup ``<doc>.bak-…`` next to it, last 10, atomic
+replace, new sha), 409 changed on disk since ``base_sha`` (body has the current document), 422 a required section
+missing / empty / over 200 KB, 403 a path resolving outside the project root. No restart: lean rereads both files
+on every use.
 The page loads its fonts from Google Fonts; offline it falls back to system fonts, nothing else leaves the machine. ``SetupApp.handle(method, path, headers, body, port)`` and ``register(handler_cls, app)``
 let ``lean_dash.py`` mount the same page on the dashboard.
 
@@ -62,7 +69,8 @@ those entries are lost then; the backup keeps them). «Общие ресурсы
 ENV / Files
 -----------
 No environment variables. Reads/writes only the given config, its backups and a short-lived
-``.lean_setup-check-*.toml`` next to it during validation. Imports ``lean.py`` from this directory.
+``.lean_setup-check-*.toml`` next to it during validation, plus the strategy document and R&D charter the config
+names (inside the project root) and their backups. Imports ``lean.py`` from this directory.
 """
 from __future__ import annotations
 
@@ -93,6 +101,7 @@ BACKUP_KEEP = 10
 BACKUP_INFIX = ".bak-"
 CHECK_PREFIX = ".lean_setup-check-"
 MAX_BODY = 256 * 1024
+DOC_MAX_BYTES = 200 * 1024       # a strategy document or charter edited from the page
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 NEWS_MODES = ("in_release", "after_release", "draft")
 RESOURCE_KEYS = ("name", "capacity", "start_cmd", "stop_cmd", "check_cmd", "idle_stop_minutes", "hint", "cleanup_cmd",
@@ -1392,18 +1401,153 @@ class Setup:
             return res
 
     def backup(self) -> Path:
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        dest = self.path.with_name(f"{self.path.name}{BACKUP_INFIX}{stamp}")
-        n = 1
-        while dest.exists():
-            dest = self.path.with_name(f"{self.path.name}{BACKUP_INFIX}{stamp}-{n}")
-            n += 1
-        dest.write_bytes(self.path.read_bytes())
-        rotate_backups(self.path)
-        return dest
+        return backup_file(self.path)
 
     def run_restart(self) -> dict:
         return self.restarter(self.path)
+
+    # project documents: strategy (mission, vision, strategy) and the R&D charter
+    def _doc_specs(self, cfg) -> list[dict]:
+        specs = []
+        strat = getattr(cfg, "strategy", None) or {}
+        if self.features.get("strategy") and (strat.get("enabled") or str(strat.get("path") or "").strip()):
+            specs.append({"id": "strategy", "title": "Миссия, видение, стратегия", "key": "strategy.path",
+                          "rel": str(strat.get("path") or "").strip(),
+                          "stems": getattr(self.lean, "STRATEGY_STEMS", {}), "check": getattr(self.lean, "strategy_sections", None),
+                          "enabled": bool(strat.get("enabled"))})
+        rnd = getattr(cfg, "rnd", None) or {}
+        if self.features.get("rnd") and str(rnd.get("charter") or "").strip():
+            specs.append({"id": "rnd", "title": "Устав R&D", "key": "rnd.charter", "rel": str(rnd["charter"]).strip(),
+                          "stems": getattr(self.lean, "RND_STEMS", {}), "check": getattr(self.lean, "rnd_sections", None),
+                          "enabled": bool(rnd.get("enabled"))})
+        return specs
+
+    @staticmethod
+    def _doc_file(cfg, rel: str) -> Path:
+        """The document's resolved path inside the project root; SetupError(code 403) for an empty or escaping path."""
+        if not rel:
+            raise SetupError("путь к документу не задан", code=403)
+        root = Path(cfg.root).resolve()
+        f = (root / rel).resolve()
+        if Path(rel).is_absolute() or not f.is_relative_to(root):
+            raise SetupError(f"{rel}: путь вне проекта — документ не читается и не сохраняется отсюда", code=403)
+        return f
+
+    def _doc_view(self, cfg, spec: dict) -> dict:
+        view = {"id": spec["id"], "title": spec["title"], "key": spec["key"], "path": spec["rel"], "enabled": spec["enabled"],
+                "required": list(spec["stems"]), "text": "", "sha": "", "exists": False, "sections": [], "missing": [],
+                "error": "", "editable": False}
+        try:
+            f = self._doc_file(cfg, spec["rel"])
+        except SetupError as error:
+            view["error"] = str(error)
+            return view
+        if f.exists():
+            try:
+                raw = f.read_bytes()
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                view["error"] = f"{spec['rel']}: не UTF-8 — правьте файл вручную"
+                return view
+            except OSError as error:
+                view["error"] = f"{spec['rel']} не читается: {error}"
+                return view
+            if len(raw) > DOC_MAX_BYTES:
+                view["error"] = f"{spec['rel']}: больше {DOC_MAX_BYTES // 1024} КБ — правьте файл вручную"
+                return view
+            view.update(text=text, sha=sha(text), exists=True)
+        view["editable"] = True
+        view["sections"] = doc_sections(view["text"], spec["stems"])
+        view["missing"] = list(spec["check"](view["text"])) if spec["check"] else []
+        return view
+
+    def docs(self) -> dict:
+        _, _, cfg, _ = self.read()
+        return {"project": cfg.name, "docs": [self._doc_view(cfg, s) for s in self._doc_specs(cfg)],
+                "strategy_feature": bool(self.features.get("strategy")), "max_bytes": DOC_MAX_BYTES}
+
+    def save_doc(self, doc_id: str, text: Any, base_sha: Any) -> tuple[int, dict]:
+        """(HTTP code, body). 200 saved; 404 unknown id; 403 path outside the project; 409 changed on disk since
+        base_sha (body carries the current document); 422 text refused (missing required sections, empty, too big)."""
+        if not isinstance(text, str) or not isinstance(base_sha, str):
+            return 400, {"ok": False, "error": "нужны поля text и base_sha (строки)"}
+        text = text.replace("\r\n", "\n")
+        with self.lock:
+            _, _, cfg, _ = self.read()
+            spec = next((s for s in self._doc_specs(cfg) if s["id"] == doc_id), None)
+            if spec is None:
+                return 404, {"ok": False, "error": f"документ «{doc_id}» не настроен в lean.toml"}
+            try:
+                f = self._doc_file(cfg, spec["rel"])
+            except SetupError as error:
+                return 403, {"ok": False, "error": str(error)}
+            current = self._doc_view(cfg, spec)
+            if not current["editable"]:
+                return 422, {"ok": False, "error": current["error"], "doc": current}
+            if current["sha"] != base_sha:
+                return 409, {"ok": False, "error": f"{spec['rel']} изменился на диске после открытия — загрузите текущую версию",
+                             "doc": current}
+            size = len(text.encode("utf-8"))
+            if size > DOC_MAX_BYTES:
+                return 422, {"ok": False, "error": f"документ больше {DOC_MAX_BYTES // 1024} КБ ({size // 1024} КБ) — сократите"}
+            if not text.strip():
+                return 422, {"ok": False, "error": "документ пуст — пустой документ останавливает работу, которая на нём держится"}
+            missing = list(spec["check"](text)) if spec["check"] else []
+            if missing:
+                names = ", ".join(f"«{m}»" for m in missing)
+                return 422, {"ok": False, "missing": missing,
+                             "error": f"нет {'раздела' if len(missing) == 1 else 'разделов'} {names} — нужен заголовок Markdown "
+                                      f"с этим словом (например «## {missing[0]}»)"}
+            if text == current["text"]:
+                return 200, {"ok": True, "written": False, "note": "изменений нет", "doc": current}
+            backup = str(backup_file(f)) if f.exists() else ""
+            f.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(f, text)
+            return 200, {"ok": True, "written": True, "backup": backup, "doc": self._doc_view(cfg, spec)}
+
+
+def backup_file(path: Path) -> Path:
+    """Timestamped copy ``<name>.bak-YYYYmmdd-HHMMSS`` next to ``path``; keeps the last BACKUP_KEEP."""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = path.with_name(f"{path.name}{BACKUP_INFIX}{stamp}")
+    n = 1
+    while dest.exists():
+        dest = path.with_name(f"{path.name}{BACKUP_INFIX}{stamp}-{n}")
+        n += 1
+    dest.write_bytes(path.read_bytes())
+    rotate_backups(path)
+    return dest
+
+
+HEADING_RE = re.compile(r"^[ \t]{0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
+
+
+def doc_sections(text: str, stems: dict) -> list[dict]:
+    """H1/H2 sections of a Markdown document: [{"name", "level", "body", "role"}]. ``body`` runs to the next H1/H2
+    (deeper headings stay inside). ``role`` names the required section the heading stands for (e.g. «Миссия»), or
+    «Ценности» (optional); each role goes to one section: an H2 that starts with the word, else the first H2 naming it,
+    else an H1 (a title like «# Миссия, видение, стратегия …» does not take the role from «## Миссия — …»)."""
+    stems = {**stems, "Ценности": ("ценност", "values")}
+    lines, out, fence = (text or "").split("\n"), [], False
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith(("```", "~~~")):
+            fence = not fence
+            continue
+        m = None if fence else HEADING_RE.match(line)
+        if m and len(m.group(1)) <= 2:
+            out.append({"name": m.group(2).strip(), "level": len(m.group(1)), "start": i, "role": ""})
+    for n, sec in enumerate(out):
+        end = out[n + 1]["start"] if n + 1 < len(out) else len(lines)
+        sec["body"] = "\n".join(lines[sec.pop("start") + 1:end]).strip("\n")
+    for role, words in stems.items():
+        pat = re.compile(r"(?<!\w)(?:" + "|".join(words) + ")", re.I)
+        cands = [s for s in out if not s["role"] and pat.search(s["name"])]
+        lead = [s for s in cands if pat.match(s["name"].lstrip("«\"'* "))]
+        h2 = [s for s in cands if s["level"] == 2]
+        pick = ([s for s in lead if s["level"] == 2] or h2 or lead or cands or [None])[0]
+        if pick is not None:
+            pick["role"] = role
+    return out
 
 
 def backups_of(path: Path) -> list[Path]:
@@ -1490,7 +1634,8 @@ class SetupApp:
     def handle(self, method: str, path: str, headers, body: bytes, port: int):
         """(code, content type, body) for setup paths; None for anything else (the host server handles it)."""
         path = path.split("?", 1)[0]
-        if path not in {"/setup", "/api/setup", "/api/setup/preview", "/api/setup/apply"}:
+        if path not in {"/setup", "/api/setup", "/api/setup/preview", "/api/setup/apply", "/api/setup/docs",
+                        "/api/setup/docs/save"}:
             return None
         if not self._origin_ok(headers, port):
             return self._json(403, {"error": "доступ только с этой машины (127.0.0.1)"})
@@ -1505,7 +1650,12 @@ class SetupApp:
                 return self._json(200, self.setup.snapshot())
             except Exception as error:  # noqa: BLE001
                 return self._json(500, {"error": str(error)})
-        if method != "POST" or path == "/api/setup":
+        if method == "GET" and path == "/api/setup/docs":
+            try:
+                return self._json(200, self.setup.docs())
+            except Exception as error:  # noqa: BLE001
+                return self._json(500, {"error": str(error)})
+        if method != "POST" or path in {"/api/setup", "/api/setup/docs"}:
             return self._json(405, {"error": "метод не поддерживается"})
         if not secrets.compare_digest(headers.get("X-Lean-Setup-Token") or "", self.token):
             return self._json(403, {"error": "нет ключа страницы — откройте настройку заново"})
@@ -1517,6 +1667,14 @@ class SetupApp:
             return self._json(400, {"error": "тело запроса — не JSON"})
         if not isinstance(data, dict):
             return self._json(400, {"error": "тело запроса — объект"})
+        if path == "/api/setup/docs/save":
+            try:
+                code, res = self.setup.save_doc(str(data.get("id") or ""), data.get("text"), data.get("base_sha"))
+            except SetupError as error:
+                code, res = 422, {"ok": False, "error": str(error)}
+            except Exception as error:  # noqa: BLE001
+                code, res = 500, {"ok": False, "error": f"внутренняя ошибка настройки: {error}"}
+            return self._json(code, res)
         req = data.get("functions") or {}
         try:
             if path == "/api/setup/preview":

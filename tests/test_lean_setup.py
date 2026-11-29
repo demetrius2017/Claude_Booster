@@ -749,3 +749,131 @@ def test_rnd_lab_is_its_own_station_and_toggles_with_the_charter(ls, lean, setup
     assert cfg.rnd["enabled"] and cfg.rnd["charter"] == "docs/lean_rnd_charter.md" and cfg.rnd["out_dir"] == "reports/rnd"
     res = setup.apply({"rnd": {"on": False}})
     assert res["ok"] and tomllib.loads(cfg_path.read_text(encoding="utf-8"))["rnd"]["enabled"] is False
+
+
+# ── project documents: mission, vision, strategy; R&D charter ────────
+
+STRATEGY_DOC = """# Миссия, видение, стратегия Пробы
+
+Вводный абзац.
+
+## Миссия — зачем продукт существует
+Сметчик получает точную смету.
+
+## Видение
+Ноль ручных правок.
+
+## Стратегия — каким путём идём
+Сначала точность.
+
+### Что не делаем
+Украшения.
+
+## Как фильтровать (миссия → видение → стратегия)
+По порядку.
+"""
+
+
+@pytest.fixture
+def doc_setup(ls, lean, features, cfg_path):
+    text = cfg_path.read_text(encoding="utf-8") + '\n[strategy]\nenabled = true\npath = "docs/strategy.md"\n'
+    cfg_path.write_text(text, encoding="utf-8")
+    doc = cfg_path.parent.parent / "docs" / "strategy.md"
+    doc.parent.mkdir()
+    doc.write_text(STRATEGY_DOC, encoding="utf-8")
+    return ls.Setup(cfg_path, lean=lean, restarter=lambda p: {"ok": True, "steps": []}, features=features), doc
+
+
+def test_docs_read_returns_sections_with_roles(doc_setup):
+    setup, doc = doc_setup
+    res = setup.docs()
+    d = next(x for x in res["docs"] if x["id"] == "strategy")
+    assert d["path"] == "docs/strategy.md" and d["text"] == STRATEGY_DOC and d["missing"] == [] and d["sha"]
+    roles = {s["role"]: s for s in d["sections"] if s["role"]}
+    assert set(roles) == {"Миссия", "Видение", "Стратегия"}  # no «Ценности» in this document
+    assert roles["Миссия"]["name"].startswith("Миссия —") and roles["Миссия"]["body"] == "Сметчик получает точную смету."
+    assert "### Что не делаем" in roles["Стратегия"]["body"]  # deeper headings stay inside their H2
+    assert d["sections"][0]["level"] == 1 and d["sections"][0]["role"] == ""  # the title does not take «Миссия»
+    assert not any(x["id"] == "rnd" for x in res["docs"])  # no charter configured
+
+
+def test_docs_save_writes_backup_and_new_sha(ls, doc_setup):
+    setup, doc = doc_setup
+    d = setup.docs()["docs"][0]
+    new = d["text"] + "\n## Ценности\nЧестность цифр.\n"
+    code, res = setup.save_doc("strategy", new, d["sha"])
+    assert code == 200 and res["ok"] and res["written"] and res["doc"]["sha"] == ls.sha(new)
+    assert doc.read_text(encoding="utf-8") == new
+    backups = ls.backups_of(doc)
+    assert len(backups) == 1 and backups[0].read_text(encoding="utf-8") == STRATEGY_DOC and backups[0].name.startswith("strategy.md.bak-")
+    assert any(s["role"] == "Ценности" for s in res["doc"]["sections"])
+
+
+def test_docs_save_stale_sha_is_409_with_current_text(doc_setup):
+    setup, doc = doc_setup
+    d = setup.docs()["docs"][0]
+    doc.write_text(STRATEGY_DOC + "\nправка из редактора\n", encoding="utf-8")
+    code, res = setup.save_doc("strategy", STRATEGY_DOC + "\nмоя правка\n", d["sha"])
+    assert code == 409 and not res["ok"] and "правка из редактора" in res["doc"]["text"]
+    assert doc.read_text(encoding="utf-8").endswith("правка из редактора\n")
+
+
+def test_docs_save_missing_section_or_empty_is_422(ls, doc_setup):
+    setup, doc = doc_setup
+    d = setup.docs()["docs"][0]
+    code, res = setup.save_doc("strategy", "# Документ\n\n## Миссия\nА.\n\n## Стратегия\nБ.\n", d["sha"])
+    assert code == 422 and res["missing"] == ["Видение"] and "«Видение»" in res["error"]
+    code, res = setup.save_doc("strategy", "   \n", d["sha"])
+    assert code == 422
+    code, res = setup.save_doc("strategy", "## Миссия\n## Видение\n## Стратегия\n" + "я" * (ls.DOC_MAX_BYTES // 2), d["sha"])
+    assert code == 422 and "КБ" in res["error"]
+    assert doc.read_text(encoding="utf-8") == STRATEGY_DOC and not ls.backups_of(doc)
+
+
+def test_docs_path_escaping_the_project_is_refused(ls, doc_setup, tmp_path):
+    setup, doc = doc_setup
+    outside = tmp_path / "outside.md"
+    outside.write_text(STRATEGY_DOC, encoding="utf-8")
+    doc.unlink()
+    doc.symlink_to(outside)  # the loader refuses «..»; a symlink is the remaining way out of the root
+    d = setup.docs()["docs"][0]
+    assert not d["editable"] and "вне проекта" in d["error"] and d["text"] == ""
+    code, res = setup.save_doc("strategy", STRATEGY_DOC + "x", ls.sha(STRATEGY_DOC))
+    assert code == 403 and outside.read_text(encoding="utf-8") == STRATEGY_DOC
+    code, _ = setup.save_doc("other", STRATEGY_DOC, "")
+    assert code == 404
+
+
+def test_docs_http_get_and_save_need_loopback_and_token(ls, doc_setup):
+    setup, doc = doc_setup
+    srv = ls.make_server(ls.SetupApp(setup, token="tok-9"), 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        status, data = _req(srv, "GET", "/api/setup/docs")
+        d = json.loads(data)["docs"][0]
+        assert status == 200 and d["id"] == "strategy" and d["sections"]
+        assert _req(srv, "GET", "/api/setup/docs", headers={"Host": "rebind.example"})[0] == 403
+        body = {"id": "strategy", "text": STRATEGY_DOC + "\nновое\n", "base_sha": d["sha"]}
+        ok = {"Content-Type": "application/json", "X-Lean-Setup-Token": "tok-9"}
+        assert _req(srv, "POST", "/api/setup/docs/save", body, {"Content-Type": "application/json"})[0] == 403
+        assert _req(srv, "POST", "/api/setup/docs/save", body, {**ok, "Origin": "http://evil.example"})[0] == 403
+        assert _req(srv, "POST", "/api/setup/docs/save", body, {**ok, "Host": "evil.example:80"})[0] == 403
+        assert doc.read_text(encoding="utf-8") == STRATEGY_DOC
+        status, data = _req(srv, "POST", "/api/setup/docs/save", body, ok)
+        assert status == 200 and json.loads(data)["written"] and doc.read_text(encoding="utf-8").endswith("новое\n")
+        status, data = _req(srv, "POST", "/api/setup/docs/save", body, ok)  # same base sha again
+        assert status == 409 and json.loads(data)["doc"]["text"].endswith("новое\n")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_rnd_charter_listed_and_its_sections_enforced(ls, lean, features, cfg_path):
+    cfg_path.write_text(cfg_path.read_text(encoding="utf-8") + '\n[rnd]\nenabled = true\ncharter = "docs/rnd.md"\n', encoding="utf-8")
+    setup = ls.Setup(cfg_path, lean=lean, features=features)
+    d = next(x for x in setup.docs()["docs"] if x["id"] == "rnd")
+    assert d["exists"] is False and d["editable"] and d["sha"] == "" and d["required"] == ["Миссия", "Метрика", "Исследования"]
+    code, res = setup.save_doc("rnd", "# Устав\n## Миссия\nА\n", "")
+    assert code == 422 and res["missing"] == ["Метрика", "Исследования"]
+    code, res = setup.save_doc("rnd", "# Устав\n## Миссия\nА\n## Метрика\nБ\n## Исследования\n1. Первое\n", "")
+    assert code == 200 and (cfg_path.parent.parent / "docs" / "rnd.md").is_file() and res["backup"] == ""
