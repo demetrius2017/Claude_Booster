@@ -2590,7 +2590,11 @@ KIND_DISPUTE_RE = re.compile(r"это\s+изменение|\b\w*kind\w*\s*[=:]\s
 # Anything that says the behaviour on the base is wrong, or that product code was changed for the result: a real FAIL.
 BEHAVIOUR_FAIL_RE = re.compile(
     r"\bне\s+(?:проходит|выполня\w*|выполнен\w*|работает|совпада\w*|отобража\w*|сохраня\w*|открыва\w*|считает\w*|"
-    r"находит\w*|показыва\w*|возвраща\w*|соответствует\s+критери\w*)"
+    r"находит\w*|показыва\w*|возвраща\w*|соответствует\s+критери\w*|доказан\w*|подтвержд\w*|найден\w*|обнаружен\w*|"
+    r"проверен\w*|получен\w*|загружа\w*|загружен\w*|сход\w*|прош\w*)"
+    r"|нет\s+(?:доказательств|подтвержден|замер|данных|файл)|отсутству\w*|пуст\w*|не\s+хватает"
+    r"|mismatch|\berror\b|\w+error\b|\bwrong\b|incorrect|\bfailed\b|\bfailure\b|does\s*n[o']t|\bnot\s+(?:pass|match|found|"
+    r"work|hold|met)|missing|expected.{0,40}?\bgot\b"
     r"|расхожд\w*|ошибк\w*(?!\s+(?:классификац|вида))|неверн\w*|неправильн\w*|сломан\w*|регресс\w*|ожида\w*.{0,40}?получ\w*"
     r"|exit\s*(?:code\s*)?[=:]?\s*[1-9]|\bhttp\s*[45]\d\d\b|\b5\d\d\b|traceback|exception"
     r"|измен[её]н\w*\s+(?:код|файл)|правк\w*\s+кода|git\s+diff\s+\S*\s*(?:не\s+пуст|показ)", re.IGNORECASE)
@@ -2608,7 +2612,7 @@ def already_passing_close(cfg: Config, t: dict, audits: list, have: dict, hold_t
     may not). Every condition is explicit: kind check (no news_title / news_for, no product probes on its version), the
     base verification in result or lean_note, evidence, and every objection a work-kind dispute — each FAIL audit on its
     candidate or base (ui/api FAILs are behavioural by definition) and, for a hold, the executor's blocker. At least one
-    objection must exist; an inconclusive probe (НЕ ПРОВЕРЕНО) on that version keeps the card where it is."""
+    independent result-probe FAIL on that version must exist (a hold alone never closes); an inconclusive probe (НЕ ПРОВЕРЕНО) on that version keeps the card where it is."""
     if not isinstance(t, dict) or work_kind(cfg, t) != "check" or not result_kind(cfg, t) or kind_conflict(t, have):
         return ""
     if not any(ALREADY_PASSES_RE.search(collapse(t.get(k))) for k in ("result", "lean_note")):
@@ -2632,12 +2636,12 @@ def already_passing_close(cfg: Config, t: dict, audits: list, have: dict, hold_t
                 or not kind_dispute_only(" ".join(collapse(a.get(k)) for k in ("result", "next"))):
             return ""
         objections.append(aid or "аудит")
+    if not objections:
+        return ""  # an independent probe must have looked at this version: the executor's own words never close a card
     if hold_text:
         if not kind_dispute_only(hold_text) and not (collapse(hold_text).startswith("Конвейер:") and objections):
             return ""  # the executor's own hold disputes something else; lean's own hold counts only with the FAIL
         objections.append("hold исполнителя" if not collapse(hold_text).startswith("Конвейер:") else "hold конвейера")
-    if not objections:
-        return ""
     return "критерий уже выполняется на рабочей основе (вид работы check, доказательства есть); единственное возражение — " \
            f"о виде работы ({', '.join(objections[:3])})"
 

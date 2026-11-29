@@ -9308,6 +9308,10 @@ def test_already_passing_check_with_only_a_kind_dispute_fail_closes_done(tmp_pat
 @pytest.mark.parametrize("change,entries,why", [
     ({}, [_kind_fail(result="это изменение; кроме того расчёт не совпадает с эталоном")], "behavioural FAIL beside the dispute"),
     ({}, [_kind_fail(result="это изменение: изменён код продукта ради результата")], "product code was changed"),
+    ({}, [_kind_fail(result="это изменение (work_kind=change); критерий не доказан: замера нет")], "criterion not proven"),
+    ({}, [_kind_fail(result="это изменение; доказательства отсутствуют")], "evidence missing"),
+    ({}, [_kind_fail(result="это изменение; readback mismatch, AssertionError")], "english failure wording"),
+    ({}, [_kind_fail(result="это изменение; QF не найден в ответе")], "not found"),
     ({}, [_kind_fail(), _kind_fail(probe="api", result="ответ 200, поле пустое", nxt="исправить", n=2)], "a product-probe FAIL"),
     ({}, [_kind_fail(), dict(_kind_fail(n=3), verdict="НЕ ПРОВЕРЕНО", result="стенд недоступен")], "an inconclusive probe"),
     ({}, [_kind_fail(cand="v41", result="на основе readback не совпадает: ожидали 12, получили 11")], "a FAIL on the base"),
@@ -9329,9 +9333,13 @@ def test_already_passing_hold_on_a_kind_dispute_closes_instead_of_asking_the_own
                     "классификация: это не проверка, а правка?"):
         st = mod.State(tmp_path / f"s{abs(hash(blocker))}")
         card = _passing_card(status="hold", blocker=blocker, blocker_owner="владелец", due="2026-12-01")
-        a = _assess_two(mod, cfg, st, card, [])
+        a = _assess_two(mod, cfg, st, card, [_kind_fail()])
         assert [x["type"] for x in a.actions if x.get("task_id") == "rb"] == ["close_passing"], (blocker, a.actions)
         assert not any(q["task_id"] == "rb" for q in a.asks), a.asks
+        # The executor's own words alone (no independent probe on this version) never close the card.
+        st0 = mod.State(tmp_path / f"alone{abs(hash(blocker))}")
+        a0 = _assess_two(mod, cfg, st0, card, [])
+        assert not any(x["type"] == "close_passing" for x in a0.actions), (blocker, a0.actions)
     # A hold disputing something real stays the owner's.
     st = mod.State(tmp_path / "real")
     card = _passing_card(status="hold", blocker="нужен доступ к стенду: readback не совпадает", blocker_owner="владелец",
