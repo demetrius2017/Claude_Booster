@@ -2394,7 +2394,7 @@ def test_release_proof_rules():
 def test_owner_mode_keeps_release_to_the_owner(tmp_path):
     mod, cfg, state = _offline(tmp_path, "idle_minutes = 60")
     assert cfg.release == {"mode": "owner", "cmd": "", "windows_note": "", "defer_minutes": 30, "batch": 1, "base_cmd": "",
-                           "precheck_cmd": "", "smoke_cmd": ""}
+                           "precheck_cmd": "", "smoke_cmd": "", "news_per_release": 0}
     card = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1", "released_at": "2026-01-01T10:00:00+00:00"}
     a = mod.assess({"tasks": [card], "entries": _probe_audits("r1", "v1")}, cfg, state)
     assert [x["type"] for x in a.actions] == ["release_ok"]
@@ -3251,6 +3251,9 @@ def test_release_batch_one_keeps_one_card_per_run(tmp_path):
     ('[release]\nmode = "executor"\nbatch = true', "release.batch"),
     ('[release]\nmode = "cmd"\ncmd = "deploy.sh"\nbatch = 2', "только при mode = \"executor\""),
     ('[release]\nbatch = 3', "только при mode = \"executor\""),
+    ('[release]\nmode = "executor"\nbatch = 2\nnews_per_release = -1', "release.news_per_release"),
+    ('[release]\nmode = "executor"\nbatch = 2\nnews_per_release = "1"', "release.news_per_release"),
+    ('[release]\nmode = "executor"\nbatch = 2\nnews_per_release = true', "release.news_per_release"),
 ])
 def test_release_batch_config_validation(tmp_path, toml, needle):
     with pytest.raises(Exception) as info:
@@ -3349,6 +3352,124 @@ def test_release_train_mates_on_one_combined_version_ship_in_one_run(tmp_path):
     runs = [[y["task_id"] for y in x.get("cards", [{"task_id": x["task_id"]}])] for x in res.actions if x["type"] == "release"]
     # m is deployed once, for exactly its mates; c and d form the second train.
     assert runs == [["a", "b"], ["c", "d"]]
+
+
+# --- Release train: [release] news_per_release = N ---------------------------------------------------------------
+
+def _news_train(tmp_path, cap, batch=2, slots=2):
+    toml = f'[release]\nmode = "executor"\nbatch = {batch}\n' + (f"news_per_release = {cap}\n" if cap is not None else "")
+    return _offline(tmp_path, f"ready = 8\nrelease_slots = {slots}", extra_toml=toml)
+
+
+def _news_cards(spec):
+    """spec: [(id, priority, "news" | "skip" | "")] -> (cards, PASS entries) on candidates v<id>."""
+    cards = []
+    for tid, prio, news in spec:
+        t = {"id": tid, "version": 1, "status": "ready", "title": tid, "candidate": f"v{tid}", "priority": prio}
+        if news == "news":
+            t["news_title"] = f"Новость {tid}"
+        elif news == "skip":
+            t["news_skip"] = "рефакторинг"
+        cards.append(t)
+    return cards, [e for t in cards for e in _probe_audits(t["id"], t["candidate"])]
+
+
+def _news_runs(res):
+    return [[y["task_id"] for y in x.get("cards", [{"task_id": x["task_id"]}])] for x in res.actions if x["type"] == "release"]
+
+
+def test_news_per_release_splits_two_news_cards_into_two_runs(tmp_path):
+    mod, cfg, state = _news_train(tmp_path, 1)
+    assert cfg.release["news_per_release"] == 1
+    cards, ent = _news_cards([("a", "P1", "news"), ("b", "P2", "news")])
+    assert _news_runs(mod.assess({"tasks": cards, "entries": ent}, cfg, state)) == [["a"], ["b"]]
+    one = mod.brief_release(cfg, cards[0], "va", "lean")
+    assert "Лимит новостей: один выпуск несёт не больше 1 карточки с новостью" in one and "включая изменения других карточек" in one
+    doc = mod.brief_release(_news_train(tmp_path / "zero", 0)[1], cards[0], "va", "lean")
+    assert "Лимит новостей" not in doc
+
+
+def test_news_per_release_zero_keeps_combining_news_cards(tmp_path):
+    for cap in (None, 0):
+        mod, cfg, state = _news_train(tmp_path / str(cap), cap)
+        cards, ent = _news_cards([("a", "P1", "news"), ("b", "P2", "news")])
+        assert _news_runs(mod.assess({"tasks": cards, "entries": ent}, cfg, state)) == [["a", "b"]]
+
+
+def test_news_per_release_ignores_news_skip_cards(tmp_path):
+    mod, cfg, state = _news_train(tmp_path, 1, batch=3, slots=1)
+    cards, ent = _news_cards([("a", "P1", "news"), ("b", "P2", "skip"), ("c", "P3", "skip")])
+    assert _news_runs(mod.assess({"tasks": cards, "entries": ent}, cfg, state)) == [["a", "b", "c"]]
+    brief = mod.brief_release_batch(cfg, [(t, t["candidate"]) for t in cards], {}, "lean")
+    assert "Лимит новостей: в одной версии выпуска не больше 1 карточки с новостью" in brief
+    assert "включая изменения карточек вне пачки" in brief
+    mod2, cfg2, _ = _news_train(tmp_path / "zero", 0, batch=3)
+    assert "Лимит новостей" not in mod2.brief_release_batch(cfg2, [(t, t["candidate"]) for t in cards], {}, "lean")
+
+
+def test_news_per_release_skipped_news_card_heads_the_next_run(tmp_path):
+    mod, cfg, state = _news_train(tmp_path, 1, batch=3, slots=1)
+    cards, ent = _news_cards([("a", "P1", "news"), ("b", "P2", "news"), ("c", "P3", ""), ("d", "P4", "news")])
+    res = mod.assess({"tasks": cards, "entries": ent}, cfg, state)
+    assert _news_runs(res) == [["a", "c"]]  # b and d over the limit: wait in their order, c rides along
+    assert {x["task_id"]: x.get("slot") for x in res.awaiting}["b"] is True
+    left = [t for t in cards if t["id"] in {"b", "d"}] + [_news_cards([("e", "P1", "")])[0][0]]
+    ent2 = [e for t in left for e in _probe_audits(t["id"], t["candidate"])]
+    assert _news_runs(mod.assess({"tasks": left, "entries": ent2}, cfg, state)) == [["e", "b"]]  # b before d
+    # Aging still decides: an old news card goes first even against a newer P1 news card.
+    mod, cfg, state = _news_train(tmp_path / "aged", 1, batch=3, slots=2)
+    cards, ent = _news_cards([("n", "P1", "news"), ("o", "P3", "news")])
+    state.data["awaiting_release"] = {"o:vo": {"task_id": "o", "candidate": "vo", "since": mod.iso(mod.now() - timedelta(minutes=500))}}
+    assert _news_runs(mod.assess({"tasks": cards, "entries": ent}, cfg, state)) == [["o"], ["n"]]
+
+
+def test_recombined_group_over_news_limit_rebuilds_separately(tmp_path):
+    mod, cfg, state = _news_train(tmp_path, 1)
+    cfg.enforce = True
+    c, p = _recombined_pair(mod, state)
+    c["news_title"], p["news_title"] = "Новость c", "Новость p"
+    data = {"tasks": [c, p], "entries": _probe_audits("c", "m") + _probe_audits("p", "m")}
+    res = mod.assess(data, cfg, state)
+    assert not _news_runs(res), res.actions
+    rb = [x for x in res.actions if x["type"] == "rebuild_alone"]
+    assert [(x["task_id"], x["candidate"], x["mates"], x["reason"]) for x in rb] == [("c", "m", ["p"], "news_limit"),
+                                                                                    ("p", "m", ["c"], "news_limit")], rb
+    assert "release.news_per_release = 1" in rb[0]["why"]
+    board = _Writes()
+    state.data["base"] = {"version": "b7"}
+    mod.apply(cfg, state, board, data, dataclasses.replace(res, actions=rb))
+    fields = {w[1]: w[2] for w in board.writes}
+    assert fields["c"]["status"] == "open" and "news_per_release = 1" in fields["c"]["lean_note"] and "b7" in fields["c"]["lean_note"]
+    # Back in ready on m again without a rebuild: never shipped as one, one question to the owner per card.
+    res = mod.assess(data, cfg, state)
+    assert not _news_runs(res) and not [x for x in res.actions if x["type"] == "rebuild_alone"], res.actions
+    q = [x["key"] for x in res.actions if x["type"] == "release_exhausted"]
+    assert q == ["news-limit-rebuild-ignored:c:m", "news-limit-rebuild-ignored:p:m"], res.actions
+    # Within the limit (one news item on m) the group still ships together, as before.
+    mod, cfg, state = _news_train(tmp_path / "ok", 1)
+    c, p = _recombined_pair(mod, state)
+    c["news_title"], p["news_skip"] = "Новость c", "тесты"
+    assert _news_runs(mod.assess({"tasks": [c, p], "entries": _probe_audits("c", "m") + _probe_audits("p", "m")}, cfg, state)) == [["c", "p"]]
+
+
+def test_recombined_news_counted_over_mates_not_eligible_this_tick(tmp_path):
+    # A mate on the same combined version waiting for its window still carries its news there: the version holds
+    # two news items, so the eligible card alone must not ship it as a one-card run.
+    mod, cfg, state = _news_train(tmp_path, 1)
+    c, p = _recombined_pair(mod, state)
+    c["news_title"], p["news_title"] = "Новость c", "Новость p"
+    p["release_not_before"] = mod.iso(mod.now() + timedelta(hours=1))
+    res = mod.assess({"tasks": [c, p], "entries": _probe_audits("c", "m") + _probe_audits("p", "m")}, cfg, state)
+    assert not _news_runs(res), res.actions
+    rb = [(x["task_id"], x["mates"], x["reason"]) for x in res.actions if x["type"] == "rebuild_alone"]
+    assert rb == [("c", ["p"], "news_limit")], res.actions
+    # The waiting mate carries no news: the eligible card ships within the limit.
+    mod, cfg, state = _news_train(tmp_path / "ok", 1)
+    c, p = _recombined_pair(mod, state)
+    c["news_title"], p["news_skip"] = "Новость c", "тесты"
+    p["release_not_before"] = mod.iso(mod.now() + timedelta(hours=1))
+    res = mod.assess({"tasks": [c, p], "entries": _probe_audits("c", "m") + _probe_audits("p", "m")}, cfg, state)
+    assert _news_runs(res) == [["c"]] and not [x for x in res.actions if x["type"] == "rebuild_alone"], res.actions
 
 
 def _aging_board(mod, state, old_minutes):
@@ -4184,6 +4305,17 @@ def test_doctor_warns_when_automatic_release_has_no_base_cmd(tmp_path, capsys):
     mod2, cfg2, _ = _offline(tmp_path / "b", extra_toml='[release]\nmode = "executor"\nbase_cmd = "git rev-parse prod"\n')
     mod2.doctor(cfg2)
     assert not any(w.startswith("release.base_cmd") for w in json.loads(capsys.readouterr().out)["warnings"])
+
+
+def test_doctor_reports_the_news_limit(tmp_path, capsys):
+    mod, cfg, _ = _offline(tmp_path, extra_toml='[release]\nmode = "executor"\nnews_per_release = 1\n')
+    mod.doctor(cfg)
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["release"]["news_per_release"] == 1
+    assert any(w.startswith("release.news_per_release = 1 при release.batch = 1") for w in doc["warnings"]), doc
+    mod2, cfg2, _ = _offline(tmp_path / "b", extra_toml='[release]\nmode = "executor"\nbatch = 2\nnews_per_release = 1\n')
+    mod2.doctor(cfg2)
+    assert not any(w.startswith("release.news_per_release") for w in json.loads(capsys.readouterr().out)["warnings"])
 
 
 # ── release admission (precheck_cmd) and the standard smoke check (smoke_cmd) ─────────────────────────────────────

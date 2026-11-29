@@ -338,9 +338,14 @@ FUNCTIONS: list[dict] = [
     {"id": "train", "station": "release", "title": "Поезд выпуска",
      "explain": "Несколько проверенных карточек уходят одним выпуском, если процедура выпуска долгая.",
      "control": "toggle_value", "key": "release.batch", "on_if": "gt1", "off": 1, "on_default": 3,
-     "keys": ["release.batch"],
+     "keys": ["release.batch", "release.news_per_release"],
      "params": [{"name": "batch", "key": "release.batch", "type": "int", "min": 2, "max": 10,
-                 "label": "Карточек в одном выпуске"}],
+                 "label": "Карточек в одном выпуске"},
+                {"name": "news_per_release", "key": "release.news_per_release", "type": "int", "min": 0, "max": 10,
+                 "label": "Новостей в одном выпуске", "feature": "release.news_per_release",
+                 "hint": "сколько карточек с новостью (news_title) может уйти одной версией, если процедура выпуска "
+                         "допускает только столько новостей за переключение; остальные новости ждут следующего выпуска; "
+                         "news_skip не считается; 0 — без ограничения"}],
      "requires": [{"if": {"release.batch": "gt1"}, "need": {"release.mode": ["executor"]},
                    "msg": "Поезду выпуска нужен режим выпуска «Агент»: выключите поезд или смените режим",
                    "hint": "нужен режим выпуска «Агент»"}]},
@@ -469,7 +474,7 @@ def detect_features(lean) -> dict:
     """Which optional keys the installed lean.py understands. A bogus news mode accepted = news.mode unknown."""
     base = '[board]\nadapter = "external"\nurl = "http://127.0.0.1:9"\n'
     feats: dict = {"news.mode": [], "release.base_cmd": False, "release.precheck_cmd": False, "strategy": False,
-                   "resources": False}
+                   "resources": False, "release.news_per_release": False}
     if not _accepts(lean, base):
         return feats
     if not _accepts(lean, base + '[news]\nmode = "__lean_setup_probe__"\n'):
@@ -484,6 +489,9 @@ def detect_features(lean) -> dict:
         feats["news.mode"] = [m for m in NEWS_MODES if ok(m)]
     feats["release.base_cmd"] = _accepts(lean, base + '[release]\nbase_cmd = "true"\n')
     feats["release.precheck_cmd"] = _accepts(lean, base + '[release]\nprecheck_cmd = "true"\nsmoke_cmd = "true"\n')
+    # release.news_per_release: a lean that knows the key refuses a negative limit (an older one refuses the key itself).
+    feats["release.news_per_release"] = (_accepts(lean, base + '[release]\nnews_per_release = 1\n')
+                                          and not _accepts(lean, base + '[release]\nnews_per_release = -1\n'))
     # [strategy]: a lean that knows the table refuses a bogus batch (an older one ignores unknown tables).
     feats["strategy"] = _accepts(lean, base + '[strategy]\nbatch = 5\n') and not _accepts(lean, base + '[strategy]\nbatch = 0\n')
     # [[resources]]: a lean that knows the table refuses capacity = 0 (an older one ignores it).

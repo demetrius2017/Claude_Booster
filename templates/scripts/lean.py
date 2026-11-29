@@ -14,7 +14,8 @@ executor placed on itself (once), collects every question to people in one
 inbox grouped by addressee with overdue escalation, raises an andon when the
 line stands idle longer than ``limits.idle_minutes`` (and a pace andon below
 ``limits.target_releases_per_hour``), releases checked cards itself when
-``[release] mode`` is executor or cmd (executor: one card per run, or a train of up to ``[release] batch``), asks a one-off owner-decision agent
+``[release] mode`` is executor or cmd (executor: one card per run, or a train of up to ``[release] batch``, at most
+``[release] news_per_release`` of them carrying news), asks a one-off owner-decision agent
 (``[decider]``) to settle questions addressed to the owner within
 ``[authorizations]``, refills the queue through a planner (idle, or below
 ``planner.min_queue``), and makes news part of done (``[news] mode``: ``in_release`` — the news entry ships
@@ -451,7 +452,7 @@ def load_planner(value: Any) -> dict:
 
 
 RELEASE_DEFAULTS = {"mode": "owner", "cmd": "", "windows_note": "", "defer_minutes": 30, "batch": 1, "base_cmd": "",
-                    "precheck_cmd": "", "smoke_cmd": ""}
+                    "precheck_cmd": "", "smoke_cmd": "", "news_per_release": 0}
 RELEASE_MODES = ("owner", "executor", "cmd")
 RELEASE_DEFER_CODE = 75   # release.cmd exit code "not now" (EX_TEMPFAIL): the window is closed, retry after defer_minutes
 DECIDER_RELEASE_RETRIES = 1  # returns to ready by the owner-decision agent after failed releases of one candidate
@@ -462,7 +463,9 @@ BASE_CMD_TIMEOUT = 20     # seconds for release.base_cmd (prints the production 
 
 
 def load_release(value: Any) -> dict:
-    """[release]: {mode, cmd, windows_note, defer_minutes, batch, base_cmd, precheck_cmd, smoke_cmd}. base_cmd (optional,
+    """[release]: {mode, cmd, windows_note, defer_minutes, batch, base_cmd, precheck_cmd, smoke_cmd, news_per_release}.
+    news_per_release (int >= 0, default 0 = no limit): at most that many cards carrying a news item (carries_news) in one
+    release version — a project whose release accepts only so many news items per switch. base_cmd (optional,
     any mode) prints the production version; it overrides the base derived from the board (resolve_base). precheck_cmd
     (optional, any mode): the project's release admission check for a candidate (LEAN_TASK_ID, LEAN_CANDIDATE,
     LEAN_PROJECT_ROOT; exit 0 = admissible) — the executor runs it before ready and writes precheck_candidate, and lean
@@ -471,8 +474,8 @@ def load_release(value: Any) -> dict:
     only reports), executor (a one-off release run per checked card, or per train of up to ``batch`` cards) or cmd (the
     project's release command). Refuses (code 2) a non-table, unknown keys, an unknown mode, non-string values, mode cmd
     without a command, windows_note in mode cmd (a command cannot read prose: it keeps the windows itself and exits 75
-    when closed), defer_minutes outside 1..1440, batch outside 1..10 and batch > 1 in mode cmd (the command receives
-    one LEAN_TASK_ID and one LEAN_CANDIDATE)."""
+    when closed), defer_minutes outside 1..1440, batch outside 1..10, batch > 1 in mode cmd (the command receives
+    one LEAN_TASK_ID and one LEAN_CANDIDATE) and news_per_release that is not an integer >= 0."""
     if value is None:
         return dict(RELEASE_DEFAULTS)
     if not isinstance(value, dict):
@@ -501,6 +504,9 @@ def load_release(value: Any) -> dict:
     if out["batch"] > 1 and out["mode"] != "executor":
         raise LeanError(f"release.batch = {out['batch']} действует только при mode = \"executor\": команда выпуска получает одну "
                         "карточку (LEAN_TASK_ID, LEAN_CANDIDATE), а владелец выпускает сам; уберите batch или смените mode", 2)
+    if type(out["news_per_release"]) is not int or out["news_per_release"] < 0:
+        raise LeanError("release.news_per_release должен быть целым числом от 0 (0 — без ограничения), сейчас "
+                        f"{out['news_per_release']!r}", 2)
     return out
 
 
@@ -1194,6 +1200,14 @@ def news_on(cfg: Config) -> bool:
 
 def news_card_id(task_id: str) -> str:
     return f"news-{task_id}"[:96]
+
+
+def carries_news(cfg: Config, t: dict) -> bool:
+    """The card ships a news item for users with its release: it names its entry (news_title) or is the news of another
+    release (news_for). A card with only news_skip (not user-visible) carries none. Counted by release.news_per_release
+    when the release train builds one version — whatever [news] says (a feed kept inside the version still carries the
+    entry), so the limit fails safe."""
+    return any(str(t.get(k) or "").strip() for k in ("news_title", "news_for"))
 
 
 def news_declared(t: dict) -> str:
@@ -3563,7 +3577,12 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     # batch = 1 is one card per run. Cards past the free slots wait for a slot. Cards a train returned on one combined
     # version (recombined there) form their own run, all together and nothing else: that version is checked for exactly
     # them, so it is deployed once, and adding another card would force yet another combined version.
+    # release.news_per_release = N > 0: a run takes at most N cards that carry news (carries_news); a further news card
+    # stays in pending in its release order and heads a later run (this tick when a slot is free, else the next one).
+    # A recombined group over N is one version with too many news items: never shipped as is — each card rebuilds
+    # only its own change (rebuild_alone, reason news_limit); back on the same version after that — the owner decides.
     size = int(cfg.release.get("batch") or 1)
+    news_cap = int(cfg.release.get("news_per_release") or 0)
 
     def recombined_on(x: tuple) -> bool:
         return shared_recombined(releases.get(x[2]))
@@ -3573,15 +3592,47 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         if recombined_on(head):
             group = [head] + [x for x in pending if x[1] == head[1] and recombined_on(x)]
             pending = [x for x in pending if x not in group]
+            in_group = {x[0]["id"] for x in group}
+            # News is counted over every unreleased change the version carries, not only the cards eligible this tick:
+            # a mate still on the version but waiting for its window (release_not_before, deferred_until) or exhausted
+            # ships on the same version later, so its news is on it too.
+            off_tick = [mid for mid, o, w in train_mate_list(head[0], head[1])
+                        if w == "on" and mid not in in_group and o.get("status") not in {"released", "done"}]
+            with_news = ([x[0]["id"] for x in group if carries_news(cfg, x[0])]
+                         + [mid for mid in off_tick if carries_news(cfg, by_id[mid])])
+            if news_cap and len(with_news) > news_cap:
+                why_nl = (f"общая версия {head[1]} несёт {len(with_news)} новостей ({', '.join(with_news)}), а "
+                          f"release.news_per_release = {news_cap}: одним выпуском её не выпускаю")
+                for x in group:
+                    owner_wait[x[0]["id"]] = "release"
+                    nkey = f"news-limit-rebuild:{x[0]['id']}:{x[1]}"
+                    if nkey in state.data["returns"]:
+                        violations.append(f"{x[0]['id']}: {why_nl}, а пересборка уже была — нужен владелец")
+                        qkey = f"news-limit-rebuild-ignored:{x[0]['id']}:{x[1]}"
+                        if qkey not in state.data["returns"]:
+                            actions.append({"type": "release_exhausted", "task_id": x[0]["id"], "key": qkey, "candidate": x[1],
+                                            "why": f"{why_nl}; пересборка уже была",
+                                            "note": "Конвейер: общая версия снова готова с новостями сверх лимита — вопрос владельцу."})
+                    else:
+                        actions.append({"type": "rebuild_alone", "task_id": x[0]["id"], "candidate": x[1], "key": nkey,
+                                        "mates": [y[0]["id"] for y in group if y is not x] + off_tick, "reason": "news_limit",
+                                        "why": f"{why_nl} — возврат на пересборку только своего изменения поверх рабочей версии"})
+                continue
             chunks.append(group)
             continue
         group = [head]
+        news_n = int(carries_news(cfg, head[0]))
         for x in list(pending):
             if len(group) >= size:
                 break
-            if not recombined_on(x):
-                group.append(x)
-                pending.remove(x)
+            if recombined_on(x):
+                continue
+            if news_cap and carries_news(cfg, x[0]):
+                if news_n >= news_cap:
+                    continue  # over the news limit of this run: it waits in order and heads a later run
+                news_n += 1
+            group.append(x)
+            pending.remove(x)
         chunks.append(group)
     for chunk in chunks:
         if release_budget <= 0:
@@ -4679,6 +4730,12 @@ def brief_release(cfg: Config, t: dict, candidate: str, actor: str, base: dict |
     """Brief for a one-off release run (release.mode = "executor"): window first, then switch, smoke, rollback."""
     tid = t["id"]
     window = cfg.release.get("windows_note") or "В конфигурации окна не заданы: окна и запреты ищи в стандарте и постоянных решениях проекта."
+    cap = int(cfg.release.get("news_per_release") or 0)
+    news_limit = (f"\n\nЛимит новостей: один выпуск несёт не больше {cap} карточ{'ки' if cap == 1 else 'ек'} с новостью "
+                  "(release.news_per_release — ограничение процедуры выпуска проекта). Посчитай записи новостей в журнале от "
+                  f"рабочей версии до {candidate}, включая изменения других карточек: их больше {cap} — не выкатывай, это "
+                  "остановка до переключения (раздел «Остановка до переключения»), причина — лимит новостей."
+                  if cap else "")
     return f"""# Задание конвейера · выпуск · карточка {tid} · версия {candidate}
 Проект {cfg.name}, корень {cfg.root}. Обе независимые пробы прошли на версии {candidate}. Ты одноразовый выпускающий: выпусти ровно эту версию по процедуре выпуска проекта и завершись. Другие карточки не трогай, код не меняй.
 
@@ -4686,7 +4743,7 @@ def brief_release(cfg: Config, t: dict, candidate: str, actor: str, base: dict |
 {card_block(t)}
 
 ## Основа
-{base_line(base)}
+{base_line(base)}{news_limit}
 
 ## Окно выпуска
 {window}
@@ -4730,11 +4787,19 @@ def brief_release_batch(cfg: Config, cards: list, probes: dict, actor: str, base
         rows.append(f"### {t['id']} · {clip(t.get('title', ''), 120)}\ncandidate: {cand} · пробы PASS: {ids}\n"
                     f"критерий: {clip(t.get('criterion') or t.get('next') or t.get('title'), 320)}" + (news if news_on(cfg) else ""))
     ids = ", ".join(t["id"] for t, _ in cards)
+    cap = int(cfg.release.get("news_per_release") or 0)
+    news_limit = (f"\n\nЛимит новостей: в одной версии выпуска не больше {cap} карточ{'ки' if cap == 1 else 'ек'} с новостью "
+                  "(release.news_per_release — ограничение процедуры выпуска проекта). Конвейер собрал пачку в пределах лимита; "
+                  "не объединяй в V больше и не добавляй карточки вне пачки: остальные новости уйдут следующим выпуском. "
+                  "Считай записи новостей в журнале от рабочей версии до V, включая изменения карточек вне пачки: их больше "
+                  f"{cap} — V как есть не выпускай; выпусти только карточки, чьи изменения и новости входят в лимит (шаг 3б), "
+                  "или остановись до переключения (раздел «Остановка до переключения»)."
+                  if cap else "")
     return f"""# Задание конвейера · выпуск · пачка из {len(cards)} · карточка {first} · карточки {ids}
 Проект {cfg.name}, корень {cfg.root}. У каждой карточки ниже все обязательные пробы ({", ".join(required)}) прошли на её версии candidate. Ты одноразовый выпускающий пачки: выпусти одну версию, в которой ровно изменения этих карточек, по процедуре выпуска проекта и завершись. Карточки вне пачки не трогай, код не меняй (сборка версии выпуска из готовых изменений — только если её требует стандарт).
 
 ## Карточки пачки (по приоритету)
-{chr(10).join(rows)}
+{chr(10).join(rows)}{news_limit}
 
 ## Основа
 {base_line(base)}{" Версия V обязана содержать все записи новостей выпускаемых карточек." if news_on(cfg) and cfg.news["mode"] == "in_release" else ""}
@@ -7045,11 +7110,19 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 bver = str((base or {}).get("version") or "")
                 n = note_rebase(state, tid, rebase_key(bver, base_required(base)))
                 mates = ", ".join(act.get("mates") or []) or "соседей"
-                if n > RELEASE_RECOMBINE_LIMIT:
+                cap = int(cfg.release.get("news_per_release") or 0)
+                if act.get("reason") == "news_limit" and n <= RELEASE_RECOMBINE_LIMIT:
+                    board.write("task", tid, {"status": "open", **stale_release_fields(t), "lean_note": clip(
+                        f"Конвейер: общая версия {act['candidate']} несёт больше новостей, чем допускает один выпуск "
+                        f"(release.news_per_release = {cap}; с ней {mates}). Пересобери только своё изменение поверх рабочей версии "
+                        f"{bver or '(найди её по процедуре проекта)'} и верни карточку в ready с новой candidate.", 320)}, t["version"])
+                elif n > RELEASE_RECOMBINE_LIMIT:
                     board.write("task", tid, {"status": "hold", "blocker_owner": "владелец", "hold_resolution": "mixed",
                                               "due": iso(now() + timedelta(days=1)),
-                                              "blocker": clip(f"Конвейер: общая версия {act['candidate']} несёт непроверенные изменения {mates}, "
-                                                              f"а пересборка поверх рабочей версии {bver or '(неизвестна)'} уже была {n - 1} раз. "
+                                              "blocker": clip(f"Конвейер: общая версия {act['candidate']} несёт "
+                                                              + (f"новостей больше release.news_per_release = {cap} (с ней {mates})"
+                                                                 if act.get("reason") == "news_limit" else f"непроверенные изменения {mates}")
+                                                              + f", а пересборка поверх рабочей версии {bver or '(неизвестна)'} уже была {n - 1} раз. "
                                                               "Решить: разделить изменения или выпустить иначе.", 500)}, t["version"])
                 else:
                     board.write("task", tid, {"status": "open", **stale_release_fields(t), "lean_note": clip(
@@ -8201,7 +8274,11 @@ def doctor(cfg: Config) -> int:
         warnings += [f"planner.sources: файла нет — {src}" for src, ok in sources.items() if not ok]
         if not sources:
             warnings.append("planner.sources пуст: планировщик опирается только на карточки доски и README")
-    report["release"] = {"mode": cfg.release["mode"], "slots": cfg.limits["release_slots"], "batch": cfg.release["batch"]}
+    report["release"] = {"mode": cfg.release["mode"], "slots": cfg.limits["release_slots"], "batch": cfg.release["batch"],
+                         "news_per_release": cfg.release["news_per_release"]}
+    if cfg.release["news_per_release"] and cfg.release["batch"] < 2:
+        warnings.append(f"release.news_per_release = {cfg.release['news_per_release']} при release.batch = 1: пачек нет, лимит "
+                        "действует только как правило в брифе выпуска (не выкатывать версию, несущую больше новостей)")
     if cfg.release["mode"] == "executor" and not cfg.authorizations and not cfg.release.get("windows_note"):
         warnings.append("release.mode = executor без [authorizations] и release.windows_note: выпускающий ищет окна только в стандарте проекта")
     if cfg.release["mode"] == "cmd":

@@ -336,7 +336,9 @@ def test_detection_without_news_modes(ls):
     stub = _stub(lambda d: not {"base_cmd", "precheck_cmd", "smoke_cmd"} & set(d.get("release", {})))
     feats = ls.detect_features(stub)
     assert feats == {"news.mode": [], "release.base_cmd": False, "release.precheck_cmd": False, "strategy": False,
-                     "resources": False}
+                     "resources": False, "release.news_per_release": False}
+    train = next(f for f in ls.visible_functions(feats) if f["id"] == "train")  # an older lean without the news limit
+    assert "release.news_per_release" not in {p["key"] for p in train["params"]} | set(train["keys"])
     assert "resources" not in [f["id"] for f in ls.visible_functions(feats)]  # an older lean without [[resources]]
     funcs = ls.visible_functions(feats)
     assert "base_cmd" not in [f["id"] for f in funcs]
@@ -599,6 +601,18 @@ def test_release_function_shows_precheck_and_smoke_params(setup, cfg_path, lean)
     assert res["ok"] and res["written"], res
     cfg = lean.load_config(cfg_path)  # validated through lean as every other key
     assert cfg.release["precheck_cmd"] == "scripts/admit.py --dry-run" and cfg.release["smoke_cmd"] == "scripts/smoke.sh"
+
+
+def test_train_function_writes_the_news_limit(setup, cfg_path, lean, features):
+    assert features["release.news_per_release"] is True
+    snap = setup.snapshot()
+    train = next(f for s in snap["stations"] for f in s["functions"] if f["id"] == "train")
+    params = {p["key"]: p for p in train["params"]}
+    assert "news_skip не считается" in params["release.news_per_release"]["hint"] and "0 — без ограничения" in params["release.news_per_release"]["hint"]
+    res = setup.apply({"release": {"option": "executor"}, "train": {"on": True, "params": {"batch": 3, "news_per_release": 1}}})
+    assert res["ok"] and res["written"], res
+    cfg = lean.load_config(cfg_path)
+    assert cfg.release["batch"] == 3 and cfg.release["news_per_release"] == 1
 
 
 def test_readiness_station_explains_kinds_of_work_and_shows_the_field(ls, setup):
