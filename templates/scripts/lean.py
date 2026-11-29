@@ -5636,8 +5636,10 @@ def spawn(cfg: Config, state: State, role: str, task: dict, brief: str, env_extr
         if argv[0] != "claude":
             env["CODEX_HOME"] = account
         with out_path.open("ab") as out, brief_path.open("rb") as stdin:
+            # umask 022 for every worker: files a worker creates (release kits, overlays, rehearsal scripts) must be
+            # readable by the service users that run them (a launchd/agent default of 077 broke 7/7 twice on 29.11).
             proc = subprocess.Popen(argv, stdin=stdin, stdout=out, stderr=subprocess.STDOUT,
-                                    cwd=str(cfg.root), env=env, start_new_session=True)
+                                    cwd=str(cfg.root), env=env, start_new_session=True, umask=0o022)
     except (OSError, LeanError) as error:
         shutil.rmtree(run_dir, ignore_errors=True)
         if isinstance(error, LeanError):
