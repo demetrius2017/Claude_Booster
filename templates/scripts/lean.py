@@ -3333,8 +3333,9 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             if base_advance_wanted(t):
                 base_advance_assess(cfg, state, t, required, have, cand_s, fake_released, bad_releases, actions, violations)
             closed_at = parse_ts(t.get("updated_at"))
-            if closed_here and closed_at is not None and now_ - closed_at <= timedelta(hours=24):
-                # The kind of work was not decided up front: the card went the change route (probes, release slot) only
+            if closed_here and closed_at is not None and now_ - closed_at <= timedelta(hours=24) and not base_advance_wanted(t):
+                # A base advance is a change the next releases build on, so the kind was right. Otherwise:
+                # the kind of work was not decided up front: the card went the change route (probes, release slot) only
                 # to find nothing to ship. A hint for the next card like it, never a re-route of this one.
                 hint = suggest_kind(t)
                 violations.append(f"Подсказка по виду работы: {t['id']} шла как изменение и закрыта «нечего выпускать» — "
