@@ -806,7 +806,10 @@ KAIZEN_EVENTS_PER_INCIDENT = 30  # events.jsonl lines quoted per incident (task 
 KAIZEN_BLOCK_CHARS = 8000     # characters of one incident's evidence block in a brief
 KAIZEN_LAST_CHARS = 2500      # characters of a release run's last.md quoted per incident
 KAIZEN_REPLAY_MAX = 8         # incidents one replay run analyses (newest releases and longest return series, interleaved)
-KAIZEN_SETTLE_TRIES = 5       # ticks lean retries a refused countermeasure card write
+KAIZEN_OVERVIEW_MAX = 60      # incidents beyond --max listed one line each in a replay brief
+KAIZEN_OVERVIEW_LINE = 900    # characters of one overview line
+KAIZEN_OVERVIEW_FAILS = 8     # FAIL audits of a return series quoted in the overview (oldest dropped first)
+KAIZEN_SETTLE_TRIES = 5      # ticks lean retries a refused countermeasure card write
 KAIZEN_LOSSES = ("ожидание", "переделка", "брак", "лишняя обработка", "перепроизводство", "перемещение", "запасы")
 CAPACITY_DEFAULTS = {"cmd": "", "every_minutes": 10, "timeout_seconds": 60}
 
@@ -8541,11 +8544,40 @@ def kaizen_evidence(cfg: Config, state: State, data: dict, inc: dict, events: li
                                                     + ("\n".join(shown) or "нет") + "\n```")
 
 
-def brief_kaizen(cfg: Config, state: State, data: dict, incidents: list, report_rel: str) -> str:
+def kaizen_overview_line(data: dict, inc: dict) -> str:
+    """One line of a replay's overview: an incident beyond the detailed ones — its key, time, the line's own record
+    and, for a return series, the first words of the card's last FAIL audits (the reasons the probes returned it), so
+    a root shared by many cards (the same kind of FAIL) and a series that fails anew on each next example are visible
+    without each card's full evidence."""
+    line = f"- {inc['key']} · {str(inc.get('at') or '')[:16]} · {clip(collapse(inc.get('why')), 160)}"
+    if inc.get("kind") == "returns":
+        tid = str(inc.get("task_id") or "")
+        fails = sorted((e for e in data.get("entries", []) if isinstance(e, dict) and e.get("kind", "audit") == "audit"
+                        and e.get("task_id") == tid and str(e.get("verdict") or "").upper() == "FAIL"),
+                       key=lambda e: str(e.get("updated_at") or e.get("created_at") or ""))[-KAIZEN_OVERVIEW_FAILS:]
+        if fails:
+            line += f" · FAIL ({len(fails)}): " + " | ".join(f"{str(e.get('updated_at') or '')[11:16]} {clip(collapse(e.get('result')), 90)}"
+                                             for e in fails)
+    return clip(line, KAIZEN_OVERVIEW_LINE)
+
+
+def brief_kaizen(cfg: Config, state: State, data: dict, incidents: list, report_rel: str, overview: list | None = None) -> str:
     """Brief of one loss analysis: each incident with its exact evidence, the roots already analysed (their keys are
-    reused), where countermeasures live, and hard limits: read only, a report file, a JSON tail."""
+    reused), where countermeasures live, and hard limits: read only, a report file, a JSON tail. ``overview`` (replay
+    only): the window's other incidents, one line each (kaizen_overview_line); the analyst looks for roots shared
+    across all of them and may answer an overview incident by its key."""
     events = kaizen_events(state.events, incidents)
     blocks = [kaizen_evidence(cfg, state, data, inc, events.get(inc["key"], [])) for inc in incidents]
+    over = [kaizen_overview_line(data, inc) for inc in (overview or [])[:KAIZEN_OVERVIEW_MAX]]
+    over_block = ("" if not over else
+                  f"\n## Остальные случаи того же окна ({len(over)}; кратко, подробные факты — на доске и в журнале {state.events})\n"
+                  + "\n".join(over) + "\n")
+    over_rule = ("" if not over else
+                 "\n10. Сначала сравни все случаи — подробные и из обзора: одна и та же причина возврата или остановки у "
+                 "нескольких карточек — это общий корень процесса (одно правило, одна проверка, один владелец), а не "
+                 "особенность карточки. Серия, где каждая следующая проба находит ту же ошибку на новом примере, — тоже "
+                 "корень процесса (чинят пример, а не класс), а не только предметная причина. Такой корень назови, даже "
+                 "если подробно разобран один случай; случаи из обзора с этим корнем можно добавить в JSON их ключом.")
     ks = state.data.get("kaizen") if isinstance(state.data.get("kaizen"), dict) else {}
     roots = ks.get("roots") if isinstance(ks.get("roots"), dict) else {}
     known = [f"- {k} — {clip(v.get('title'), 100)} (карточка {v.get('card') or '—'})" for k, v in roots.items()
@@ -8565,7 +8597,7 @@ def brief_kaizen(cfg: Config, state: State, data: dict, incidents: list, report_
 
 ## Случаи ({keys})
 {chr(10).join(blocks)}
-
+{over_block}
 ## Корни, уже разобранные раньше (тот же корень — тот же ключ root, новую карточку не предлагай)
 {chr(10).join(known) or "- нет"}
 
@@ -8582,7 +8614,7 @@ def brief_kaizen(cfg: Config, state: State, data: dict, incidents: list, report_
 6. Только чтение: не меняй код, стандарты, конфигурацию, не пиши на доску, не коммить и не пушь; на внешних машинах — только команды чтения. Карточки-контрмеры создаст конвейер из твоего ответа.
 7. Несколько случаев с одним корнем — одинаковый root и одна и та же карточка (одинаковый id). Всего новых карточек — не больше {limit}.
 8. Время — не больше {float(cfg.kaizen['max_minutes']):g} мин.
-9. Последним в отчёте (и последним сообщением) — блок ```json {{"incidents": [{{"key": "<ключ случая из списка>", "root": "<латинский ключ корня>", "root_cause": "<корень одной фразой>", "loss": "<класс потери>", "whys": ["<почему 1>", "…"], "evidence": ["<время события> <что видно>"], "countermeasure": {{"exists": false, "where": "<где уже есть, если exists>", "card": {{"id": "<латинский id>", "title": "<контрмера одной строкой>", "priority": "P1|P2|P3", "criterion": "<до 320: что изменится и как проверить>"}}}}}}]}}```. По одному элементу на каждый случай из списка.
+9. Последним в отчёте (и последним сообщением) — блок ```json {{"incidents": [{{"key": "<ключ случая из списка>", "root": "<латинский ключ корня>", "root_cause": "<корень одной фразой>", "loss": "<класс потери>", "whys": ["<почему 1>", "…"], "evidence": ["<время события> <что видно>"], "countermeasure": {{"exists": false, "where": "<где уже есть, если exists>", "card": {{"id": "<латинский id>", "title": "<контрмера одной строкой>", "priority": "P1|P2|P3", "criterion": "<до 320: что изменится и как проверить>"}}}}}}]}}```. По одному элементу на каждый случай из списка.{over_rule}
 
 {authorizations_block(cfg)}"""
 
@@ -8968,8 +9000,9 @@ def kaizen_replay_incidents(cfg: Config, state: State, since: datetime) -> list:
 
 
 def kaizen_replay(cfg: Config, since_raw: str, dry_run: bool = False, brief_only: bool = False, limit: int | None = None) -> int:
-    """Retrospective loss analysis: past incidents since ``since`` (kaizen_replay_incidents, at most KAIZEN_REPLAY_MAX)
-    go to one kaizen agent run in the foreground (at most kaizen.max_minutes). ``dry_run``: the agent runs, but no
+    """Retrospective loss analysis: past incidents since ``since`` (kaizen_replay_incidents, at most KAIZEN_REPLAY_MAX
+    with full evidence, the next KAIZEN_OVERVIEW_MAX one line each) go to one kaizen agent run in the foreground (at
+    most kaizen.max_minutes). ``dry_run``: the agent runs, but no
     board write — the countermeasure cards are only printed. ``brief_only``: print the brief, start nothing. Never
     writes state.json (the running technologist owns it); dedupes cards against the board (kaizen_root, id, title)."""
     since = parse_ts(since_raw)
@@ -8987,8 +9020,9 @@ def kaizen_replay(cfg: Config, since_raw: str, dry_run: bool = False, brief_only
     board = Board(cfg.url, cfg.actor)
     data = board.read()
     keys = [x["key"] for x in incs]
+    overview = found[limit:limit + KAIZEN_OVERVIEW_MAX]  # the rest of the window, one line each: shared roots stay visible
     rel = kaizen_report_rel(cfg, keys)
-    brief = brief_kaizen(cfg, state, data, incs, rel)
+    brief = brief_kaizen(cfg, state, data, incs, rel, overview)
     if brief_only:
         print(brief)
         return 0
@@ -9017,7 +9051,7 @@ def kaizen_replay(cfg: Config, since_raw: str, dry_run: bool = False, brief_only
         ok = report.stat().st_size > 0 and datetime.fromtimestamp(report.stat().st_mtime, timezone.utc) >= started - timedelta(minutes=1)
     except OSError:
         ok = False
-    items = kaizen_items(kaizen_answer(report if ok else None, run_dir), keys)
+    items = kaizen_items(kaizen_answer(report if ok else None, run_dir), keys + [x["key"] for x in overview])
     if not items:
         raise LeanError(f"kaizen --replay: разбор не вернул блок JSON incidents (код {code}); отчёт {rel}, вывод — {out_path}")
     roots = (state.data.get("kaizen") or {}).get("roots") if isinstance(state.data.get("kaizen"), dict) else {}
@@ -9026,6 +9060,7 @@ def kaizen_replay(cfg: Config, since_raw: str, dry_run: bool = False, brief_only
                                        rel, write=not dry_run)
     print(json.dumps({
         "incidents": keys, "not_analysed": [k for k in keys if k not in items], "more": max(0, len(found) - len(incs)),
+        "overview": len(overview), "overview_analysed": [k for k in items if k not in keys],
         "report": rel if ok else "", "dry_run": dry_run,
         "analysed": [{"key": k, "root": kaizen_root_key(x), "root_cause": clip(collapse(x.get("root_cause")), 300),
                       "loss": collapse(x.get("loss")),

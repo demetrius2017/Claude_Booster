@@ -8613,6 +8613,15 @@ def test_kaizen_brief_carries_the_exact_evidence(tmp_path):
                    "docs/lean_standard.md", ".claude/lean/precheck.py", "/api/workspace", '"countermeasure"', '"exists"', "Только чтение"):
         assert needle in brief, needle
     assert "старое вне окна" not in brief and "executor-other-1" not in brief and "чужой" not in brief
+    assert "Остальные случаи того же окна" not in brief and "общий корень процесса" not in brief  # live: no overview
+    over = [{"key": "returns:other:aa", "kind": "returns", "task_id": "other", "at": "2026-11-29T15:00:00+01:00",
+             "why": "5 возвратов, последний: probe-ui-ot-v1"},
+            {"key": "stopped:x:bb", "kind": "stopped", "task_id": "x", "at": "2026-11-29T12:00:00+01:00", "why": "тайм-аут"}]
+    brief = mod.brief_kaizen(cfg, state, {"tasks": [card], "entries": entries}, incs, rel, over)
+    tail = brief.split("## Остальные случаи того же окна (2;")[1].split("## Корни")[0]
+    assert "- returns:other:aa · 2026-11-29T15:00 · 5 возвратов, последний: probe-ui-ot-v1 · FAIL (1):" in tail and "чужой" in tail
+    assert "- stopped:x:bb · 2026-11-29T12:00 · тайм-аут" in tail and "FAIL" not in tail.split("stopped:x:bb")[1]
+    assert "### returns:other" not in brief and "10. Сначала сравни все случаи" in brief
     # A root analysed earlier is listed for reuse (one root, one card).
     mod.kaizen_state(state)["roots"]["archive-workdir-lifecycle"] = {"card": "kaizen-archive", "title": "Владелец рабочих папок"}
     assert "- archive-workdir-lifecycle — Владелец рабочих папок (карточка kaizen-archive)" in mod.brief_kaizen(cfg, state, {"tasks": [card], "entries": []}, incs, rel)
@@ -8914,11 +8923,13 @@ def test_kaizen_replay_collects_past_incidents_and_dry_run_writes_nothing(tmp_pa
         assert "old" not in re.findall(r"^### \S+", proc.stdout, re.M) and "rolled_back" not in proc.stdout
         proc = h.line("kaizen", "--replay", "--since", "2026-11-29T00:00:00+01:00", "--brief", "--max", "1")
         assert re.findall(r"^### (\S+)", proc.stdout, re.M) == ["stopped:ct:-"]
+        assert "## Остальные случаи того же окна (1;" in proc.stdout and "\n- returns:am:98a9d7e6 · 2026-11-29T15:05" in proc.stdout
         assert h.line("kaizen", "--replay", "--since", "2026-11-29T00:00:00+01:00", "--max", "0", check=False).returncode == 2
         h.set_scenario(kaizen={"default": ARCHIVE_ANSWER})
         proc = h.line("kaizen", "--replay", "--since", "2026-11-29T00:00:00+01:00", "--dry-run")
         res = json.loads(proc.stdout)
         assert res["dry_run"] and res["incidents"] == ["stopped:ct:-", "returns:am:98a9d7e6"], res
+        assert res["overview"] == 0 and res["overview_analysed"] == []
         assert [c["id"] for c in res["cards"]] == ["kaizen-archive-workdirs"] and res["cards"][0]["proposed_by"] == "lean-kaizen"
         assert res["report"].startswith("reports/kaizen/") and (h.root / res["report"]).is_file()
         with pytest.raises(urllib.error.HTTPError):
