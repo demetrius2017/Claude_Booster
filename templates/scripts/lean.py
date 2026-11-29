@@ -5727,6 +5727,19 @@ def probe_news_section(cfg: Config, t: dict, kind: str, candidate: str) -> str:
     if not news_on(cfg):
         return ""
     if str(t.get("news_skip") or "").strip() and not str(t.get("news_title") or "").strip():
+        # The strategist approved withdrawing only this announcement without a replacement.
+        if (cfg.name == "Электросмета" and cfg.news["mode"] == "in_release"
+                and cfg.news.get("feed_path") == "frontend/src/data/releases.ts"
+                and t.get("id") == "rework-news-engineering-final-acceptance"):
+            return (f"\n## Новость\nДля этой карточки стратег согласовал снятие одного анонса без новой новости. "
+                    f"На точной версии {candidate} сравни ленту с рабочей основой карточки при одинаковом реестре публикаций. "
+                    "Должен исчезнуть только анонс «Результат приёмки можно записать в „Отладке“» при любом из его "
+                    "двух ключей в реестре. Состав, содержание и порядок остальных записей должны совпасть. "
+                    "Новой записи быть не должно, обе прежние ссылки должны открывать ту же статью, "
+                    "а инструкция и сохранённые отметки с замечанием — повторно открываться в «Отладке». "
+                    "Нарушение этих условий — FAIL. Для любых других видимых изменений требуется новость "
+                    "(FAIL «нужна новость», если её нет). Само отсутствие новой записи для снятия этого анонса "
+                    "не является причиной FAIL.\n")
         return (f"\n## Новость\nИсполнитель заявил, что новость не нужна (news_skip: «{clip(t['news_skip'], NEWS_SKIP_CHARS)}»). "
                 "Проверь утверждение: если изменение видно пользователям (экран, данные, поведение, API для клиентов), "
                 "вердикт FAIL с текстом «нужна новость» в result.\n")
@@ -10848,19 +10861,44 @@ def reap_runs(cfg: Config, state: State) -> dict:
     live = {k for k, r in runs.items() if isinstance(r, dict) and r.get("status") == "running"}
     finished = {k for k, r in runs.items() if isinstance(r, dict) and r.get("status") and r.get("status") != "running"}
     live_pids, live_tasks, known_tasks = set(), set(), set(str(k) for k in (state.data.get("tasks") or {}))
+    live_cands: dict[str, set[str]] = {}
     for rid, r in runs.items():
         if not isinstance(r, dict):
             continue
-        cards = {k for k in release_cards(r) if k} | ({str(r["task_id"])} if r.get("task_id") else set())
+        rc = {k: v for k, v in release_cards(r).items() if k}
+        cards = set(rc) | ({str(r["task_id"])} if r.get("task_id") else set())
         known_tasks |= cards
         if rid in live:
             live_tasks |= cards
+            for k in cards:  # "" = the run's version is not known (an executor before its candidate): keeps any
+                live_cands.setdefault(k, set()).add(norm_candidate(str(rc.get(k) or r.get("candidate") or "")))
             try:
                 live_pids.add(int(r.get("pid")))
             except (TypeError, ValueError):
                 pass
     return {"live": live, "finished": finished, "live_pids": live_pids, "live_tasks": live_tasks,
-            "known_tasks": known_tasks, "unknown": dirs - set(runs)}
+            "live_cands": live_cands, "known_tasks": known_tasks, "unknown": dirs - set(runs)}
+
+
+REAP_CAND_RE = re.compile(r"v?((?=[0-9]*[a-f])[0-9a-f]{7,40})", re.I)  # at least one a–f: a date folder is no id
+
+
+def reap_cand_live(seg: str, cands: set[str]) -> bool:
+    """A rule (c) process under outputs/lean/<task>/<role-dir>/<seg>/ whose <seg> is a commit-like id (7–40 hex with a
+    letter, an optional "v"): True while a live run on that task works on that candidate — any "/"-part of its version
+    (commit, image sha256:…, data hash, repo commit) with one id a prefix of the other, so a short sha matches the full
+    one — or on a version lean does not know ("" or no hex part: kept, conservatively)."""
+    m = REAP_CAND_RE.fullmatch(seg or "")
+    if not m:
+        return bool(cands)
+    sid = m.group(1).lower()
+    for c in cands:
+        parts = [x.strip().lower().removeprefix("sha256:") for x in str(c or "").split("/")]
+        parts = [x[1:] if x[:1] == "v" and re.fullmatch(r"[0-9a-f]{7,64}", x[1:]) else x for x in parts]
+        ids = [x for x in parts if re.fullmatch(r"[0-9a-f]{7,64}", x)]
+        if not ids or any(x.startswith(sid) or sid.startswith(x) for x in ids):
+            return True
+    return False
 
 
 def proc_run(env: dict, slug: str, threads: dict[str, str]) -> str:
@@ -10884,9 +10922,10 @@ def reap_candidates(cfg: Config, state: State, procs: list[dict], threads: dict[
     it, an ancestor or a descendant — it outranks (c); LEAN_RESOURCE on it or an ancestor (a shared VM or slot
     outlives the run that opened it); a terminal on it or an ancestor (started by hand); lean itself or goal_monitor as
     it or an ancestor; an owning run that is live or that state does not know as finished (for (c): any live or
-    unknown run on that task; a descendant proving a live or unknown run); a live run's pid as itself or an ancestor;
+    unknown run on that task — when the path segment after <task>/<role-dir>/ is a commit-like id, only a live run on
+    that candidate or on a version lean does not know; a descendant proving a live or unknown run); a live run's pid as itself or an ancestor;
     age within cleanup.process_grace_minutes; a (c) match whose own environment is unreadable (macOS: /bin/zsh) unless
-    a readable descendant proves a finished run of this project; pid ≤ 1, this process and its ancestors. A candidate
+    a readable descendant proves a finished run of this project or it is an orphaned stand (orphan_stand); pid ≤ 1, this process and its ancestors. A candidate
     under another candidate goes with it (descendants are collected by reap_targets)."""
     c = cfg.cleanup
     uid = os.getuid()
@@ -10929,7 +10968,7 @@ def reap_candidates(cfg: Config, state: State, procs: list[dict], threads: dict[
         if p["uid"] != uid or p["pid"] <= 1 or p["pid"] in mine:
             continue
         env = p.get("env") or {}
-        proj, thread = env.get("LEAN_PROJECT_ID", ""), env.get("CODEX_THREAD_ID", "")
+        proj, thread, seg = env.get("LEAN_PROJECT_ID", ""), env.get("CODEX_THREAD_ID", ""), ""
         if thread:
             if thread not in threads:
                 continue  # a codex session that is not a run of this project (the owner's own): never ours
@@ -10943,7 +10982,9 @@ def reap_candidates(cfg: Config, state: State, procs: list[dict], threads: dict[
             if not text:
                 continue
             mk = next(mk for mk in markers if mk in text)
-            reason, run, task = "c", "", re.split(r"[/\s\"';|&]", text.split(mk, 1)[1], maxsplit=1)[0]
+            parts = re.split(r"[\s\"';|&]", text.split(mk, 1)[1], maxsplit=1)[0].split("/")
+            reason, run, task = "c", "", parts[0]
+            seg = parts[2] if len(parts) > 2 and REAP_CAND_RE.fullmatch(parts[2]) else ""
             if not task or task not in rs["known_tasks"]:
                 continue  # not a card's folder (dash/, prod-runs/, reports): nothing proves a run started it
         counts["owned"] += 1
@@ -10951,7 +10992,8 @@ def reap_candidates(cfg: Config, state: State, procs: list[dict], threads: dict[
         desc_runs = {proc_run(x.get("env"), cfg.slug, threads) for x in desc} - {""}
         cmd = p.get("command") or ""
         if p["pid"] in live_pids or any(x["pid"] in live_pids for x in anc) or (run and run in live) \
-                or (reason == "c" and (task in rs["live_tasks"] or any(f"-{task}-" in d for d in rs["unknown"]))) \
+                or (reason == "c" and ((reap_cand_live(seg, rs["live_cands"].get(task, set())) if seg
+                                        else task in rs["live_tasks"]) or any(f"-{task}-" in d for d in rs["unknown"]))) \
                 or desc_runs & live:
             counts["kept_live"] += 1
             continue
@@ -10961,7 +11003,7 @@ def reap_candidates(cfg: Config, state: State, procs: list[dict], threads: dict[
         if (run and run not in finished) or (desc_runs - finished):
             counts["kept_unknown"] += 1  # a run state does not know as over (a CLI run, an unsaved spawn)
             continue
-        if reason == "c" and not p.get("env_ok") and not desc_runs:
+        if reason == "c" and not p.get("env_ok") and not desc_runs and not orphan_stand(p, anc, desc, cfg.slug, threads):
             counts["kept_unknown"] += 1  # unreadable env and nothing below proves a run of this project
             continue
         if proc_protected(p) or proc_shared_app(p) or tty(p) \
@@ -10973,6 +11015,17 @@ def reap_candidates(cfg: Config, state: State, procs: list[dict], threads: dict[
         found.append({"pid": p["pid"], "ppid": p["ppid"], "age": p["age"], "lstart": p.get("lstart", ""),
                       "reason": reason, "run": run, "task": task, "command": cmd})
     return found, counts
+
+
+def orphan_stand(p: dict, anc: list[dict], desc: list[dict], slug: str, threads: dict[str, str]) -> bool:
+    """A rule (c) launcher whose own environment macOS does not print (/bin/bash launch.sh, zsh serve.zsh) that is a
+    stand left by a finished run, not the owner's session: orphaned (re-parented to launchd, no ancestor left — a
+    session that started it is gone) and the server it runs is visible below it — at least one descendant with a
+    readable environment, none of them carrying a foreign identity (an `env -i` server carries none). The owner's
+    codex or tmux shows its CODEX_THREAD_ID / TMUX in such a server, a live run is caught before this rule."""
+    readable = [x for x in desc if x.get("env_ok")]
+    return p.get("ppid") == 1 and not anc and bool(readable) \
+        and not any(proc_foreign(x.get("env"), slug, threads) for x in readable)
 
 
 def proc_shared_app(p: dict) -> bool:

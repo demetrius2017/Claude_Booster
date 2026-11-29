@@ -3857,6 +3857,52 @@ def test_probe_brief_checks_the_news_entry_and_the_skip_claim(tmp_path):
     assert "## Новость" not in mod2.brief_probe(cfg2, t, "ui", "v1", "a", "p")
 
 
+@pytest.mark.parametrize("kind", ["ui", "api"])
+@pytest.mark.parametrize("case", [
+    "editorial withdrawal", "unrelated card", "unrelated project", "unrelated feed",
+    "after release", "new article supplied", "skip not supplied",
+])
+def test_probe_brief_scopes_the_acceptance_announcement_withdrawal(tmp_path, kind, case):
+    news_config = NEWS_IN_RELEASE.replace("CHANGELOG.md", "frontend/src/data/releases.ts")
+    mod, cfg, _ = _offline(tmp_path, extra_toml=news_config)
+    cfg.name = "Электросмета"
+    card = {
+        "id": "rework-news-engineering-final-acceptance",
+        "criterion": "Финальная приёмка сохраняет отметки и замечание.",
+        "news_skip": "Редакционное снятие прежнего анонса по решению стратега.",
+    }
+    if case == "unrelated card":
+        card["id"] = "visible-change"
+    elif case == "unrelated project":
+        cfg.name = "Другой проект"
+    elif case == "unrelated feed":
+        cfg.news["feed_path"] = "CHANGELOG.md"
+    elif case == "after release":
+        cfg.news.update(mode="after_release", publish_cmd="true")
+    elif case == "new article supplied":
+        card["news_title"] = "Новая статья"
+    elif case == "skip not supplied":
+        card.pop("news_skip")
+
+    brief = mod.brief_probe(cfg, card, kind, "abc1234", "probe", "p")
+    news = brief.split("## Новость\n", 1)[1].split("## Что сделать", 1)[0]
+    assert card["criterion"] in brief
+    if case == "editorial withdrawal":
+        for requirement in (
+            "точной версии abc1234", "одинаковом реестре публикаций", "только анонс",
+            "двух ключей", "Состав, содержание и порядок", "Новой записи быть не должно",
+            "обе прежние ссылки", "инструкция и сохранённые отметки с замечанием",
+            "Для любых других видимых изменений требуется новость",
+        ):
+            assert requirement in news
+    else:
+        assert "стратег согласовал снятие" not in news
+        if case in ("new article supplied", "skip not supplied"):
+            assert "FAIL по новости" in news
+        else:
+            assert "если изменение видно пользователям" in news and "«нужна новость»" in news
+
+
 def test_ready_without_news_goes_back_once_without_probes_then_owner(tmp_path):
     mod, cfg, state = _offline(tmp_path, extra_toml=NEWS_IN_RELEASE)
     card = {"id": "c1", "version": 2, "status": "ready", "title": "Т", "candidate": "v1", "criterion": "к"}
@@ -9566,6 +9612,38 @@ def test_cleanup_process_keys_are_validated(bad, key):
     assert mod.load_cleanup(None)["processes"] is False
 
 
+def test_reaper_takes_old_candidate_stands_while_a_newer_candidate_runs_on_the_card(tmp_path, monkeypatch):
+    """A probe stand under outputs/lean/<task>/<role-dir>/<commit>/ belongs to that candidate: a live run on the same
+    card that works on another candidate does not keep it; the same candidate (full or short sha, "v"-prefixed) or a
+    live run whose candidate lean does not know does; a non-hex segment keeps the per-task rule."""
+    mod, cfg, state = _reaper(tmp_path, monkeypatch)
+    out = f"{cfg.root}/outputs/lean"
+    old, new = "076ab19d12d3162ec4c1f8ce5aeb134d91b4036d", "3d4a080e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c"
+    state.data["runs"]["probe-ui-live-2"]["candidate"] = new[:12] + "/sha256:" + "e" * 64
+    state.data["runs"]["executor-unk-4"] = {"status": "running", "pid": 501, "task_id": "unk-task"}
+    state.data["tasks"]["unk-task"] = {}
+    procs = [
+        _p(40, cmd=f"python {out}/live-task/probe-ui/{old}/serve.py 6000"),            # old candidate: reaped
+        _p(41, cmd=f"python {out}/live-task/probe-ui/{new}/serve.py 6001"),            # same candidate: kept
+        _p(42, cmd="python serve.py", cwd=f"{out}/live-task/probe-api/v{new[:7]}"),    # v-prefixed short sha: kept
+        _p(43, cmd=f"python {out}/live-task/probe-ui/run-2/serve.py"),                 # non-hex: per-task rule, kept
+        _p(44, cmd=f"python {out}/unk-task/probe-ui/{old}/serve.py"),                  # live candidate unknown: kept
+        _p(45, cmd=f"python {out}/live-task/probe-ui/v{old[:9]}/serve.py"),            # v-prefixed old: reaped
+    ]
+    found, counts = _cands(mod, cfg, state, procs)
+    assert set(found) == {40, 45}, (found, counts)
+    assert counts["kept_live"] == 4, counts
+    # Without any live run on the card the stand of the live candidate goes as before.
+    state.data["runs"]["probe-ui-live-2"]["status"] = "done"
+    found, _ = _cands(mod, cfg, state, procs[:4])
+    assert set(found) == {40, 41, 42, 43}, found
+    assert mod.reap_cand_live("abc1234", {""}) and not mod.reap_cand_live("abc1234", {"def5678"})
+    assert mod.reap_cand_live("vABC1234", {"abc12345678"}) and mod.reap_cand_live("abc1234", {"какая-то версия"})
+    multi = "4224004" + "1" * 57 + "/sha256:" + "6" * 64 + "/c87b13a4d7c998a298916ab99ecacc47dbd8fda6"
+    assert mod.reap_cand_live("c87b13a4d7c9", {multi}) and not mod.reap_cand_live("076ab19d", {multi})
+    assert mod.REAP_CAND_RE.fullmatch("20261129") is None   # a date folder keeps the per-task rule
+
+
 def test_reaper_keeps_runs_state_does_not_know_as_finished(tmp_path, monkeypatch):
     """A CLI run (kaizen replay, strategy audit) has a run folder and a thread but no state entry; a spawn may not be
     saved yet. Only a run state records as over is reaped."""
@@ -9626,6 +9704,41 @@ def test_reaper_fails_closed_without_environments(tmp_path, monkeypatch):
     assert counts["kept_unknown"] == 2 and counts["kept_live"] == 2, counts   # 123 and 120; 125 and 126
     targets = mod.reap_targets(cfg, state, procs, [found[121], found[122]], mod.run_threads(cfg), 50, self_pid=99999)
     assert sorted(t["pid"] for t in targets) == [121, 122]
+
+
+def test_reaper_takes_orphaned_launcher_and_env_i_server_after_the_card_was_released(tmp_path, monkeypatch):
+    """29.11 22:25: a probe's `/bin/bash <sandbox>/launch.sh <sandbox> <root>/outputs/lean/<card>/…` (macOS prints no
+    env for /bin/bash, re-parented to launchd) with its `env -i` python serve.py child (readable env, no identity, no
+    outputs path) survived a reap after the card was released. Orphaned, with a readable identity-free server below,
+    both go; the same pair under a live run's card, with the owner's thread in the server, or still under a parent
+    session, is kept."""
+    mod, cfg, state = _reaper(tmp_path, monkeypatch)
+    out = f"{cfg.root}/outputs/lean"
+    state.data["tasks"]["power-row"] = {"status": "released"}
+    state.data["runs"]["probe-ui-power-row-9"] = {"status": "done", "pid": 902, "task_id": "power-row",
+                                                  "candidate": "eda9a8cd4bb114407b9d0efab6a56ca134d10e00"}
+    lab = "/private/tmp/eea-power-ui-eda9.deBsxQ3i"
+    launch = f"/bin/bash {lab}/launch.sh {lab} {out}/power-row/probe-ui"
+    serve = f"/opt/homebrew/Cellar/python@3.11/3.11.9/Frameworks/Python.framework/Versions/3.11/Resources/Python.app/Contents/MacOS/Python -u {lab}/serve.py 49920"
+    procs = [_p(71784, cmd=launch, env_ok=False, age=6 * 3600 + 49 * 60),
+             _p(71871, ppid=71784, cmd=serve, env={}, env_ok=True, cwd=f"{lab}/tree", age=6 * 3600 + 49 * 60)]
+    found, counts = _cands(mod, cfg, state, procs)
+    assert set(found) == {71784} and found[71784]["reason"] == "c" and found[71784]["task"] == "power-row", (found, counts)
+    targets = mod.reap_targets(cfg, state, procs, list(found.values()), mod.run_threads(cfg), 50, self_pid=99999)
+    assert sorted(t["pid"] for t in targets) == [71784, 71871]
+    # The owner's codex/tmux shows in the server: kept.
+    owner = [procs[0], dict(procs[1], env={"TMUX": "/private/tmp/tmux-501/default,1,0"})]
+    assert _cands(mod, cfg, state, owner)[0] == {}
+    # Still under a session (not orphaned): kept as before.
+    held = [_p(4000, cmd="zsh -l", env_ok=False), dict(procs[0], ppid=4000), procs[1]]
+    assert _cands(mod, cfg, state, held)[0] == {}
+    # Nothing readable below: kept as before.
+    assert _cands(mod, cfg, state, procs[:1])[0] == {}
+    # A live probe on the card keeps the pair.
+    state.data["runs"]["probe-ui-power-row-10"] = {"status": "running", "pid": 903, "task_id": "power-row",
+                                                   "candidate": "eda9a8c"}
+    found, counts = _cands(mod, cfg, state, procs)
+    assert found == {} and counts["kept_live"] == 1, counts
 
 
 def test_reaper_keeps_owner_sessions_shared_folders_and_children_of_lean(tmp_path, monkeypatch):
