@@ -18,7 +18,7 @@ import subprocess
 import sys
 import time
 import urllib.request
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -110,6 +110,22 @@ if "· R&D ·" in first:
     answer = {"next_study": plan.get("next_study", ""), "cards": plan.get("cards", [])}
     open(path, "w", encoding="utf-8").write("# Отчёт\nВопросов 12 из 40 смет.\n\n```json\n" + json.dumps(answer, ensure_ascii=False) + "\n```\n")
     print("Отчёт записан.")
+    sys.exit(0)
+if "· разбор потерь ·" in first:
+    # scenario["kaizen"] = {"silent": bool, "items": {key: item}, "default": item}: one answer per incident in the brief
+    plan = scenario.get("kaizen", {})
+    report = re.search(r"^1\. Файл отчёта: (\S+)$", brief, re.M).group(1)
+    keys = re.findall(r"^### (\S+) · ", brief, re.M)
+    with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"first": first, "tid": "kaizen", "report": report, "keys": keys, "brief": brief,
+                             "home": os.environ.get("CODEX_HOME", "")}) + "\n")
+    if plan.get("silent"):
+        sys.exit(0)
+    items = [dict(plan.get("items", {}).get(k) or plan.get("default") or {}, key=k) for k in keys if k not in plan.get("skip", [])]
+    path = os.path.join(os.environ["LEAN_PROJECT_ROOT"], report)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, "w", encoding="utf-8").write("# Разбор\nПять почему.\n\n```json\n" + json.dumps({"incidents": items}, ensure_ascii=False) + "\n```\n")
+    print("Разбор записан.")
     sys.exit(0)
 tid = re.search(r'карточка (\S+)', first).group(1)
 with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as fh:
@@ -8435,3 +8451,486 @@ def test_executor_brief_of_a_probe_return_asks_for_a_class_fix(tmp_path):
     assert "## Возврат по пробе probe-api-x-vabc" in ret and "весь класс" in ret and "параметризованным тестом" in ret
     for other in ("release-stop", "strategy", "feed-guard", "base-advance-rebuild"):
         assert "Возврат по пробе" not in mod.brief_executor(cfg, card, "lean-executor", None, other)
+
+
+# ───────────── Loss analysis (kaizen) and the capacity andon ─────────────
+
+KAIZEN_ON = "enabled = true"
+
+
+def _kaizen(tmp_path, kaizen=KAIZEN_ON, limits="", extra="", board=""):
+    """An offline project with loss analysis on and two executor accounts (it never spends the last usable one)."""
+    if "[executors]" not in extra:
+        extra = f"{RND_TWO}\n{extra}"
+    return _offline(tmp_path, limits, extra_board=board, extra_toml=f"[kaizen]\n{kaizen}\n{extra}")
+
+
+@pytest.mark.parametrize("toml,needle", [
+    ('[kaizen]\nenabled = "yes"', "kaizen.enabled"),
+    ('[kaizen]\ncooldown_minutes = 0', "kaizen.cooldown_minutes"),
+    ('[kaizen]\nper_day = 0', "kaizen.per_day"),
+    ('[kaizen]\nmax_cards = 11', "kaizen.max_cards"),
+    ('[kaizen]\nreturns_threshold = 0', "kaizen.returns_threshold"),
+    ('[kaizen]\nmax_incidents = 0', "kaizen.max_incidents"),
+    ('[kaizen]\nmax_minutes = 2000', "kaizen.max_minutes"),
+    ('[kaizen]\nout_dir = "../x"', "kaizen.out_dir"),
+    ('[kaizen]\ntag = ""', "kaizen.tag"),
+    ('[kaizen]\nthreshold = 2', "[kaizen]: неизвестные ключи"),
+    ('[capacity]\ncmd = 5', "capacity.cmd"),
+    ('[capacity]\ncmd = "x"\nevery_minutes = 0', "capacity.every_minutes"),
+    ('[capacity]\ncmd = "x"\ntimeout_seconds = 601', "capacity.timeout_seconds"),
+    ('[capacity]\nmin = 3', "[capacity]: неизвестные ключи"),
+])
+def test_kaizen_and_capacity_config_validation(tmp_path, toml, needle):
+    with pytest.raises(Exception) as info:
+        _offline(tmp_path, extra_toml=toml)
+    assert type(info.value).__name__ == "LeanError" and needle in str(info.value) and info.value.code == 2, info.value
+
+
+def test_kaizen_defaults_and_off_changes_nothing(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    assert cfg.kaizen == {"enabled": False, "cooldown_minutes": 60, "per_day": 24, "max_cards": 2, "returns_threshold": 2,
+                          "max_incidents": 5, "max_minutes": 60, "out_dir": "reports/kaizen", "tag": "kaizen"}
+    assert cfg.capacity == {"cmd": "", "every_minutes": 10, "timeout_seconds": 60} and not mod.capacity_on(cfg)
+    card = _open_card("c1")
+    for _ in range(3):
+        mod.count_return(cfg, state, card, {"retries": 0, "at": mod.iso(), "returned": "probe-api-c1-v1"})
+    assert mod.kaizen_incident(cfg, state, "stopped", "c1", candidate="v1") is None and "kaizen" not in state.data
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    assert a.metrics["kaizen"] == "выключен" and not _types(a, "kaizen")
+    assert not any(x.startswith("Разбор потерь") or x.startswith("Запас ресурсов") for x in mod.standing_lines(cfg, a, state))
+    assert mod.capacity_tick(cfg, state) is None and "capacity" not in state.data
+
+
+def test_kaizen_incidents_once_per_card_criterion_and_release_outcome(tmp_path):
+    mod, cfg, state = _kaizen(tmp_path)
+    card = _open_card("c1")
+    mod.count_return(cfg, state, card, {"retries": 0, "at": mod.iso(), "returned": "probe-api-c1-v1"})
+    assert not mod.kaizen_state(state)["incidents"]  # one return is below returns_threshold 2
+    mod.count_return(cfg, state, card, {"retries": 0, "at": mod.iso(), "returned": "probe-api-c1-v2"})
+    crit = mod.strategy_crit(cfg, card)
+    key = f"returns:c1:{crit[:8]}"
+    inc = mod.kaizen_state(state)["incidents"]
+    assert list(inc) == [key] and inc[key]["returns"] == 2 and inc[key]["status"] == "pending", inc
+    mod.count_return(cfg, state, card, {"retries": 0, "at": mod.iso(), "returned": "probe-api-c1-v3"})
+    assert list(mod.kaizen_state(state)["incidents"]) == [key]  # once per card and criterion
+    rewritten = {**card, "criterion": "новый критерий"}
+    mod.count_return(cfg, state, rewritten, {"retries": 0, "at": mod.iso(), "returned": "probe-api-c1-v4"})
+    assert len(mod.kaizen_state(state)["incidents"]) == 2  # a new criterion version, total still over the threshold
+    assert mod.kaizen_incident(cfg, state, "stopped", "r1", candidate="abcdef1234567890", run_id="release-r1-1") == "stopped:r1:abcdef123456"
+    assert mod.kaizen_incident(cfg, state, "stopped", "r1", candidate="abcdef1234567890") is None
+    assert mod.kaizen_incident(cfg, state, "rolled_back", "r1", candidate="abcdef1234567890") == "rolled_back:r1:abcdef123456"
+    assert mod.kaizen_incident(cfg, state, "other", "r1") is None
+    assert mod.kaizen_state(state)["incidents"]["stopped:r1:abcdef123456"]["run"] == "release-r1-1"
+
+
+def test_kaizen_gate_batch_budget_and_yield(tmp_path):
+    mod, cfg, state = _kaizen(tmp_path, KAIZEN_ON + "\nmax_incidents = 2")
+    a = mod.assess({"tasks": [], "entries": []}, cfg, state)
+    assert not _types(a, "kaizen") and a.metrics["kaizen"] == "случаев нет"
+    assert a.metrics["kaizen_line"] == "Разбор потерь: разобрано 0, ждут 0, карточек-контрмер предложено 0"
+    for i in range(3):
+        mod.kaizen_incident(cfg, state, "stopped", f"r{i}", candidate="v1", at=mod.iso(mod.now() - mod.timedelta(minutes=10 - i)))
+    a = mod.assess({"tasks": [], "entries": []}, cfg, state)
+    act = _types(a, "kaizen")
+    assert len(act) == 1 and act[0]["incidents"] == ["stopped:r0:v1", "stopped:r1:v1"], a.actions  # oldest first, capped
+    line = next(x for x in mod.standing_lines(cfg, a, state) if x.startswith("Разбор потерь"))
+    assert line == "Разбор потерь: разобрано 0, ждут 3, карточек-контрмер предложено 0 · далее stopped:r0:v1 и ещё 1: запуск", line
+    state.data["runs"]["kaizen-x"] = {"role": "kaizen", "task_id": "", "status": "running", "pid": 1, "dir": str(tmp_path),
+                                      "started_at": mod.iso(), "account": "/tmp/acct-a", "incidents": ["stopped:r0:v1"]}
+    a = mod.assess({"tasks": [], "entries": []}, cfg, state)
+    assert not _types(a, "kaizen") and a.metrics["kaizen"] == "уже работает" and a.metrics["idle_minutes"] is not None
+    assert mod.pick_account(cfg, state, "kaizen") in {"/tmp/acct-a", "/tmp/acct-b"}
+    state.data["runs"]["kaizen-x"]["started_at"] = mod.iso(mod.now() - mod.timedelta(minutes=65))
+    a = mod.assess({"tasks": [], "entries": []}, cfg, state)
+    kill = [x for x in _types(a, "kill") if x["run_id"] == "kaizen-x"]
+    assert kill and "kaizen.max_minutes 60" in kill[0]["why"], a.actions
+    state.data["runs"]["kaizen-x"].update(status="exited", started_at=mod.iso(mod.now() - mod.timedelta(minutes=5)))
+    a = mod.assess({"tasks": [], "entries": []}, cfg, state)
+    assert not _types(a, "kaizen") and a.metrics["kaizen"].startswith("пауза после запуска"), a.metrics["kaizen"]
+    assert mod.slot_class(run="kaizen-stopped-r0-v1-20261129-101500-3") == "rnd" and mod.slot_class(role="kaizen") == "rnd"
+    # One usable account: the analysis never spends the account the line works on.
+    one, cfg1, state1 = _kaizen(tmp_path / "one", extra='[executors]\nkind = "codex"')
+    one.kaizen_incident(cfg1, state1, "stopped", "r1", candidate="v1")
+    a = one.assess({"tasks": [], "entries": []}, cfg1, state1)
+    assert not _types(a, "kaizen") and a.metrics["kaizen"].startswith("уступает конвейеру: рабочий аккаунт 1"), a.metrics["kaizen"]
+    # The conveyor needs the free account this tick: the analysis waits (and the R&D lab yields to it too).
+    two, cfg2, state2 = _kaizen(tmp_path / "two")
+    two.kaizen_incident(cfg2, state2, "stopped", "r1", candidate="v1")
+    state2.data["runs"]["planner-x"] = {"role": "planner", "task_id": "", "status": "running", "pid": 1, "account": "/tmp/acct-a",
+                                        "dir": str(tmp_path), "started_at": two.iso()}
+    a = two.assess({"tasks": [_open_card("c1")], "entries": []}, cfg2, state2)
+    assert _types(a, "dispatch") and not _types(a, "kaizen"), a.actions
+    assert a.metrics["kaizen"].startswith("уступает конвейеру: свободных аккаунтов 1, конвейеру в этом такте нужно 1"), a.metrics["kaizen"]
+    assert "kaizen" in two.RND_CONVEYOR_SPAWNS
+
+
+def test_kaizen_cards_are_not_exempt_and_wait_for_the_owners_veto(tmp_path):
+    mod, cfg, state = _kaizen(tmp_path, extra=f'[strategy]\n{STRATEGY_ON}\nexempt_sources = ["lean-kaizen"]')
+    (cfg.root / "docs").mkdir(exist_ok=True)
+    (cfg.root / "docs" / "strategy.md").write_text(STRATEGY_DOC, encoding="utf-8")
+    card = _open_card("k1", proposed_by="lean-kaizen", proposed_at=mod.iso(), tags=["kaizen"])
+    a = mod.assess({"tasks": [card], "entries": []}, cfg, state)
+    assert mod.strategy_input_state(cfg, card) == "need"
+    assert [p["task_id"] for p in a.proposed] == ["k1"] and not _types(a, "dispatch")
+    assert _types(a, "strategize")[0]["task_ids"] == ["k1"]
+
+
+def test_kaizen_brief_carries_the_exact_evidence(tmp_path):
+    (tmp_path / "offline" / "docs").mkdir(parents=True)
+    (tmp_path / "offline" / "docs" / "lean_standard.md").write_text("# Стандарт\n", encoding="utf-8")
+    mod, cfg, state = _kaizen(tmp_path, extra='[standard]\npath = "docs/lean_standard.md"\n[release]\nprecheck_cmd = ".claude/lean/precheck.py"')
+    at = mod.now() - mod.timedelta(minutes=30)
+    run_dir = tmp_path / "run-rel"
+    run_dir.mkdir()
+    (run_dir / "last.md").write_text("Остановлено: свободно 1,32 ГБ на /mnt/archive при минимуме 1,99 ГБ.", encoding="utf-8")
+    state.data["runs"]["release-ct-1"] = {"role": "release", "task_id": "ct", "status": "exited", "dir": str(run_dir),
+                                          "started_at": mod.iso(at), "candidate": "2a3afdc7"}
+    mod.kaizen_incident(cfg, state, "stopped", "ct", candidate="2a3afdc7", run_id="release-ct-1", why="остановлен до переключения: место",
+                        at=mod.iso(at))
+    lines = [{"at": mod.iso(at - mod.timedelta(minutes=5)), "kind": "spawn", "run_id": "release-ct-1", "role": "release", "task_id": "ct"},
+             {"at": mod.iso(at + mod.timedelta(minutes=2)), "kind": "cleanup", "worktrees": 2, "branches": 98},
+             {"at": mod.iso(at + mod.timedelta(minutes=3)), "kind": "resource_cleanup", "resource": "proof-vm", "rc": 0},
+             {"at": mod.iso(at + mod.timedelta(minutes=4)), "kind": "spawn", "run_id": "executor-other-1", "task_id": "other"},
+             {"at": mod.iso(at - mod.timedelta(minutes=200)), "kind": "exit", "task_id": "ct", "effect": "старое вне окна"}]
+    state.events.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in lines) + "не json\n", encoding="utf-8")
+    card = {"id": "ct", "version": 3, "status": "hold", "title": "Трансформаторы тока по узлам", "criterion": "крит ТТ",
+            "result": "собрано", "blocker": "архивный том мал", "next": "освободить место", "release_outcome": "stopped",
+            "release_stop_reason": "Проверка места для 7/7 на 2a3afdc7: архивный том — 1,32 ГБ"}
+    entries = [{"id": "probe-api-ct-v1", "kind": "audit", "task_id": "ct", "verdict": "FAIL", "candidate": "v1",
+                "updated_at": mod.iso(at), "result": "TA01 не найден", "next": "проверить класс подписей"},
+               {"id": "probe-ui-ot-v1", "kind": "audit", "task_id": "other", "verdict": "FAIL", "result": "чужой"}]
+    incs = [dict(v, key=k) for k, v in mod.kaizen_state(state)["incidents"].items()]
+    rel = mod.kaizen_report_rel(cfg, [i["key"] for i in incs])
+    assert rel.startswith("reports/kaizen/") and rel.endswith("_stopped-ct-2a3afdc7.md"), rel
+    brief = mod.brief_kaizen(cfg, state, {"tasks": [card], "entries": entries}, incs, rel)
+    assert brief.splitlines()[0] == "# Задание конвейера · разбор потерь · случаев 1"
+    assert "### stopped:ct:2a3afdc7 · выпуск остановлен до переключения · карточка ct · версия 2a3afdc7" in brief
+    for needle in ("- criterion: крит ТТ", "- result: собрано", "- blocker: архивный том мал", "- next: освободить место",
+                   "release_stop_reason: Проверка места", "свободно 1,32 ГБ на /mnt/archive", "probe-api-ct-v1 · FAIL",
+                   "TA01 не найден", "проверить класс подписей", '"kind": "cleanup"', '"run_id": "release-ct-1"', "proof-vm",
+                   f"1. Файл отчёта: {rel}", "пять «почему»".capitalize()[:4], "ожидание, переделка, брак, лишняя обработка, перепроизводство, перемещение, запасы",
+                   "docs/lean_standard.md", ".claude/lean/precheck.py", "/api/workspace", '"countermeasure"', '"exists"', "Только чтение"):
+        assert needle in brief, needle
+    assert "старое вне окна" not in brief and "executor-other-1" not in brief and "чужой" not in brief
+    # A root analysed earlier is listed for reuse (one root, one card).
+    mod.kaizen_state(state)["roots"]["archive-workdir-lifecycle"] = {"card": "kaizen-archive", "title": "Владелец рабочих папок"}
+    assert "- archive-workdir-lifecycle — Владелец рабочих папок (карточка kaizen-archive)" in mod.brief_kaizen(cfg, state, {"tasks": [card], "entries": []}, incs, rel)
+
+
+def _ready_release(mod):
+    card = {"id": "p1", "version": 2, "status": "ready", "title": "П", "candidate": "v9", "criterion": "к", "priority": "P1"}
+    return {"tasks": [card], "entries": _probe_audits("p1", "v9")}
+
+
+def _cap_script(root, body):
+    p = root / "cap.sh"
+    p.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+    p.chmod(0o755)
+    return p
+
+
+def test_capacity_andon_holds_new_releases_until_recovery(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[release]\nmode = "executor"\n[capacity]\ncmd = "./cap.sh"\nevery_minutes = 10')
+    assert _types(mod.assess(_ready_release(mod), cfg, state), "release")  # no reading yet: nothing held
+    _cap_script(cfg.root, """echo '{"archive": {"free": 1.3, "min": 3, "unit": "GB"}, "root": {"free": 10, "min": 5, "unit": "GB"}}'""")
+    rec = mod.capacity_tick(cfg, state)
+    assert rec["low"] == ["archive"] and not rec["error"] and rec["low_since"] == rec["at"], rec
+    assert any('"kind": "capacity"' in x and "archive" in x for x in state.events.read_text(encoding="utf-8").splitlines())
+    a = mod.assess(_ready_release(mod), cfg, state)
+    assert not _types(a, "release"), a.actions
+    assert "нехватка ресурса archive: 1.3 < 3 GB — новый выпуск не запускаю до восстановления" in a.violations, a.violations
+    assert a.metrics["capacity_low"] == [{"name": "archive", "free": 1.3, "min": 3.0, "unit": "GB"}]
+    assert a.awaiting and a.awaiting[0].get("capacity") == "ждёт запаса ресурса archive", a.awaiting
+    line = next(x for x in mod.standing_lines(cfg, a, state) if x.startswith("Запас ресурсов"))
+    assert "archive 1.3 GB (мин 3) — НЕХВАТКА" in line and "root 10 GB (мин 5)" in line and line.endswith("выпуск придержан"), line
+    # A running release is never killed by the andon.
+    state.data["runs"]["release-p0-1"] = {"role": "release", "task_id": "p0", "status": "running", "pid": os.getpid(),
+                                          "dir": str(tmp_path), "started_at": mod.iso(), "account": "/tmp/a"}
+    a = mod.assess(_ready_release(mod), cfg, state)
+    assert not [x for x in _types(a, "kill") if x["run_id"] == "release-p0-1"], a.actions
+    state.data["runs"].clear()
+    # Throttled: within every_minutes the command does not run again.
+    _cap_script(cfg.root, """echo '{"archive": {"free": 9.3, "min": 3, "unit": "GB"}}'""")
+    assert mod.capacity_tick(cfg, state) is None and state.data["capacity"]["low"] == ["archive"]
+    state.data["capacity"]["at"] = mod.iso(mod.now() - mod.timedelta(minutes=11))
+    rec = mod.capacity_tick(cfg, state)
+    assert rec["low"] == [] and "low_since" not in rec
+    a = mod.assess(_ready_release(mod), cfg, state)
+    assert _types(a, "release") and not any(v.startswith("нехватка ресурса") for v in a.violations), a.violations
+
+
+@pytest.mark.parametrize("body,needle", [
+    ("echo boom >&2; exit 3", "код 3: boom"),
+    ("echo 'not json'", "JSONDecodeError"),
+    ("""echo '{"archive": {"free": "много", "min": 3}}'""", "archive.free должен быть числом"),
+    ("""echo '{}'""", "непустой объект"),
+    ("sleep 5", "команда дольше 1 с"),
+])
+def test_capacity_unknown_reading_is_shown_and_does_not_hold(tmp_path, body, needle):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[release]\nmode = "executor"\n[capacity]\ncmd = "./cap.sh"\ntimeout_seconds = 1')
+    _cap_script(cfg.root, body)
+    rec = mod.capacity_tick(cfg, state)
+    assert needle in rec["error"] and rec["low"] == [], rec
+    a = mod.assess(_ready_release(mod), cfg, state)
+    assert _types(a, "release"), a.actions
+    assert any(v.startswith("запас ресурсов не проверен: ") and v.endswith("выпуск не придержан") for v in a.violations), a.violations
+    assert any(x.startswith("Запас ресурсов") and "не проверен" in x for x in mod.standing_lines(cfg, a, state))
+
+
+def _kaizen_harness(tmp_path, extra=""):
+    h = Harness(tmp_path)
+    h.edit_toml("[probes]", f"[kaizen]\n{KAIZEN_ON}\n{extra}\n[strategy]\n{STRATEGY_ON}\n[probes]")
+    (h.root / "docs").mkdir(exist_ok=True)
+    (h.root / "docs" / "strategy.md").write_text(STRATEGY_DOC, encoding="utf-8")
+    return h
+
+
+def _state_path(h):
+    return next((h.state_home / "claude-booster" / "lean").glob("*/state.json"))
+
+
+def _seed_incidents(h, incidents):
+    p = _state_path(h)
+    st = json.loads(p.read_text(encoding="utf-8"))
+    st.setdefault("kaizen", {}).setdefault("incidents", {}).update(incidents)
+    p.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+
+
+ARCHIVE_ANSWER = {"root": "archive-workdir-lifecycle", "root_cause": "у рабочих папок выпуска на архивном томе нет владельца очистки",
+                  "loss": "ожидание", "whys": ["выпуск остановлен", "мало места", "старые папки", "никто не убирает", "нет владельца"],
+                  "evidence": ["2026-11-29T16:23:55 остановлен до переключения"],
+                  "countermeasure": {"exists": False, "where": "", "card": {
+                      "id": "kaizen-archive-workdirs", "title": "Уборка рабочих папок выпуска на архивном томе",
+                      "priority": "P1", "criterion": "после выпуска и репетиции папки eea-* удаляются; запас тома не ниже 3 ГБ"}}}
+
+
+def test_kaizen_run_end_to_end_one_card_per_root_and_through_the_strategist(tmp_path):
+    h = _kaizen_harness(tmp_path)
+    try:
+        h.post("task", "ct", {"title": "ТТ по узлам", "status": "done", "criterion": "крит ТТ", "result": "собрано",
+                              "blocker": "архив мал", "next": "освободить"}, 0)
+        h.post("task", "rb", {"title": "Вопрос после решения", "status": "done", "criterion": "крит RB"}, 0)
+        h.post("task", "pb", {"title": "Ряд автоматов", "status": "done", "criterion": "крит PB"}, 0)
+        h.post("audit", "probe-ui-pb-vx", {"title": "Проба UI", "task_id": "pb", "candidate": "x", "probe": "ui",
+                                           "verdict": "FAIL", "result": "Не удалось загрузить выпуск", "next": "добавить .slide"})
+        h.tick()
+        stamp = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat(timespec="seconds")
+        _seed_incidents(h, {
+            "stopped:ct:2a3afdc7": {"kind": "stopped", "task_id": "ct", "candidate": "2a3afdc7", "at": stamp, "status": "pending", "tries": 0},
+            "stopped:rb:6aeff56a": {"kind": "stopped", "task_id": "rb", "candidate": "6aeff56a", "at": stamp, "status": "pending", "tries": 0},
+            "returns:pb:98a9d7e6": {"kind": "returns", "task_id": "pb", "crit": "98a9d7e6", "returns": 3, "at": stamp, "status": "pending", "tries": 0}})
+        with (_state_path(h).parent / "events.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"at": stamp, "kind": "exit", "run_id": "release-ct-1", "role": "release", "task_id": "ct",
+                                 "effect": "остановлен до переключения: архивный том 1,32 ГБ"}, ensure_ascii=False) + "\n")
+        h.set_scenario(kaizen={"items": {"stopped:ct:2a3afdc7": ARCHIVE_ANSWER, "stopped:rb:6aeff56a": ARCHIVE_ANSWER,
+                                         "returns:pb:98a9d7e6": {"root": "news-slide-rule", "root_cause": "правило .slide не было в стандарте",
+                                                                 "loss": "переделка", "countermeasure": {"exists": True, "where": "docs/lean_standard.md §Новость"}}}})
+        out = h.tick()
+        assert any(x.startswith("сделано · kaizen: разбор потерь: 3 случ.") for x in out["actions"]), out
+        run = _run_of(h, "kaizen")[0]
+        assert run["task_id"] == "" and run["report"].startswith("reports/kaizen/") and run["actor"] == "lean-kaizen"
+        brief = (Path(run["dir"]) / "brief.md").read_text(encoding="utf-8")
+        assert "- criterion: крит ТТ" in brief and "архивный том 1,32 ГБ" in brief and "Не удалось загрузить выпуск" in brief
+        st = h.state()
+        assert {v["status"] for v in st["kaizen"]["incidents"].values()} == {"running"}
+        assert not _run_of(h, "executor")
+        h.wait_workers()
+        out = h.tick()
+        run = _run_of(h, "kaizen")[0]
+        assert run["effect"].startswith(f"разбор потерь: отчёт {run['report']}, разобрано 3 из 3 · контрмера уже есть у 1 · "
+                                        "контрмер предложено 1: kaizen-archive-workdirs"), run["effect"]
+        card = h.task("kaizen-archive-workdirs")
+        assert card["status"] == "open" and card["proposed_by"] == "lean-kaizen" and card["tags"] == ["kaizen"]
+        assert card["kaizen_root"] == "archive-workdir-lifecycle" and sorted(card["kaizen_incidents"].split(", ")) == ["stopped:ct:2a3afdc7", "stopped:rb:6aeff56a"]
+        assert card["evidence"] == [run["report"]] and card["kaizen_loss"] == "ожидание" and card["priority"] == "P1"
+        st = h.state()["kaizen"]
+        assert st["cards_total"] == 1 and st["roots"]["archive-workdir-lifecycle"]["card"] == "kaizen-archive-workdirs"
+        pb = st["incidents"]["returns:pb:98a9d7e6"]
+        assert pb["status"] == "done" and pb["countermeasure"] == {"exists": True, "where": "docs/lean_standard.md §Новость"}
+        assert pb["loss"] == "переделка" and pb["root"] == "news-slide-rule"
+        assert any(x.startswith("сделано · strategize") and "kaizen-archive-workdirs" in x for x in out["actions"]), out["actions"]
+        assert not any(x.startswith("сделано · dispatch kaizen-") for x in out["actions"])
+        status_md = (h.root / "outputs" / "lean" / "status.md").read_text(encoding="utf-8")
+        assert "Разбор потерь: разобрано 3, ждут 0, карточек-контрмер предложено 1" in status_md, status_md
+        rows = json.loads(h.line("agents", "--json").stdout)
+        assert any(r["kind"] == "finished" and r["role"] == "kaizen" and r["status_text"].startswith("разбор потерь") for r in rows), rows
+        # The same root again later: no second card.
+        _seed_incidents(h, {"stopped:ct:ffff0000": {"kind": "stopped", "task_id": "ct", "candidate": "ffff0000", "at": stamp,
+                                                    "status": "pending", "tries": 0}})
+        p = _state_path(h)
+        st = json.loads(p.read_text(encoding="utf-8"))
+        for r in st["runs"].values():
+            r["started_at"] = "2026-01-01T00:00:00+00:00"  # past the cooldown
+        p.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        h.set_scenario(kaizen={"default": ARCHIVE_ANSWER})
+        h.tick()
+        h.wait_workers()
+        h.tick()
+        runs = sorted(_run_of(h, "kaizen"), key=lambda r: r["started_at"])
+        assert len(runs) == 2 and "kaizen-archive-workdirs: корень archive-workdir-lifecycle уже разобран" in runs[-1]["effect"], runs[-1]
+        assert h.state()["kaizen"]["cards_total"] == 1
+    finally:
+        h.close()
+
+
+def test_kaizen_without_report_retries_then_fails(tmp_path):
+    h = _kaizen_harness(tmp_path, "cooldown_minutes = 0.01")
+    try:
+        h.tick()
+        stamp = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(timespec="seconds")
+        _seed_incidents(h, {"stopped:x:v1": {"kind": "stopped", "task_id": "x", "candidate": "v1", "at": stamp, "status": "pending", "tries": 0}})
+        h.set_scenario(kaizen={"silent": True})
+        h.tick()
+        h.wait_workers()
+        h.tick()
+        inc = h.state()["kaizen"]["incidents"]["stopped:x:v1"]
+        assert inc["tries"] == 1 and inc["status"] in {"pending", "running"}, inc
+        run = sorted(_run_of(h, "kaizen"), key=lambda r: r["started_at"])[0]
+        assert run["effect"].startswith("разбор потерь: отчёт не записан") and "разбор потерь: отчёт" in run["violation"], run
+        for _ in range(4):
+            time.sleep(1)
+            h.wait_workers()
+            h.tick()
+            if h.state()["kaizen"]["incidents"]["stopped:x:v1"]["status"] == "failed":
+                break
+        inc = h.state()["kaizen"]["incidents"]["stopped:x:v1"]
+        assert inc["status"] == "failed" and inc["tries"] == 2, inc
+        assert len(_run_of(h, "kaizen")) == 2
+        assert "без отчёта 1 (решает владелец)" in (h.root / "outputs" / "lean" / "status.md").read_text(encoding="utf-8")
+    finally:
+        h.close()
+
+
+def test_kaizen_answer_skipping_an_incident_keeps_it_for_a_retry(tmp_path):
+    mod, cfg, state = _kaizen(tmp_path, board="enforce = true")
+    for tid in ("a", "b"):
+        mod.kaizen_incident(cfg, state, "stopped", tid, candidate="v1")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    rel = "reports/kaizen/x.md"
+    (cfg.root / "reports" / "kaizen").mkdir(parents=True)
+    (cfg.root / rel).write_text("# r\n```json\n" + json.dumps({"incidents": [dict(ARCHIVE_ANSWER, key="stopped:a:v1"),
+                                                                             {"key": "unknown", "root": "x"}]}) + "\n```\n", encoding="utf-8")
+    r = {"role": "kaizen", "dir": str(run_dir), "report": rel, "started_at": mod.iso(mod.now() - mod.timedelta(minutes=5)),
+         "incidents": ["stopped:a:v1", "stopped:b:v1"]}
+    state.data["runs"]["kaizen-1"] = r
+
+    class FakeBoard:
+        writes = []
+
+        def write(self, kind, key, fields, version=None, actor=None):
+            self.writes.append((key, fields, actor))
+            return {"record": {"id": key, "version": 1}}
+    board = FakeBoard()
+    effect = mod.kaizen_effect(cfg, state, board, "kaizen-1", r, {"tasks": [], "entries": []})
+    assert "разобрано 1 из 2" in effect and "без разбора: stopped:b:v1" in effect, effect
+    inc = mod.kaizen_state(state)["incidents"]
+    assert inc["stopped:a:v1"]["status"] == "done" and inc["stopped:b:v1"]["status"] == "pending" and inc["stopped:b:v1"]["tries"] == 1
+    assert [w[0] for w in board.writes] == ["kaizen-archive-workdirs"] and board.writes[0][2] == "lean-kaizen"
+    # Observe mode: nothing written, counted as "would propose".
+    mod2, cfg2, state2 = _kaizen(tmp_path / "obs")  # observe mode (enforce = false)
+    mod2.kaizen_incident(cfg2, state2, "stopped", "a", candidate="v1")
+    (cfg2.root / "reports" / "kaizen").mkdir(parents=True)
+    (cfg2.root / rel).write_text((cfg.root / rel).read_text(encoding="utf-8"), encoding="utf-8")
+    r2 = dict(r, incidents=["stopped:a:v1"])
+    board.writes.clear()
+    effect = mod2.kaizen_effect(cfg2, state2, board, "kaizen-1", r2, {"tasks": [], "entries": []})
+    assert "наблюдение: предложил бы 1 контрмер" in effect and not board.writes, effect
+
+
+def test_kaizen_refused_card_write_is_retried_then_dropped(tmp_path):
+    mod, cfg, state = _kaizen(tmp_path, board="enforce = true")
+    proposals = mod.kaizen_proposals({"stopped:a:v1": ARCHIVE_ANSWER})
+    assert len(proposals) == 1 and proposals[0]["root"] == "archive-workdir-lifecycle"
+
+    class Refusing:
+        n = 0
+
+        def write(self, *a, **k):
+            self.n += 1
+            raise mod.LeanError("409 занято")
+    board = Refusing()
+    parts = mod.kaizen_apply_cards(cfg, state, board, {"tasks": []}, proposals, "reports/kaizen/x.md", "kaizen-1")
+    assert any("запись отклонена" in p for p in parts) and len(mod.kaizen_state(state)["settle"]) == 1, parts
+    for _ in range(mod.KAIZEN_SETTLE_TRIES + 1):
+        mod.kaizen_settle(cfg, state, board, {"tasks": []})
+    assert mod.kaizen_state(state)["settle"] == [] and board.n == mod.KAIZEN_SETTLE_TRIES, board.n
+    assert mod.kaizen_state(state)["cards_total"] == 0
+
+
+@pytest.mark.parametrize("mode,kind,effect", [("stopped", "stopped", "остановлен до переключения"),
+                                              ("rollback", "rolled_back", "откат, удержание")])
+def test_kaizen_release_stop_and_rollback_become_incidents(tmp_path, mode, kind, effect):
+    h = _release_harness(tmp_path, 'mode = "executor"')
+    h.edit_toml("[probes]", f"[kaizen]\n{KAIZEN_ON}\n[probes]")
+    try:
+        _checked_card(h)
+        h.set_scenario(release=mode, kaizen={"default": ARCHIVE_ANSWER})
+        h.tick()
+        h.wait_workers()
+        out = h.tick()
+        inc = h.state()["kaizen"]["incidents"]
+        key = f"{kind}:r1:v1"
+        rel_run = next(k for k, v in h.state()["runs"].items() if v["role"] == "release")
+        assert list(inc) == [key] and inc[key]["run"] == rel_run and inc[key]["why"].startswith(effect), inc
+        assert any(x.startswith(f"сделано · kaizen: разбор потерь: 1 случ. — {key}") for x in out["actions"]), out["actions"]
+        brief = (Path(_run_of(h, "kaizen")[0]["dir"]) / "brief.md").read_text(encoding="utf-8")
+        assert f"Последний ответ запуска {rel_run} (last.md)" in brief and f"### {key} · " in brief
+    finally:
+        h.close()
+
+
+def test_kaizen_replay_collects_past_incidents_and_dry_run_writes_nothing(tmp_path):
+    h = _kaizen_harness(tmp_path)
+    try:
+        h.post("task", "ct", {"title": "ТТ по узлам", "status": "open", "criterion": "крит ТТ"}, 0)
+        h.post("task", "am", {"title": "Амперметры по узлам", "status": "open", "criterion": "крит АМ"}, 0)
+        h.tick()
+        p = _state_path(h)
+        st = json.loads(p.read_text(encoding="utf-8"))
+        old = "2026-11-28T10:00:00+01:00"
+        st["dispatched"]["am"] = {"returns": 2, "returns_total": 3, "returns_crit": "98a9d7e6aa", "returned": "probe-api-am-v3"}
+        st["dispatched"]["old"] = {"returns": 2, "returns_total": 2, "returns_crit": "11"}
+        st["returns"].update({"am:probe-api-am-v3": "2026-11-29T15:05:00+01:00", "old:probe-api-old-v1": old})
+        p.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        with (p.parent / "events.jsonl").open("a", encoding="utf-8") as fh:
+            for ev in ({"at": "2026-11-29T16:23:55+01:00", "kind": "exit", "run_id": "release-ct-1", "role": "release", "task_id": "ct",
+                        "effect": "остановлен до переключения: архивный том 1,32 ГБ · рабочая среда не менялась"},
+                       {"at": "2026-11-29T16:57:00+01:00", "kind": "exit", "run_id": "release-ct-2", "role": "release", "task_id": "ct",
+                        "effect": "остановлен до переключения: позже тайм-аут 124"},
+                       {"at": "2026-11-29T16:00:00+01:00", "kind": "exit", "run_id": "release-ok-1", "role": "release", "task_id": "ok",
+                        "effect": "выпущено"},
+                       {"at": old, "kind": "exit", "run_id": "release-ct-0", "role": "release", "task_id": "ct",
+                        "effect": "откат, удержание · проверка: health"}):
+                fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
+        before = p.read_text(encoding="utf-8")
+        proc = h.line("kaizen", "--replay", "--since", "2026-11-29T00:00:00+01:00", "--brief")
+        assert proc.stdout.startswith("# Задание конвейера · разбор потерь · случаев 2"), proc.stdout[:200]
+        assert "### stopped:ct:- · выпуск остановлен до переключения · карточка ct" in proc.stdout
+        assert "### returns:am:98a9d7e6 · повторные возвраты: 3 возврата" in proc.stdout and "крит АМ" in proc.stdout
+        assert "Итог по записи конвейера: остановлен до переключения: архивный том 1,32 ГБ" in proc.stdout  # the first stop is the incident
+        assert "позже тайм-аут 124" not in proc.stdout.split("### returns:am")[0].split("События журнала")[0]
+        assert "old" not in re.findall(r"^### \S+", proc.stdout, re.M) and "rolled_back" not in proc.stdout
+        proc = h.line("kaizen", "--replay", "--since", "2026-11-29T00:00:00+01:00", "--brief", "--max", "1")
+        assert re.findall(r"^### (\S+)", proc.stdout, re.M) == ["stopped:ct:-"]
+        assert h.line("kaizen", "--replay", "--since", "2026-11-29T00:00:00+01:00", "--max", "0", check=False).returncode == 2
+        h.set_scenario(kaizen={"default": ARCHIVE_ANSWER})
+        proc = h.line("kaizen", "--replay", "--since", "2026-11-29T00:00:00+01:00", "--dry-run")
+        res = json.loads(proc.stdout)
+        assert res["dry_run"] and res["incidents"] == ["stopped:ct:-", "returns:am:98a9d7e6"], res
+        assert [c["id"] for c in res["cards"]] == ["kaizen-archive-workdirs"] and res["cards"][0]["proposed_by"] == "lean-kaizen"
+        assert res["report"].startswith("reports/kaizen/") and (h.root / res["report"]).is_file()
+        with pytest.raises(urllib.error.HTTPError):
+            h.task("kaizen-archive-workdirs")
+        assert p.read_text(encoding="utf-8") == before  # replay never writes state.json
+        res = json.loads(h.line("kaizen", "--replay", "--since", "2026-11-29T00:00:00+01:00").stdout)
+        assert [c["id"] for c in res["created"]] == ["kaizen-archive-workdirs"]
+        assert h.task("kaizen-archive-workdirs")["kaizen_root"] == "archive-workdir-lifecycle"
+        res = json.loads(h.line("kaizen", "--replay", "--since", "2026-11-29T00:00:00+01:00", "--dry-run").stdout)
+        assert not res["cards"] and any("уже разобран" in x for x in res["skipped"]), res  # the board's kaizen_root dedupes
+        assert json.loads(h.line("kaizen", "--replay", "--since", "2030-01-01T00:00:00+00:00").stdout)["incidents"] == []
+        bad = h.line("kaizen", "--since", "2026-11-29T00:00:00+01:00", check=False)
+        assert bad.returncode == 2 and "нужен --replay" in bad.stderr
+    finally:
+        h.close()

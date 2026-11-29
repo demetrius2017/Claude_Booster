@@ -48,6 +48,14 @@ cooldown and daily cap, never an executor/probe/release slot, started last in a 
 conveyor needs are not tight); reports go to ``rnd.out_dir``, prototypes to ``rnd.notebooks_dir``, and lean turns the
 report's JSON tail into up to ``rnd.max_cards`` proposal cards (proposed_by ``lean-rnd``) that pass the owner's veto
 window and the strategist like any card; state ``rnd.studies``.
+With ``[kaizen] enabled`` (opt-in) a release that stopped before the switch or rolled back, and a card whose returns
+reach ``kaizen.returns_threshold``, become incidents (once per card+candidate+outcome / card+criterion); a one-off
+``kaizen`` agent (executor accounts, outside the WIP slots, own budget) gets the exact evidence (card fields, the
+release run's last.md, the card's audits, events.jsonl ±90 min), does five whys, and lean creates up to
+``kaizen.max_cards`` countermeasure cards (proposed_by ``lean-kaizen``, through the strategist) only where none exists,
+one per root (state ``kaizen.roots``). ``lean.py kaizen --replay --since ISO [--dry-run] [--brief]`` analyses past
+incidents in the foreground. ``[capacity] cmd`` prints {"name": {"free", "min", "unit"}} every ``every_minutes``;
+free < min holds new release runs (state ``capacity``), running ones are never killed.
 
 Contract
 --------
@@ -286,6 +294,8 @@ class Config:
     resources: list = field(default_factory=list)
     rnd: dict = field(default_factory=lambda: {**RND_DEFAULTS, "study_per_day": per_day_for(RND_DEFAULTS["study_cooldown_minutes"])})
     cleanup: dict = field(default_factory=lambda: dict(CLEANUP_DEFAULTS))
+    kaizen: dict = field(default_factory=lambda: {**KAIZEN_DEFAULTS, "per_day": per_day_for(KAIZEN_DEFAULTS["cooldown_minutes"])})
+    capacity: dict = field(default_factory=lambda: dict(CAPACITY_DEFAULTS))
 
     def enforced(self, action: str) -> bool:
         if action in ("notes", "resources"):  # own notes and closing idle shared resources work in observe mode too
@@ -428,6 +438,8 @@ def load_config(path: Path) -> Config:
         resources=load_resources(raw.get("resources")),
         rnd=load_rnd(raw.get("rnd")),
         cleanup=load_cleanup(raw.get("cleanup")),
+        kaizen=load_kaizen(raw.get("kaizen")),
+        capacity=load_capacity(raw.get("capacity")),
     )
     if cfg.release["mode"] != "owner" and not list(cfg.probes.get("required") or []):
         raise LeanError(f"release.mode = \"{cfg.release['mode']}\" при probes.required = []: выпуск стартует только после PASS всех "
@@ -700,7 +712,7 @@ RND_CARDS_LIMIT = 10          # upper bound of rnd.max_cards
 RND_SETTLE_TRIES = 5          # ticks lean retries a finished study's cards (board unread, a refused write) before it gives up
 RND_RENAME_RATIO = 0.6        # a charter study whose title was edited (same number, similar title) keeps its record
 # Workers whose role yields to the conveyor's accounts: everything the line itself runs (not the R&D lab).
-RND_CONVEYOR_SPAWNS = ("dispatch", "redispatch", "probe", "release", "plan", "decide", "strategize", "news")
+RND_CONVEYOR_SPAWNS = ("dispatch", "redispatch", "probe", "release", "plan", "decide", "strategize", "news", "kaizen")
 
 
 CLEANUP_DEFAULTS = {"enabled": False, "roots": [], "branch_prefixes": [], "idle_hours": 2.0, "every_minutes": 30,
@@ -781,6 +793,89 @@ def load_rnd(value: Any) -> dict:
     if not isinstance(out["tag"], str) or not out["tag"].strip():
         raise LeanError(f"rnd.tag должен быть непустой строкой, сейчас {out['tag']!r}", 2)
     out["tag"] = out["tag"].strip()
+    return out
+
+
+KAIZEN_DEFAULTS = {"enabled": False, "cooldown_minutes": 60, "per_day": None, "max_cards": 2, "returns_threshold": 2,
+                   "max_incidents": 5, "max_minutes": 60, "out_dir": "reports/kaizen", "tag": "kaizen"}
+KAIZEN_CARDS_LIMIT = 10       # upper bound of kaizen.max_cards
+KAIZEN_INCIDENTS_LIMIT = 20   # upper bound of kaizen.max_incidents (incidents analysed by one run)
+KAIZEN_TRIES = 2              # runs of one incident without a report before it is marked failed
+KAIZEN_WINDOW_MINUTES = 90    # event window around an incident (± minutes) quoted in the brief
+KAIZEN_EVENTS_PER_INCIDENT = 30  # events.jsonl lines quoted per incident (task events first)
+KAIZEN_BLOCK_CHARS = 8000     # characters of one incident's evidence block in a brief
+KAIZEN_LAST_CHARS = 2500      # characters of a release run's last.md quoted per incident
+KAIZEN_REPLAY_MAX = 8         # incidents one replay run analyses (newest releases and longest return series, interleaved)
+KAIZEN_SETTLE_TRIES = 5       # ticks lean retries a refused countermeasure card write
+KAIZEN_LOSSES = ("ожидание", "переделка", "брак", "лишняя обработка", "перепроизводство", "перемещение", "запасы")
+CAPACITY_DEFAULTS = {"cmd": "", "every_minutes": 10, "timeout_seconds": 60}
+
+
+def load_kaizen(value: Any) -> dict:
+    """[kaizen]: {enabled, cooldown_minutes, per_day, max_cards, returns_threshold, max_incidents, max_minutes, out_dir,
+    tag}. Loss analysis (opt-in): a stopped / rolled-back release or a card whose returns reach returns_threshold becomes
+    an incident; a one-off agent finds its root cause and lean proposes up to max_cards countermeasure cards. Refuses
+    (code 2) a non-table, unknown keys, a non-bool enabled, a non-positive cooldown, per_day / returns_threshold not an
+    integer from 1, max_cards outside 0..10, max_incidents outside 1..20, max_minutes outside (0, 1440], an out_dir that
+    is not a folder inside the project and an empty tag."""
+    if value is None:
+        return {**KAIZEN_DEFAULTS, "per_day": per_day_for(KAIZEN_DEFAULTS["cooldown_minutes"])}
+    if not isinstance(value, dict):
+        raise LeanError(f"[kaizen] должен быть таблицей, сейчас {value!r}", 2)
+    unknown = set(value) - set(KAIZEN_DEFAULTS)
+    if unknown:
+        raise LeanError(f"[kaizen]: неизвестные ключи {sorted(unknown)} (допустимы {', '.join(KAIZEN_DEFAULTS)})", 2)
+    out = {**KAIZEN_DEFAULTS, **value}
+    if not isinstance(out["enabled"], bool):
+        raise LeanError(f"kaizen.enabled должен быть true или false, сейчас {out['enabled']!r}", 2)
+    cool = out["cooldown_minutes"]
+    if isinstance(cool, bool) or not isinstance(cool, (int, float)) or not math.isfinite(cool) or not cool > 0:
+        raise LeanError(f"kaizen.cooldown_minutes должен быть положительным числом, сейчас {cool!r}", 2)
+    if out["per_day"] is None and "per_day" not in value:
+        out["per_day"] = per_day_for(cool)
+    if type(out["per_day"]) is not int or out["per_day"] < 1:
+        raise LeanError(f"kaizen.per_day должен быть целым числом от 1, сейчас {out['per_day']!r}", 2)
+    if type(out["max_cards"]) is not int or not 0 <= out["max_cards"] <= KAIZEN_CARDS_LIMIT:
+        raise LeanError(f"kaizen.max_cards должен быть целым числом от 0 до {KAIZEN_CARDS_LIMIT}, сейчас {out['max_cards']!r}", 2)
+    if type(out["returns_threshold"]) is not int or out["returns_threshold"] < 1:
+        raise LeanError(f"kaizen.returns_threshold должен быть целым числом от 1, сейчас {out['returns_threshold']!r}", 2)
+    if type(out["max_incidents"]) is not int or not 1 <= out["max_incidents"] <= KAIZEN_INCIDENTS_LIMIT:
+        raise LeanError(f"kaizen.max_incidents должен быть целым числом от 1 до {KAIZEN_INCIDENTS_LIMIT}, сейчас {out['max_incidents']!r}", 2)
+    mm = out["max_minutes"]
+    if isinstance(mm, bool) or not isinstance(mm, (int, float)) or not math.isfinite(mm) or not 0 < mm <= 1440:
+        raise LeanError(f"kaizen.max_minutes должен быть числом от 0 до 1440 (минут на разбор), сейчас {mm!r}", 2)
+    if not isinstance(out["out_dir"], str):
+        raise LeanError(f"kaizen.out_dir должен быть строкой (папка от корня проекта), сейчас {out['out_dir']!r}", 2)
+    out["out_dir"] = out["out_dir"].strip().rstrip("/")
+    rel = Path(out["out_dir"])
+    if not out["out_dir"] or out["out_dir"] == "." or rel.is_absolute() or ".." in rel.parts:
+        raise LeanError(f"kaizen.out_dir должен быть папкой внутри проекта (например {KAIZEN_DEFAULTS['out_dir']}), сейчас {out['out_dir']!r}", 2)
+    if not isinstance(out["tag"], str) or not out["tag"].strip():
+        raise LeanError(f"kaizen.tag должен быть непустой строкой, сейчас {out['tag']!r}", 2)
+    out["tag"] = out["tag"].strip()
+    return out
+
+
+def load_capacity(value: Any) -> dict:
+    """[capacity]: {cmd, every_minutes, timeout_seconds}. ``cmd`` (shell, run in the project root) prints JSON
+    {"<name>": {"free": number, "min": number, "unit": "GB"}}; any free < min holds new release runs until it recovers.
+    Empty cmd = off. Refuses (code 2) a non-table, unknown keys, a non-string cmd and a non-positive every_minutes or
+    timeout_seconds (timeout up to 600)."""
+    if value is None:
+        return dict(CAPACITY_DEFAULTS)
+    if not isinstance(value, dict):
+        raise LeanError(f"[capacity] должен быть таблицей, сейчас {value!r}", 2)
+    unknown = set(value) - set(CAPACITY_DEFAULTS)
+    if unknown:
+        raise LeanError(f"[capacity]: неизвестные ключи {sorted(unknown)} (допустимы {', '.join(CAPACITY_DEFAULTS)})", 2)
+    out = {**CAPACITY_DEFAULTS, **value}
+    if not isinstance(out["cmd"], str):
+        raise LeanError(f"capacity.cmd должен быть строкой (команда проекта), сейчас {out['cmd']!r}", 2)
+    out["cmd"] = out["cmd"].strip()
+    for key, top in (("every_minutes", 1440), ("timeout_seconds", 600)):
+        v = out[key]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not 0 < v <= top:
+            raise LeanError(f"capacity.{key} должен быть числом от 0 до {top}, сейчас {v!r}", 2)
     return out
 
 
@@ -1945,8 +2040,8 @@ def strategy_exempt(cfg: Config, t: dict, rec: dict | None = None) -> bool:
         rec.setdefault("strategy_source", str(t.get("actor") or "").strip())
         first = str(rec.get("strategy_source") or "")
     source = str(t.get("proposed_by") or "").strip() or first
-    if source.casefold() == rnd_actor(cfg).casefold():
-        return False  # the R&D lab's proposals always go through the strategist, whatever exempt_sources lists
+    if source.casefold() in {rnd_actor(cfg).casefold(), kaizen_actor(cfg).casefold()}:
+        return False  # R&D and loss-analysis proposals always go through the strategist, whatever exempt_sources lists
     return bool(names) and source.casefold() in names
 
 
@@ -2037,6 +2132,8 @@ def count_return(cfg: Config, state: State, t: dict, rec: dict) -> dict:
     n, total, cur = card_returns(cfg, state, t)
     rec = {**return_ledger(state, t["id"]), **rec, "returns": n + 1, "returns_total": total + 1, "returns_crit": cur}
     state.data["dispatched"][t["id"]] = rec
+    if kaizen_on(cfg) and total + 1 >= int(cfg.kaizen["returns_threshold"]):
+        kaizen_incident(cfg, state, "returns", t["id"], crit=cur, returns=total + 1, why=str(rec.get("returned") or ""))
     return rec
 
 
@@ -2490,8 +2587,8 @@ def slot_class(run: str = "", role: str = "", override: str = "") -> str:
             return "release"
         if name.startswith("probe-"):
             return "probe"
-        if name == "rnd" or name.startswith("rnd-"):
-            return "rnd"
+        if name in {"rnd", "kaizen"} or name.startswith(("rnd-", "kaizen-")):
+            return "rnd"  # loss analysis queues with the lab: below every conveyor class
         if name:
             return "other"
     return "other"
@@ -3706,6 +3803,15 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     for gone in [k for k in releases if not any(str(k).startswith(f"{tid}:") for tid in by_id)]:
         releases.pop(gone, None)  # the card left the board (or the line's view): its release record goes too
     release_budget = max(0, int(cfg.limits["release_slots"]) - len(running_release))
+    # Capacity andon ([capacity]): a resource below its minimum holds new release runs (running ones are never killed).
+    cap_low = capacity_low(cfg, state)
+    cap_hold = ("ждёт запаса ресурса " + ", ".join(x["name"] for x in cap_low)) if cap_low else ""
+    for x in cap_low:
+        violations.append(f"нехватка ресурса {x['name']}: {x['free']:g} < {x['min']:g}" + (f" {x['unit']}" if x.get("unit") else "")
+                          + " — новый выпуск не запускаю до восстановления")
+    cap_err = capacity_error(cfg, state)
+    if cap_err:
+        violations.append(f"запас ресурсов не проверен: {cap_err} — выпуск не придержан")
     eligible: list = []  # (card, candidate, key, awaiting record): checked cards a free release slot may take
     news_due: list = []  # cards whose news lean publishes or verifies this tick (publish_news)
     news_counts = {"missing": 0, "publishing": 0, "skips": 0}
@@ -3999,6 +4105,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                 if ex_key not in state.data["returns"]:
                     actions.append({"type": "release_exhausted", "task_id": t["id"], "key": ex_key, "candidate": cand,
                                     "why": f"попытки выпуска исчерпаны: {clip(why_ex, 200)}"})
+            elif cap_hold:
+                rec["capacity"] = cap_hold  # held by the capacity andon until the resource recovers
             elif release_budget <= 0 or (release_mode == "executor" and not accounts_ok):
                 rec["slot"] = True  # waits for a free release slot (or an account): the andon below tells
             else:
@@ -4481,8 +4589,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                     continue
                 else:
                     strat_need_in.append(t)
-        if str(t.get("proposed_by") or "").endswith("-planner") or str(t.get("proposed_by") or "") == rnd_actor(cfg) \
-                or pc is not None:  # planner and R&D proposals: the owner's veto window first
+        if str(t.get("proposed_by") or "").endswith("-planner") or str(t.get("proposed_by") or "") in {rnd_actor(cfg), kaizen_actor(cfg)} \
+                or pc is not None:  # planner, R&D and loss-analysis proposals: the owner's veto window first
             if pc is not None and not str(t.get("proposed_by") or "").endswith("-planner"):
                 violations.append(f"{t['id']}: карточка создана во время запуска "
                                   + ("исследования R&D" if pc.get("source") == "rnd" else "планировщика")
@@ -4540,6 +4648,14 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             elif minutes > float(cfg.limits["stall_minutes"]):
                 actions.append({"type": "kill", "run_id": rid, "task_id": r.get("task_id"),
                                 "why": f"исследование R&D без вывода {int(minutes)} мин (всего {int(hard)} мин)"})
+        elif r.get("role") == "kaizen":
+            # Loss analysis has its own time budget (kaizen.max_minutes).
+            if hard > float(cfg.kaizen["max_minutes"]):
+                actions.append({"type": "kill", "run_id": rid, "task_id": r.get("task_id"),
+                                "why": f"разбор потерь дольше {int(hard)} мин (kaizen.max_minutes {float(cfg.kaizen['max_minutes']):g})"})
+            elif minutes > float(cfg.limits["stall_minutes"]):
+                actions.append({"type": "kill", "run_id": rid, "task_id": r.get("task_id"),
+                                "why": f"разбор потерь без вывода {int(minutes)} мин (всего {int(hard)} мин)"})
         elif r.get("role") in {"executor", "planner", "release", "decider", "strategist"} and (minutes > float(cfg.limits["stall_minutes"]) or hard > float(cfg.limits["max_minutes"])):
             who = {"executor": "исполнитель без записи на доску", "planner": "планировщик без вывода",
                    "release": "выпуск без вывода и записи", "decider": "агент решений без вывода",
@@ -4702,7 +4818,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     # Andon: nothing flows (no card in work, no ready card the line still works on, nothing dispatchable, no live run)
     # for longer than idle_minutes. Ready cards waiting only for the owner, planner proposals in their grace window and
     # a live planner run are not flow: the idle clock keeps running (the planner's own guards keep it to one run).
-    running_any = any(r.get("status") == "running" and r.get("role") not in {"planner", "decider", "rnd"} for r in state.data["runs"].values())
+    running_any = any(r.get("status") == "running" and r.get("role") not in {"planner", "decider", "rnd", "kaizen"} for r in state.data["runs"].values())
     flowing_ready = [t for t in ready if t["id"] not in owner_wait]
     # Queue work counts as flow only while it can be pulled: behind a full check column it stands like everything else.
     ready_full = len(checking) >= lim_ready
@@ -4735,7 +4851,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         why_wait = {"release": "попытки выпуска исчерпаны, решает владелец", "window": "ждёт окна выпуска"}
         head.append(("АНДОН: проверено, но не выпущено: " if auto_release else "АНДОН: проверено и ждёт решения о выпуске: ")
                     + "; ".join(f"{x['task_id']} с {x['since_hm']} ({x['minutes']} мин"
-                                + (f", {x.get('strategy') or why_wait.get(owner_wait.get(x['task_id']), 'ждёт слота выпуска')})" if auto_release else ")")
+                                + (f", {x.get('capacity') or x.get('strategy') or why_wait.get(owner_wait.get(x['task_id']), 'ждёт слота выпуска')})" if auto_release else ")")
                                 for x in overdue_release))
     if andon:
         head.append(f"АНДОН: линия стоит {str(idle_minutes // 60) + ' ч' if idle_minutes >= 60 else 'менее часа'} — {'очередь не может двигаться' if dispatchable else 'очередь ждёт сверки со стратегией' if strat_wait else 'нет работы в очереди'}; причины: удержаний у людей {hold_asks}, "
@@ -4766,6 +4882,12 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     violations[:0] = head  # the line-level signals stay visible ahead of per-card violations
     # R&D lab: last, after every conveyor action of this tick — it only takes what the conveyor leaves (accounts),
     # never an executor, probe or release slot.
+    # Loss analysis (kaizen): before the lab, after the line — it takes only what the conveyor leaves (accounts).
+    kaizen_batch = kaizen_pending(cfg, state) if kaizen_on(cfg) else []
+    kaizen_why = kaizen_gate(cfg, state, now_, kaizen_batch, accounts_ok, actions)
+    if kaizen_why is None and kaizen_batch:
+        actions.append({"type": "kaizen", "incidents": [k for k, _ in kaizen_batch],
+                        "why": f"разбор потерь: {len(kaizen_batch)} случ. — " + ", ".join(clip(k, 60) for k, _ in kaizen_batch[:3])})
     rnd_charter_now = rnd_charter(cfg) if rnd_on(cfg) else None
     rnd_study = rnd_next(cfg, state, rnd_charter_now) if rnd_charter_now is not None and not rnd_charter_now["error"] else None
     rnd_why = rnd_gate(cfg, state, now_, rnd_charter_now, rnd_study, accounts_ok, actions)
@@ -4794,6 +4916,9 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         "planner": planner_why or "запуск",
         "rnd": (rnd_why or "запуск") if rnd_on(cfg) else "выключен",
         "rnd_line": rnd_line(cfg, state, rnd_why, rnd_study) if rnd_on(cfg) else "",
+        "kaizen": (kaizen_why or "запуск") if kaizen_on(cfg) else "выключен",
+        "kaizen_line": kaizen_line(cfg, state, kaizen_why, kaizen_batch) if kaizen_on(cfg) else "",
+        "capacity_low": capacity_low(cfg, state),
         "released_1h": released_1h, "target": target, "andon_pace": andon_pace,
         "closed_no_release_24h": len(closed_no_release), "closed_no_release_ids": closed_no_release[:10],
         "closed_by_kind_24h": len(closed_by_kind_ids), "closed_by_kind_ids": closed_by_kind_ids[:10],
@@ -5754,9 +5879,9 @@ def pick_account(cfg: Config, state: State, role: str) -> str:
     usable = [a for a in accounts if parse_ts(cool.get(a, {}).get("cooldown_until")) is None
               or parse_ts(cool[a]["cooldown_until"]) < now()]
     pool = usable or accounts
-    if role == "rnd":  # the lab takes an account no conveyor run is using, when there is one
+    if role in {"rnd", "kaizen"}:  # the lab and loss analysis take an account no conveyor run is using, when there is one
         busy = {str(r.get("account") or "") for r in state.data["runs"].values() if isinstance(r, dict)
-                and r.get("status") == "running" and r.get("role") != "rnd"}
+                and r.get("status") == "running" and r.get("role") != role}
         pool = [a for a in pool if a not in busy] or pool
     # An idle account first (parallel runs land on different accounts), then the least loaded per unit of capacity
     # (executors.weights, e.g. a x50 plan = 50, a x20 = 20; unlisted = 1): a bigger plan takes proportionally more.
@@ -6196,7 +6321,8 @@ def _run_row(cfg: Config, run_id: str, r: dict, task: dict | None, now_: datetim
     over = False
     if not pid_ok:
         level, indicator = "dead", "⚫ снят технологом" if r.get("kill_requested") else "⚫ процесс не найден"
-    elif hard > float(cfg.rnd["max_minutes"] if r.get("role") == "rnd" else cfg.limits["max_minutes"]):  # assess() removes it
+    elif hard > float(cfg.rnd["max_minutes"] if r.get("role") == "rnd" else cfg.kaizen["max_minutes"] if r.get("role") == "kaizen"
+                      else cfg.limits["max_minutes"]):  # assess() removes it
         level, indicator, over = "red", f"🔴 дольше лимита {fmt_minutes(hard)}", True
     if r.get("kill_requested") and pid_ok:
         indicator += " · снимается"
@@ -6248,6 +6374,10 @@ def finished_status(r: dict) -> tuple[str, str]:
         if "без вердикта" in effect or "запись не прошла" in effect:
             return "⚠", "сверка неполная · " + clip(effect, 120)
         return "✓", "сверка · " + clip(effect, 140)
+    if r.get("role") == "kaizen" and r.get("status") == "exited":
+        if "отчёт не записан" in effect:
+            return "⚠", "разбор потерь без отчёта"
+        return "✓", "разбор потерь · " + clip(effect, 140)
     if r.get("role") == "rnd" and r.get("status") == "exited":
         if "отчёт не записан" in effect:
             return "⚠", "исследование без отчёта"
@@ -6464,7 +6594,7 @@ def agents_note(rows: list[dict], now_: datetime | None = None, beat: tuple | No
         step = max(float(window), 1.0) * 60  # agents_note_minutes = 0 is valid: bucket by the minute
         beat_key = [int(at.timestamp() // step), bool(on_time)]
     live = [r for r in rows if r["kind"] in {"run", "watch"}]  # already in urgency order, waiting first
-    heads = [" · ".join([note_label(r, now_), ("R&D" if r.get("role") == "rnd" else r["role"]) if r["kind"] == "run" else r["name"]]
+    heads = [" · ".join([note_label(r, now_), ("R&D" if r.get("role") == "rnd" else "разбор потерь" if r.get("role") == "kaizen" else r["role"]) if r["kind"] == "run" else r["name"]]
                         + ([r["task_id"]] if r.get("task_id") else [f"исследование {r['study']}"] if r.get("study") else []))
              for r in live]
 
@@ -6537,6 +6667,11 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
     of the tick works on: a fresh read when a planner run was reaped (it holds the cards the run posted at its end and
     the conveyor's own holds on them), otherwise the tick's read."""
     current = data
+    if kaizen_on(cfg) and isinstance(data, dict) and isinstance(data.get("tasks"), list):
+        try:  # countermeasure cards a refused write left pending
+            kaizen_settle(cfg, state, board, data)
+        except Exception as error:  # noqa: BLE001 - loss analysis bookkeeping never stops the line's reap
+            state.event("error", what="kaizen-settle", error=f"{type(error).__name__}: {error}")
     if rnd_on(cfg) and isinstance(data, dict) and isinstance(data.get("tasks"), list):
         try:  # cards of a finished study that an unread board or a refused write left pending
             rnd_settle(cfg, state, board, data)
@@ -6633,6 +6768,23 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
                         current = again
                 except LeanError as error:
                     state.event("error", what="rnd-reread", error=str(error))
+        elif r["role"] == "kaizen":
+            try:  # the duplicate guard judges countermeasure cards against the board as it is now
+                fresh = board.read()
+                if not isinstance(fresh, dict) or not isinstance(fresh.get("tasks"), list):
+                    raise LeanError(f"ответ доски без списка tasks ({type(fresh).__name__})")
+                current = fresh
+            except LeanError as error:
+                fresh = None
+                state.event("error", what="kaizen-read", error=str(error))
+            effect = kaizen_effect(cfg, state, board, run_id, r, fresh)
+            if fresh is not None and r.get("proposed"):
+                try:  # the cards lean just created: this tick's assess sees them (strategist gate, veto window)
+                    again = board.read()
+                    if isinstance(again, dict) and isinstance(again.get("tasks"), list):
+                        current = again
+                except LeanError as error:
+                    state.event("error", what="kaizen-reread", error=str(error))
         elif r["role"] in {"release", "decider", "strategist"}:
             try:  # the run wrote at its very end: judge it by a fresh read, and hand that read to the rest of the tick
                 fresh = board.read()
@@ -6663,7 +6815,7 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
         if cfg.enforced("receipts") if "receipts" in cfg.enforce_overrides else cfg.enforce:
             try:
                 board.write("journal", f"lean-run-{run_id}"[:96], {
-                    "title": f"Конвейер · {r['role']} · {clip(task.get('title','') if task else (tid or ('решения владельца' if r['role'] == 'decider' else 'сверка со стратегией' if r['role'] == 'strategist' else ('R&D · ' + str(r.get('study_title') or r.get('study') or '')) if r['role'] == 'rnd' else 'пустая очередь')), 50)}",
+                    "title": f"Конвейер · {r['role']} · {clip(task.get('title','') if task else (tid or ('решения владельца' if r['role'] == 'decider' else 'сверка со стратегией' if r['role'] == 'strategist' else ('R&D · ' + str(r.get('study_title') or r.get('study') or '')) if r['role'] == 'rnd' else 'разбор потерь' if r['role'] == 'kaizen' else 'пустая очередь')), 50)}",
                     "task_id": tid, "timing": f"{r['started_at'][11:16]}–{r['ended_at'][11:16]}",
                     "result": clip(f"Запуск {r['role']} завершён. Эффект: {effect}. Аккаунт {os.path.basename(r['account'])}."
                                    + (f" Токены: вход {r['usage']['input_tokens']}, выход {r['usage']['output_tokens']}, ходов {r['usage']['turns']}." if r.get("usage", {}).get("turns") else ""), 600),
@@ -7003,10 +7155,12 @@ def release_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, 
                                                 probes_ok=bool(need) and all(have.get(k, {}).get("verdict") == "PASS" for k in need))
         if violation:
             r["violation"] = violation
+        kaizen_incident(cfg, state, "stopped", tid, candidate=cand, run_id=run_id, why=effect)
         return effect
     if status == "hold":
         effect = rollback_effect(t, rel.get("rollback_seen"))
         rel["rollback_check"] = rollback_check(t, rel.get("rollback_seen")) or "?"
+        kaizen_incident(cfg, state, "rolled_back", tid, candidate=cand, run_id=run_id, why=effect)
         r["violation"] = (f"{tid}: выпуск {cand} откатан, удержание у {addressee_text(t.get('blocker_owner')) or 'владельца'}"
                           f" ({effect.split(' · ', 1)[1]})")
         return effect
@@ -7151,10 +7305,12 @@ def release_effect_batch(cfg: Config, state: State, board: Any, run_id: str, r: 
                                                            probes_ok=passed(tid, cand))
             if violation:
                 violations.append(violation)
+            kaizen_incident(cfg, state, "stopped", tid, candidate=cand, run_id=run_id, why=outcomes[tid])
             continue
         if status == "hold":
             outcomes[tid] = rollback_effect(t, rel.get("rollback_seen"))
             rel["rollback_check"] = rollback_check(t, rel.get("rollback_seen")) or "?"
+            kaizen_incident(cfg, state, "rolled_back", tid, candidate=cand, run_id=run_id, why=outcomes[tid])
             violations.append(f"{tid}: выпуск {cand} откатан, удержание у {addressee_text(t.get('blocker_owner')) or 'владельца'}"
                               f" ({outcomes[tid].split(' · ', 1)[1]})")
             continue
@@ -8119,6 +8275,768 @@ def rnd_view(cfg: Config, state: State, metrics: dict | None = None) -> dict:
             "studies": studies}
 
 
+# ───────────────────────────── loss analysis (kaizen) ─────────────────────────────
+# Opt-in ([kaizen]). An incident is a release that stopped before the switch or rolled back (once per card, candidate
+# and outcome), or a card whose returns reached kaizen.returns_threshold (once per card and criterion version). A one-off
+# agent ("kaizen", on the executor accounts, outside the WIP slots) gets the exact evidence lean holds, does five whys
+# down to a root a process or code change removes, and ends its report with a JSON block; lean proposes countermeasure
+# cards (proposed_by lean-kaizen, never exempt from the strategist) only where no countermeasure exists yet, one per root.
+
+def kaizen_on(cfg: Config) -> bool:
+    return bool((getattr(cfg, "kaizen", None) or {}).get("enabled"))
+
+
+def kaizen_actor(cfg: Config) -> str:
+    return cfg.actor + "-kaizen"
+
+
+def kaizen_state(state: State) -> dict:
+    """state["kaizen"] = {"incidents": {key: record}, "roots": {root: {card, title, at, incidents}}, "cards_total": int,
+    "settle": [pending card writes]}; a record: kind (stopped | rolled_back | returns), task_id, candidate, crit, run,
+    at, why, status (pending | running | done | failed), tries, analysis_run, report, root, root_cause, loss,
+    countermeasure; ``run`` is the release run the incident came from (its last.md is evidence), never the analysis."""
+    ks = state.data.get("kaizen")
+    if not isinstance(ks, dict):
+        ks = state.data["kaizen"] = {}
+    for key, empty in (("incidents", {}), ("roots", {})):
+        if not isinstance(ks.get(key), dict):
+            ks[key] = dict(empty)
+    if not isinstance(ks.get("settle"), list):
+        ks["settle"] = []
+    if type(ks.get("cards_total")) is not int:
+        ks["cards_total"] = 0
+    return ks
+
+
+def kaizen_key(kind: str, tid: str, candidate: str = "", crit: str = "") -> str:
+    """Identity of an incident: a release outcome per card and candidate, a return series per card and criterion."""
+    if kind == "returns":
+        return f"returns:{tid}:{str(crit or '')[:8] or '-'}"
+    return f"{kind}:{tid}:{str(candidate or '')[:12] or '-'}"
+
+
+def kaizen_incident(cfg: Config, state: State, kind: str, tid: str, candidate: str = "", run_id: str = "", crit: str = "",
+                    returns: int = 0, why: str = "", at: str = "") -> str | None:
+    """Record one incident (once per key; an existing record is never reset). Returns the key, None when off or seen."""
+    if not kaizen_on(cfg) or kind not in {"stopped", "rolled_back", "returns"} or not str(tid or "").strip():
+        return None
+    ks = kaizen_state(state)
+    key = kaizen_key(kind, tid, candidate, crit)
+    if key in ks["incidents"]:
+        return None
+    ks["incidents"][key] = {"kind": kind, "task_id": tid, "candidate": str(candidate or ""), "crit": str(crit or ""),
+                            "run": str(run_id or ""), "at": at or iso(), "why": clip(collapse(why), 400),
+                            "returns": int(returns or 0), "status": "pending", "tries": 0}
+    state.event("kaizen_incident", key=key, task_id=tid, incident=kind)
+    return key
+
+
+def kaizen_pending(cfg: Config, state: State) -> list:
+    """Incidents waiting for analysis, oldest first, at most kaizen.max_incidents: [(key, record)]. A record marked
+    running whose run is gone (no running run of that id) counts as pending."""
+    ks = state.data.get("kaizen") if isinstance(state.data.get("kaizen"), dict) else {}
+    recs = ks.get("incidents") if isinstance(ks.get("incidents"), dict) else {}
+    out = []
+    for k, v in recs.items():
+        if not isinstance(v, dict):
+            continue
+        st = v.get("status")
+        if st == "running":
+            run = state.data["runs"].get(str(v.get("analysis_run") or ""))
+            if isinstance(run, dict) and run.get("status") == "running":
+                continue
+            st = "pending" if not isinstance(run, dict) else st
+        if st == "pending":
+            out.append((k, v))
+    out.sort(key=lambda x: str(x[1].get("at") or ""))
+    return out[: int(cfg.kaizen["max_incidents"])]
+
+
+def kaizen_gate(cfg: Config, state: State, now_: datetime, batch: list, accounts_ok: bool, actions: list) -> str | None:
+    """None when a loss analysis may start now; otherwise why not (metrics["kaizen"]). One run at a time, incidents
+    waiting, kaizen.cooldown_minutes after the last start and kaizen.per_day in 24 h (failed starts count:
+    state["kaizen_failures"]). Like the R&D lab it yields to the conveyor: never the last usable account, never an
+    account the conveyor needs this tick."""
+    if not kaizen_on(cfg):
+        return "выключен"
+    if any(r.get("role") == "kaizen" and r.get("status") == "running" for r in state.data["runs"].values() if isinstance(r, dict)):
+        return "уже работает"
+    if not batch:
+        return "случаев нет"
+    budget = run_budget(state, "kaizen", "kaizen_failures", cfg.kaizen["cooldown_minutes"], cfg.kaizen["per_day"], now_)
+    if budget:
+        return budget
+    if not accounts_ok:
+        return ACCOUNTS_PAUSED
+    usable, _ = rnd_accounts(cfg, state)
+    busy = {str(r.get("account") or "") for r in state.data["runs"].values() if isinstance(r, dict)
+            and r.get("status") == "running" and r.get("role") != "kaizen"}
+    if len(usable) < 2:
+        return (f"уступает конвейеру: рабочий аккаунт {len(usable)} — разбор не тратит лимит последнего "
+                "(нужно два и больше: executors.accounts)")
+    need = sum(1 for x in actions if x.get("type") in RND_CONVEYOR_SPAWNS
+               and not (x.get("type") == "release" and cfg.release.get("mode") == "cmd"))
+    free = [a for a in usable if a not in busy]
+    if len(free) <= need:
+        return (f"уступает конвейеру: свободных аккаунтов {len(free)}"
+                + (f", конвейеру в этом такте нужно {need}" if need else ", все заняты линией"))
+    return None
+
+
+def kaizen_line(cfg: Config, state: State, why: str | None, batch: list) -> str:
+    """«Разбор потерь: разобрано N, ждут M, карточек-контрмер предложено K, последний отчёт …» plus what comes next."""
+    ks = state.data.get("kaizen") if isinstance(state.data.get("kaizen"), dict) else {}
+    recs = ks.get("incidents") if isinstance(ks.get("incidents"), dict) else {}
+    vals = [v for v in recs.values() if isinstance(v, dict)]
+    done = sorted((v for v in vals if v.get("status") == "done"), key=lambda v: str(v.get("done_at") or ""))
+    failed = sum(1 for v in vals if v.get("status") == "failed")
+    running = [v for v in vals if v.get("status") == "running"]
+    waiting = sum(1 for v in vals if v.get("status") == "pending")
+    total = int(ks.get("cards_total") or 0) if type(ks.get("cards_total")) is int else 0
+    line = f"Разбор потерь: разобрано {len(done)}, ждут {waiting}"
+    if running:
+        line += f", идёт {len(running)}"
+    if failed:
+        line += f", без отчёта {failed} (решает владелец)"
+    line += f", карточек-контрмер предложено {total}"
+    if done:
+        last = done[-1]
+        line += f", последний отчёт {last.get('report') or '—'}"
+        if last.get("root_cause"):
+            line += f" — корень: {clip(last['root_cause'], 100)}"
+    if not running and batch:
+        line += f" · далее {clip(batch[0][0], 60)}" + (f" и ещё {len(batch) - 1}" if len(batch) > 1 else "") + f": {why or 'запуск'}"
+    return line
+
+
+def kaizen_report_rel(cfg: Config, keys: list, now_: datetime | None = None) -> str:
+    """The exact report path lean dictates: <out_dir>/<date>_<key>.md (a batch: the first key plus -and-<n>)."""
+    s = slug(str(keys[0]) if keys else "batch")
+    s = "incident" if s == "project" else s
+    if len(keys) > 1:
+        s += f"-and-{len(keys) - 1}"
+    return f"{cfg.kaizen['out_dir']}/{(now_ or now()).astimezone().strftime('%Y-%m-%d')}_{s}.md"
+
+
+KAIZEN_SIDE_EVENTS = ("error", "cleanup", "capacity", "resource_start", "resource_stop", "resource_cleanup")
+
+
+def kaizen_events(events_path: Path, incidents: list) -> dict:
+    """events.jsonl lines in each incident's window (± KAIZEN_WINDOW_MINUTES): the card's own events first, then
+    errors / cleanup / capacity / kills, then shared-resource events — at most KAIZEN_EVENTS_PER_INCIDENT per incident.
+    The file is read once. Returns {key: [line]}. Never raises."""
+    win = timedelta(minutes=KAIZEN_WINDOW_MINUTES)
+    spans = {}
+    for inc in incidents:
+        at = parse_ts(inc.get("at"))
+        if at is not None:
+            spans[inc["key"]] = (at - win, at + win, str(inc.get("task_id") or ""))
+    out: dict = {k: ([], [], []) for k in spans}
+    if not spans:
+        return {}
+    lo = min(a for a, _, _ in spans.values())
+    hi = max(b for _, b, _ in spans.values())
+    try:
+        with events_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                try:
+                    ev = json.loads(raw)
+                except ValueError:
+                    continue
+                at = parse_ts(ev.get("at")) if isinstance(ev, dict) else None
+                if at is None or at < lo or at > hi:
+                    continue
+                kind = str(ev.get("kind") or "")
+                line = clip(raw.strip(), 300)
+                for key, (a, b, tid) in spans.items():
+                    if not a <= at <= b:
+                        continue
+                    if tid and (str(ev.get("task_id") or "") == tid or tid in str(ev.get("run_id") or "")
+                                or tid in str(ev.get("key") or "")):
+                        out[key][0].append(line)
+                    elif kind in KAIZEN_SIDE_EVENTS[:3]:
+                        out[key][1].append(line)
+                    elif kind in KAIZEN_SIDE_EVENTS:
+                        out[key][2].append(line)
+    except OSError:
+        return {}
+    res = {}
+    for key, (own, side, res_ev) in out.items():
+        lines = own[-KAIZEN_EVENTS_PER_INCIDENT:]
+        room = KAIZEN_EVENTS_PER_INCIDENT - len(lines)
+        lines += side[-max(0, room):] if room > 0 else []
+        room = KAIZEN_EVENTS_PER_INCIDENT - len(lines)
+        lines += res_ev[-max(0, room):] if room > 0 else []
+        res[key] = sorted(lines)
+    return res
+
+
+def _read_tail(path: Path, limit: int) -> str:
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            fh.seek(max(0, size - limit * 4))
+            return clip(fh.read().decode("utf-8", "replace").strip(), limit)
+    except OSError:
+        return ""
+
+
+KAIZEN_CARD_FIELDS = ("title", "status", "criterion", "result", "blocker", "next", "lean_note", "release_outcome",
+                      "release_stop_reason", "candidate")
+
+
+def kaizen_evidence(cfg: Config, state: State, data: dict, inc: dict, events: list) -> str:
+    """The evidence block of one incident: the card's fields, the release run's last.md (release_stop_reason /
+    outcome), the card's last audits (verdict / result / next), the last executor answers of a return series, and the
+    events in the incident window."""
+    tid = str(inc.get("task_id") or "")
+    t = next((x for x in data.get("tasks", []) if isinstance(x, dict) and x.get("id") == tid), None)
+    what = {"stopped": "выпуск остановлен до переключения", "rolled_back": "выпуск откатан",
+            "returns": f"повторные возвраты: {inc.get('returns') or '?'} возврата по карточке"}.get(inc.get("kind"), inc.get("kind"))
+    parts = [f"### {inc['key']} · {what} · карточка {tid}" + (f" · версия {inc['candidate']}" if inc.get("candidate") else "")
+             + f" · {str(inc.get('at') or '')[:16]}"]
+    if inc.get("why"):
+        parts.append(f"Итог по записи конвейера: {clip(inc['why'], 400)}")
+    if t is None:
+        parts.append("Карточка на доске не найдена.")
+    else:
+        parts.append("Поля карточки:")
+        for f in KAIZEN_CARD_FIELDS:
+            v = collapse(t.get(f))
+            if v:
+                parts.append(f"- {f}: {clip(v, 450)}")
+    runs = state.data.get("runs") if isinstance(state.data.get("runs"), dict) else {}
+    run = runs.get(str(inc.get("run") or ""))
+    if isinstance(run, dict) and run.get("dir"):
+        last = _read_tail(Path(run["dir"]) / "last.md", KAIZEN_LAST_CHARS)
+        parts.append(f"Последний ответ запуска {inc['run']} (last.md):\n```\n{last or 'нет файла'}\n```")
+    if inc.get("kind") == "returns":
+        execs = sorted((r for r in runs.values() if isinstance(r, dict) and r.get("role") == "executor"
+                        and r.get("task_id") == tid and r.get("dir")), key=lambda r: str(r.get("started_at") or ""))[-2:]
+        for r in execs:
+            last = _read_tail(Path(r["dir"]) / "last.md", 1200)
+            if last:
+                parts.append(f"Ответ исполнителя {str(r.get('started_at') or '')[:16]} (last.md):\n```\n{last}\n```")
+    audits = sorted((e for e in data.get("entries", []) if isinstance(e, dict) and e.get("kind", "audit") == "audit"
+                     and e.get("task_id") == tid and e.get("verdict")),
+                    key=lambda e: str(e.get("updated_at") or e.get("created_at") or ""))[-5:]
+    if audits:
+        parts.append("Последние аудиты карточки:")
+        for e in audits:
+            parts.append(f"- {e.get('id')} · {e.get('verdict')} · версия {clip(e.get('candidate'), 16) or '?'} · "
+                         f"{str(e.get('updated_at') or '')[:16]}\n  result: {clip(collapse(e.get('result')), 450)}\n"
+                         f"  next: {clip(collapse(e.get('next')), 220)}")
+    else:
+        parts.append("Аудитов карточки нет.")
+    head = "\n".join(parts)
+    room = max(1000, KAIZEN_BLOCK_CHARS - len(head) - 200)
+    shown, used = [], 0
+    for line in reversed(events):  # the latest events nearest the incident survive a tight budget
+        if used + len(line) + 1 > room:
+            break
+        shown.insert(0, line)
+        used += len(line) + 1
+    more = f", показано {len(shown)}" if len(shown) < len(events) else ""
+    return clip(head, KAIZEN_BLOCK_CHARS - 1200) + (f"\nСобытия журнала конвейера ±{KAIZEN_WINDOW_MINUTES} мин ({len(events)}{more}):\n```\n"
+                                                    + ("\n".join(shown) or "нет") + "\n```")
+
+
+def brief_kaizen(cfg: Config, state: State, data: dict, incidents: list, report_rel: str) -> str:
+    """Brief of one loss analysis: each incident with its exact evidence, the roots already analysed (their keys are
+    reused), where countermeasures live, and hard limits: read only, a report file, a JSON tail."""
+    events = kaizen_events(state.events, incidents)
+    blocks = [kaizen_evidence(cfg, state, data, inc, events.get(inc["key"], [])) for inc in incidents]
+    ks = state.data.get("kaizen") if isinstance(state.data.get("kaizen"), dict) else {}
+    roots = ks.get("roots") if isinstance(ks.get("roots"), dict) else {}
+    known = [f"- {k} — {clip(v.get('title'), 100)} (карточка {v.get('card') or '—'})" for k, v in roots.items()
+             if isinstance(v, dict)][-20:]
+    std = str(((cfg.raw or {}).get("standard") or {}).get("path") or "") if isinstance((cfg.raw or {}).get("standard"), dict) else ""
+    pre = str(cfg.release.get("precheck_cmd") or "")
+    where = [f"- стандарт конвейера: {Path.home() / '.claude' / 'commands' / 'lean.md'}"]
+    if std:
+        where.append(f"- стандарт проекта: {std}")
+    if pre:
+        where.append(f"- предпроверка выпуска (release.precheck_cmd): {pre}")
+    where.append(f"- карточки на доске: GET {cfg.url}/api/workspace (open / in_progress / hold с тем же смыслом — контрмера уже есть)")
+    limit = int(cfg.kaizen["max_cards"])
+    keys = ", ".join(inc["key"] for inc in incidents)
+    return f"""# Задание конвейера · разбор потерь · случаев {len(incidents)}
+Проект {cfg.name}, корень {cfg.root}. Ты одноразовый аналитик потерь конвейера (кайдзен). Ничего не чинишь и не выпускаешь: по фактам ниже находишь корневую причину каждого случая и проверяешь, есть ли уже контрмера.
+
+## Случаи ({keys})
+{chr(10).join(blocks)}
+
+## Корни, уже разобранные раньше (тот же корень — тот же ключ root, новую карточку не предлагай)
+{chr(10).join(known) or "- нет"}
+
+## Где искать существующую контрмеру
+{chr(10).join(where)}
+
+## Правила
+1. Файл отчёта: {report_rel}
+   Markdown: по каждому случаю — что произошло (со ссылками на время событий), пять «почему» до корня, класс потери, доказательства, есть ли контрмера и где. Создай папку, если её нет.
+2. Пять «почему»: спускайся до корня, который снимает изменение процесса или кода (правило стандарта, проверка в предпроверке, владелец жизненного цикла ресурса, мониторинг), а не «исполнитель ошибся» или «так получилось». Причина, а не симптом: если исполнитель чинил только пример из пробы, корень — почему правило не дошло до класса ошибок.
+3. Класс потери — ровно одно из: {", ".join(KAIZEN_LOSSES)}.
+4. Доказательства — время событий из журнала выше (ISO), поля карточки, аудиты, пути квитанций; не выдумывай фактов. Неизвестное назови неопределённостью и какой факт её снимет.
+5. Проверь, есть ли контрмера уже (стандарт конвейера, стандарт проекта, предпроверка, открытые карточки доски). Есть — exists true и where (файл и раздел или id карточки), карточку не предлагай.
+6. Только чтение: не меняй код, стандарты, конфигурацию, не пиши на доску, не коммить и не пушь; на внешних машинах — только команды чтения. Карточки-контрмеры создаст конвейер из твоего ответа.
+7. Несколько случаев с одним корнем — одинаковый root и одна и та же карточка (одинаковый id). Всего новых карточек — не больше {limit}.
+8. Время — не больше {float(cfg.kaizen['max_minutes']):g} мин.
+9. Последним в отчёте (и последним сообщением) — блок ```json {{"incidents": [{{"key": "<ключ случая из списка>", "root": "<латинский ключ корня>", "root_cause": "<корень одной фразой>", "loss": "<класс потери>", "whys": ["<почему 1>", "…"], "evidence": ["<время события> <что видно>"], "countermeasure": {{"exists": false, "where": "<где уже есть, если exists>", "card": {{"id": "<латинский id>", "title": "<контрмера одной строкой>", "priority": "P1|P2|P3", "criterion": "<до 320: что изменится и как проверить>"}}}}}}]}}```. По одному элементу на каждый случай из списка.
+
+{authorizations_block(cfg)}"""
+
+
+def kaizen_answer(report: Path | None, run_dir: Path) -> dict | None:
+    """The analysis JSON block: the report's tail first, then the worker's last answer / output. Never raises."""
+    keys = ("incidents",)
+    if report is not None:
+        try:
+            size = report.stat().st_size
+            with report.open("rb") as fh:
+                fh.seek(max(0, size - 256 * 1024))
+                got = parse_json_answer(fh.read().decode("utf-8", "replace"), keys)
+            if got is not None:
+                return got
+        except OSError:
+            pass
+    return worker_answer(run_dir, keys)
+
+
+def kaizen_root_key(x: dict) -> str:
+    """Normalized root key of one answered incident: its root, else the countermeasure card id, else a digest."""
+    cm = x.get("countermeasure") if isinstance(x.get("countermeasure"), dict) else {}
+    card = cm.get("card") if isinstance(cm.get("card"), dict) else {}
+    for cand in (x.get("root"), card.get("id")):
+        s = slug(str(cand or ""))
+        if s != "project" and len(s) >= 3 and not rnd_placeholder(str(cand or "")):
+            return s
+    return "root-" + sha(collapse(x.get("root_cause")).casefold())[:10]
+
+
+def kaizen_items(answer: Any, keys: list) -> dict:
+    """{incident key: answered item} for the batch's keys (an item for an unknown key is ignored)."""
+    items = answer.get("incidents") if isinstance(answer, dict) else None
+    out = {}
+    for x in items if isinstance(items, list) else []:
+        if isinstance(x, dict) and str(x.get("key") or "") in keys and str(x.get("key")) not in out:
+            out[str(x["key"])] = x
+    return out
+
+
+def kaizen_proposals(items: dict) -> list:
+    """Countermeasure proposals from answered incidents, one per root: [{root, card, incidents, loss, root_cause}].
+    Only where exists is false and the card has an id-able title and a criterion (placeholders are skipped)."""
+    by_root: dict = {}
+    for key, x in items.items():
+        cm = x.get("countermeasure") if isinstance(x.get("countermeasure"), dict) else {}
+        if cm.get("exists") is not False:
+            continue
+        card = cm.get("card") if isinstance(cm.get("card"), dict) else {}
+        title, crit = clip(collapse(card.get("title")), 160), clip(collapse(card.get("criterion")), 320)
+        if not title or not crit or rnd_placeholder(title) or rnd_placeholder(crit):
+            continue
+        root = kaizen_root_key(x)
+        p = by_root.setdefault(root, {"root": root, "card": dict(card, title=title, criterion=crit), "incidents": [],
+                                      "loss": collapse(x.get("loss")), "root_cause": clip(collapse(x.get("root_cause")), 300)})
+        p["incidents"].append(key)
+    return list(by_root.values())
+
+
+def kaizen_cards(cfg: Config, roots: dict, board: Any, tasks: list, proposals: list, report_rel: str, write: bool) -> tuple:
+    """Create (write=True) or only list (write=False) countermeasure cards: open, tag kaizen.tag, proposed_by
+    lean-kaizen, kaizen_root, kaizen_incidents, kaizen_report, evidence = report — at most kaizen.max_cards, none for a
+    root already analysed (``roots`` from state, or a board card with that kaizen_root) and none whose id or title is
+    on the board. Returns (created [(id, fields)], skipped [text], retry [proposal])."""
+    actor = kaizen_actor(cfg)
+    known = {str(k) for k in (roots or {})} | {str(t.get("kaizen_root") or "") for t in tasks if t.get("kaizen_root")}
+    ids = {str(t.get("id") or "").casefold() for t in tasks}
+    titles = {collapse(t.get("title")).casefold() for t in tasks if collapse(t.get("title"))}
+    crit_field = cfg.raw["board"]["criterion_fields"][0]
+    limit = int(cfg.kaizen["max_cards"])
+    created, skipped, retry = [], [], []
+    for p in proposals:
+        card = p["card"]
+        cid = str(card.get("id") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", cid):
+            cid = f"kaizen-{p['root']}"[:64]
+        if p["root"] in known:
+            skipped.append(f"{cid}: корень {p['root']} уже разобран")
+            continue
+        if cid.casefold() in ids or card["title"].casefold() in titles:
+            skipped.append(f"{cid}: такая карточка уже есть")
+            continue
+        if len(created) >= limit:
+            skipped.append(f"{cid}: сверх kaizen.max_cards {limit}")
+            continue
+        prio = str(card.get("priority") or "").strip().upper()
+        kind = WORK_KIND_ALIASES.get(str(card.get("kind") or "").strip().casefold(), "change")
+        fields = {"title": card["title"], "status": "open", "priority": prio if prio in {"P1", "P2", "P3"} else "P2",
+                  crit_field: card["criterion"], kind_field(cfg): kind, "tags": [cfg.kaizen["tag"]], "proposed_by": actor,
+                  "proposed_at": iso(), "kaizen_root": p["root"], "kaizen_incidents": clip(", ".join(p["incidents"]), 480),
+                  "kaizen_report": report_rel, "evidence": [report_rel]}
+        if p.get("root_cause"):
+            fields["kaizen_why"] = p["root_cause"]
+        if p.get("loss"):
+            fields["kaizen_loss"] = clip(p["loss"], 40)
+        if write:
+            try:
+                board.write("task", cid, fields, 0, actor=actor)  # create-only: an id taken meanwhile is refused
+            except LeanError as error:
+                skipped.append(f"{cid}: запись отклонена ({clip(error, 80)})")
+                retry.append({**p, "card": {**card, "id": cid}})
+                continue
+        created.append((cid, fields))
+        known.add(p["root"])
+        ids.add(cid.casefold())
+        titles.add(card["title"].casefold())
+    return created, skipped, retry
+
+
+def kaizen_apply_cards(cfg: Config, state: State, board: Any, data: dict, proposals: list, report_rel: str, run_id: str) -> list:
+    """Live path: kaizen_cards against the board read, roots and counters in state, refused writes kept for
+    kaizen_settle (KAIZEN_SETTLE_TRIES). Observe mode writes nothing. Returns the effect parts."""
+    ks = kaizen_state(state)
+    tasks = [t for t in data.get("tasks", []) if isinstance(t, dict) and t.get("id")]
+    act = cfg.enforced("kaizen")
+    created, skipped, retry = kaizen_cards(cfg, ks["roots"], board, tasks, proposals, report_rel, act)
+    out = []
+    if act:
+        for cid, f in created:
+            keys = [k for p in proposals if p["root"] == f["kaizen_root"] for k in p["incidents"]]
+            ks["roots"][f["kaizen_root"]] = {"card": cid, "title": f["title"], "at": iso(), "incidents": keys}
+            for k in keys:
+                if isinstance(ks["incidents"].get(k), dict):
+                    ks["incidents"][k]["card"] = cid
+        ks["cards_total"] += len(created)
+        run = state.data["runs"].get(run_id)
+        if isinstance(run, dict) and created:
+            run["proposed"] = list(run.get("proposed") or []) + [c for c, _ in created]
+        if proposals or created:
+            out.append(f"контрмер предложено {len(created)}" + (": " + ", ".join(c for c, _ in created[:5]) if created else ""))
+    elif proposals:
+        out.append(f"наблюдение: предложил бы {len(created)} контрмер" + (": " + ", ".join(c for c, _ in created[:5]) if created else ""))
+    for p in proposals:  # a root analysed again without a new card still names the card that covers it
+        if p["root"] in ks["roots"]:
+            for k in p["incidents"]:
+                if isinstance(ks["incidents"].get(k), dict):
+                    ks["incidents"][k].setdefault("card", ks["roots"][p["root"]].get("card"))
+    if skipped:
+        out.append("пропущено: " + "; ".join(skipped[:4]))
+    for p in retry:
+        ks["settle"].append({"proposal": p, "report": report_rel, "run": run_id, "tries": 1})
+    if retry:
+        out.append(f"повтор записи {len(retry)} в следующем такте")
+    return out
+
+
+def kaizen_settle(cfg: Config, state: State, board: Any, data: dict) -> None:
+    """Start of reap(): retry countermeasure cards a refused write (or an unread board) left pending, up to
+    KAIZEN_SETTLE_TRIES; the result goes to the analysis run's effect."""
+    ks = kaizen_state(state)
+    pending, ks["settle"] = list(ks["settle"]), []
+    for s in pending:
+        if not isinstance(s, dict) or not isinstance(s.get("proposal"), dict):
+            continue
+        before = len(ks["settle"])
+        parts = kaizen_apply_cards(cfg, state, board, data, [s["proposal"]], str(s.get("report") or ""), str(s.get("run") or ""))
+        tries = int(s.get("tries") or 1) + 1
+        for x in ks["settle"][before:]:
+            x["tries"] = tries
+        if tries >= KAIZEN_SETTLE_TRIES:  # the first write counted as try 1
+            dropped = ks["settle"][before:]
+            del ks["settle"][before:]
+            if dropped:
+                parts.append(f"не создано после {KAIZEN_SETTLE_TRIES} попыток")
+        run = state.data["runs"].get(str(s.get("run") or ""))
+        if parts and isinstance(run, dict):
+            run["effect"] = clip(f"{run.get('effect') or ''} · позже: {' · '.join(parts)}".strip(" ·"), 1200)
+        if parts:
+            state.event("kaizen", run_id=str(s.get("run") or ""), effect=" · ".join(parts))
+
+
+def kaizen_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, data: dict | None) -> str:
+    """A finished analysis: done when its report exists and is not empty (written after the start) and answers the
+    incident; else one more try (KAIZEN_TRIES, then failed). Answered incidents get root, root cause, loss and the
+    countermeasure; lean proposes cards only where none exists, one per root (kaizen_apply_cards). ``data`` None = the
+    board was not re-read: the proposals wait for the next tick (kaizen_settle)."""
+    ks = kaizen_state(state)
+    keys = [k for k in (r.get("incidents") or []) if isinstance(ks["incidents"].get(k), dict)]
+    rel = str(r.get("report") or "")
+    path = (cfg.root / rel) if rel else None
+    started = parse_ts(r.get("started_at"))
+    try:
+        st = path.stat() if path else None
+        ok = bool(st and st.st_size > 0 and (started is None
+                                             or datetime.fromtimestamp(st.st_mtime, timezone.utc) >= started - timedelta(minutes=1)))
+    except OSError:
+        ok = False
+    if not ok and r.get("quota"):
+        for k in keys:
+            ks["incidents"][k]["status"] = "pending"  # the account ran dry, not the analysis: no try is counted
+        return f"разбор потерь: аккаунт упёрся в лимит, отчёта нет — повтор без счёта попытки ({len(keys)} случ.)"
+    items = kaizen_items(kaizen_answer(path if ok else None, Path(r["dir"])), keys) if ok else {}
+    missed = [k for k in keys if k not in items]
+    for k in missed:
+        rec = ks["incidents"][k]
+        rec["tries"] = int(rec.get("tries") or 0) + 1
+        rec["status"] = "failed" if rec["tries"] >= KAIZEN_TRIES else "pending"
+    if not ok:
+        r["violation"] = f"разбор потерь: отчёт {rel or '?'} не записан ({len(keys)} случ.)"
+        return f"разбор потерь: отчёт не записан ({rel or '?'}), случаев {len(keys)}, попытка до {KAIZEN_TRIES}"
+    parts = [f"разбор потерь: отчёт {rel}, разобрано {len(items)} из {len(keys)}"]
+    for k, x in items.items():
+        cm = x.get("countermeasure") if isinstance(x.get("countermeasure"), dict) else {}
+        loss = collapse(x.get("loss"))
+        ks["incidents"][k].update({"status": "done", "done_at": iso(), "report": rel, "analysis_run": run_id,
+                                   "root": kaizen_root_key(x), "root_cause": clip(collapse(x.get("root_cause")), 300),
+                                   "loss": loss if loss in KAIZEN_LOSSES else clip(loss, 40),
+                                   "countermeasure": {"exists": cm.get("exists") is True, "where": clip(collapse(cm.get("where")), 200)}})
+        if loss and loss not in KAIZEN_LOSSES:
+            parts.append(f"{clip(k, 50)}: класс потери «{clip(loss, 30)}» вне списка")
+    exist = sum(1 for k in items if ks["incidents"][k]["countermeasure"]["exists"])
+    if exist:
+        parts.append(f"контрмера уже есть у {exist}")
+    if missed:
+        parts.append("без разбора: " + ", ".join(clip(k, 50) for k in missed[:4]))
+    proposals = kaizen_proposals(items)
+    if data is None:
+        for p in proposals:
+            ks["settle"].append({"proposal": p, "report": rel, "run": run_id, "tries": 0})
+        if proposals:
+            parts.append("доска не перечитана: карточки — в следующем такте")
+        return " · ".join(parts)
+    parts += kaizen_apply_cards(cfg, state, board, data, proposals, rel, run_id)
+    return " · ".join(parts)
+
+
+# Capacity andon ([capacity]): a project command reports free space (or any countable resource) against a minimum.
+
+def capacity_on(cfg: Config) -> bool:
+    return bool(str((getattr(cfg, "capacity", None) or {}).get("cmd") or "").strip())
+
+
+def capacity_parse(text: str) -> dict:
+    """{"name": {"free": n, "min": n, "unit": str}} from the command's stdout; raises ValueError on anything else."""
+    obj = json.loads(text)
+    if not isinstance(obj, dict) or not obj:
+        raise ValueError("ожидался непустой объект JSON {имя: {free, min, unit}}")
+    out = {}
+    for name, v in obj.items():
+        if not isinstance(v, dict):
+            raise ValueError(f"{name}: ожидался объект с free и min")
+        vals = {}
+        for k in ("free", "min"):
+            x = v.get(k)
+            if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x):
+                raise ValueError(f"{name}.{k} должен быть числом, сейчас {x!r}")
+            vals[k] = float(x)
+        out[str(name)] = {**vals, "unit": clip(str(v.get("unit") or ""), 12)}
+    return out
+
+
+def capacity_tick(cfg: Config, state: State) -> dict | None:
+    """Every capacity.every_minutes: run capacity.cmd and keep the reading in state["capacity"] = {at, items, low,
+    error, low_since}. A failing command (exit ≠ 0, timeout, bad JSON) records an error and no low resource (the hold
+    applies only to a measured shortage). A change of the short list is an event. Returns the new record or None."""
+    if not capacity_on(cfg):
+        state.data.pop("capacity", None)
+        return None
+    prev = state.data.get("capacity") if isinstance(state.data.get("capacity"), dict) else {}
+    last = parse_ts(prev.get("at"))
+    if last is not None and now() - last < timedelta(minutes=float(cfg.capacity["every_minutes"])):
+        return None
+    rec = {"at": iso(), "items": {}, "low": [], "error": ""}
+    env = {**os.environ, "LEAN_PROJECT_ROOT": str(cfg.root), "LEAN_BOARD_URL": cfg.url}
+    try:
+        proc = subprocess.run(["/bin/sh", "-c", cfg.capacity["cmd"]], cwd=str(cfg.root), env=env, capture_output=True,
+                              text=True, timeout=float(cfg.capacity["timeout_seconds"]))
+        if proc.returncode != 0:
+            rec["error"] = f"код {proc.returncode}: {clip(collapse(proc.stderr or proc.stdout), 160) or 'без вывода'}"
+        else:
+            rec["items"] = capacity_parse(proc.stdout.strip())
+    except subprocess.TimeoutExpired:
+        rec["error"] = f"команда дольше {float(cfg.capacity['timeout_seconds']):g} с"
+    except (OSError, ValueError) as error:
+        rec["error"] = clip(f"{type(error).__name__}: {error}", 200)
+    rec["low"] = sorted(n for n, v in rec["items"].items() if v["free"] < v["min"])
+    if rec["low"]:
+        rec["low_since"] = prev.get("low_since") if prev.get("low") else rec["at"]
+    if rec["low"] != list(prev.get("low") or []) or bool(rec["error"]) != bool(prev.get("error")):
+        state.event("capacity", low=rec["low"], error=rec["error"],
+                    items={n: v for n, v in rec["items"].items()})
+    state.data["capacity"] = rec
+    return rec
+
+
+def capacity_low(cfg: Config, state: State) -> list:
+    """[{name, free, min, unit}] of the resources below their minimum in the last reading ([] when off or unknown)."""
+    if not capacity_on(cfg):
+        return []
+    rec = state.data.get("capacity") if isinstance(state.data.get("capacity"), dict) else {}
+    items = rec.get("items") if isinstance(rec.get("items"), dict) else {}
+    return [{"name": n, **items[n]} for n in rec.get("low") or [] if isinstance(items.get(n), dict)]
+
+
+def capacity_error(cfg: Config, state: State) -> str:
+    rec = state.data.get("capacity") if capacity_on(cfg) and isinstance(state.data.get("capacity"), dict) else {}
+    return str(rec.get("error") or "")
+
+
+def capacity_line(cfg: Config, state: State) -> str:
+    """«Запас ресурсов HH:MM: archive 9,3 GB (мин 3) · …» for lean-status."""
+    rec = state.data.get("capacity") if capacity_on(cfg) and isinstance(state.data.get("capacity"), dict) else None
+    if not rec:
+        return ""
+    head = f"Запас ресурсов {str(rec.get('at') or '')[11:16]}: "
+    if rec.get("error"):
+        return head + f"не проверен ({clip(rec['error'], 120)})"
+    items = rec.get("items") if isinstance(rec.get("items"), dict) else {}
+    body = ", ".join(f"{n} {v['free']:g}" + (f" {v['unit']}" if v.get("unit") else "") + f" (мин {v['min']:g})"
+                     + (" — НЕХВАТКА" if n in (rec.get("low") or []) else "") for n, v in items.items())
+    return head + (body or "нет данных") + (" · выпуск придержан" if rec.get("low") else "")
+
+
+def kaizen_replay_incidents(cfg: Config, state: State, since: datetime) -> list:
+    """Past incidents since ``since`` from events.jsonl and state (read only): release exits whose effect is a stop
+    before the switch or a rollback (per card of a train too), and cards with returns_total ≥ kaizen.returns_threshold
+    returned since then. Newest first, keyed like live incidents."""
+    found: dict = {}
+    runs = state.data.get("runs") if isinstance(state.data.get("runs"), dict) else {}
+    try:
+        lines = state.events.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = []
+    for raw in lines:
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict) or ev.get("kind") != "exit" or ev.get("role") != "release":
+            continue
+        at = parse_ts(ev.get("at"))
+        if at is None or at < since:
+            continue
+        effect = str(ev.get("effect") or "")
+        run = runs.get(str(ev.get("run_id") or "")) or {}
+        cards = release_cards(run) if run else {}
+        cards = cards or {str(ev.get("task_id") or ""): str(run.get("candidate") or "")}
+        for tid, cand in cards.items():
+            if not tid:
+                continue
+            if len(cards) == 1:
+                kind = ("stopped" if effect.startswith(RELEASE_STOP_LABEL) else "rolled_back" if effect.startswith("откат") else "")
+            else:
+                kind = ("stopped" if f"{tid} {RELEASE_STOP_LABEL}" in effect else "rolled_back" if f"{tid} откат" in effect else "")
+            if not kind:
+                continue
+            key = kaizen_key(kind, tid, cand)
+            if key in found:
+                continue  # like a live incident: the first stop of a card and candidate is the incident
+            found[key] = {"key": key, "kind": kind, "task_id": tid, "candidate": cand, "run": str(ev.get("run_id") or ""),
+                          "at": iso(at), "why": clip(collapse(effect), 400), "status": "pending", "tries": 0}
+    threshold = int(cfg.kaizen["returns_threshold"])
+    returns = state.data.get("returns") if isinstance(state.data.get("returns"), dict) else {}
+    for tid, d in (state.data.get("dispatched") or {}).items():
+        if not isinstance(d, dict):
+            continue
+        n = int(d.get("returns", 0) or 0)
+        total = max(n, int(d.get("returns_total", n) or 0))
+        if total < threshold:
+            continue
+        stamps = sorted(s for s in (parse_ts(v) for k, v in returns.items()
+                                    if str(k).startswith(f"{tid}:") or f":{tid}:" in str(k)) if s is not None)
+        recent = [s for s in stamps if s >= since]
+        if not recent:
+            continue
+        # The incident time is when the series crossed the threshold (as live), not its last return: the window
+        # then holds the returns that made the series.
+        crossing = stamps[threshold - 1] if len(stamps) >= threshold else recent[0]
+        at_inc = max(crossing, recent[0]) if crossing < since else crossing
+        key = kaizen_key("returns", tid, crit=str(d.get("returns_crit") or ""))
+        found[key] = {"key": key, "kind": "returns", "task_id": tid, "candidate": "", "crit": str(d.get("returns_crit") or ""),
+                      "run": "", "at": iso(at_inc), "why": f"{total} возвратов, последний: {d.get('returned') or '?'}",
+                      "returns": total, "recent": len(recent), "status": "pending", "tries": 0}
+    newest = lambda x: -(parse_ts(x["at"]) or since).timestamp()  # noqa: E731
+    rel = sorted((x for x in found.values() if x["kind"] != "returns"), key=newest)
+    ret = sorted((x for x in found.values() if x["kind"] == "returns"),
+                 key=lambda x: (-int(x.get("recent") or 0), newest(x)))  # the longest series since ``since`` first
+    out = []
+    for i in range(max(len(rel), len(ret))):  # interleaved: a run analyses both kinds of loss
+        out += [x for x in (rel[i] if i < len(rel) else None, ret[i] if i < len(ret) else None) if x]
+    return out
+
+
+def kaizen_replay(cfg: Config, since_raw: str, dry_run: bool = False, brief_only: bool = False, limit: int | None = None) -> int:
+    """Retrospective loss analysis: past incidents since ``since`` (kaizen_replay_incidents, at most KAIZEN_REPLAY_MAX)
+    go to one kaizen agent run in the foreground (at most kaizen.max_minutes). ``dry_run``: the agent runs, but no
+    board write — the countermeasure cards are only printed. ``brief_only``: print the brief, start nothing. Never
+    writes state.json (the running technologist owns it); dedupes cards against the board (kaizen_root, id, title)."""
+    since = parse_ts(since_raw)
+    if since is None:
+        raise LeanError(f"--since: нужна дата ISO 8601, сейчас {since_raw!r}", 2)
+    limit = KAIZEN_REPLAY_MAX if limit is None else limit
+    if type(limit) is not int or not 1 <= limit <= KAIZEN_INCIDENTS_LIMIT:
+        raise LeanError(f"--max: целое от 1 до {KAIZEN_INCIDENTS_LIMIT}, сейчас {limit!r}", 2)
+    state = State(cfg.state_dir)  # read only: never saved here
+    found = kaizen_replay_incidents(cfg, state, since)
+    incs = found[:limit]
+    if not incs:
+        print(json.dumps({"incidents": [], "note": "с этой даты случаев нет"}, ensure_ascii=False, indent=1))
+        return 0
+    board = Board(cfg.url, cfg.actor)
+    data = board.read()
+    keys = [x["key"] for x in incs]
+    rel = kaizen_report_rel(cfg, keys)
+    brief = brief_kaizen(cfg, state, data, incs, rel)
+    if brief_only:
+        print(brief)
+        return 0
+    stamp = now().strftime("%Y%m%d-%H%M%S")
+    run_dir = cfg.state_dir / "runs" / f"kaizen-replay-{stamp}"
+    run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    brief_path, last_path, out_path = run_dir / "brief.md", run_dir / "last.md", run_dir / "stdout.log"
+    brief_path.write_text(brief, encoding="utf-8")
+    account = pick_account(cfg, state, "kaizen")
+    argv, env = worker_argv(cfg, "kaizen", brief_path, last_path, run_dir)
+    env["LEAN_ACCOUNT"] = account
+    if argv[0] != "claude":
+        env["CODEX_HOME"] = account
+    started = now()
+    try:
+        with out_path.open("ab") as out, brief_path.open("rb") as stdin:
+            proc = subprocess.run(argv, stdin=stdin, stdout=out, stderr=subprocess.STDOUT, cwd=str(cfg.root), env=env,
+                                  timeout=float(cfg.kaizen["max_minutes"]) * 60)
+        code = proc.returncode
+    except subprocess.TimeoutExpired:
+        code = None
+    except OSError as error:
+        raise LeanError(f"Не удалось запустить разбор потерь: {error}")
+    report = cfg.root / rel
+    try:
+        ok = report.stat().st_size > 0 and datetime.fromtimestamp(report.stat().st_mtime, timezone.utc) >= started - timedelta(minutes=1)
+    except OSError:
+        ok = False
+    items = kaizen_items(kaizen_answer(report if ok else None, run_dir), keys)
+    if not items:
+        raise LeanError(f"kaizen --replay: разбор не вернул блок JSON incidents (код {code}); отчёт {rel}, вывод — {out_path}")
+    roots = (state.data.get("kaizen") or {}).get("roots") if isinstance(state.data.get("kaizen"), dict) else {}
+    tasks = [t for t in data.get("tasks", []) if isinstance(t, dict) and t.get("id")]
+    created, skipped, _ = kaizen_cards(cfg, roots if isinstance(roots, dict) else {}, board, tasks, kaizen_proposals(items),
+                                       rel, write=not dry_run)
+    print(json.dumps({
+        "incidents": keys, "not_analysed": [k for k in keys if k not in items], "more": max(0, len(found) - len(incs)),
+        "report": rel if ok else "", "dry_run": dry_run,
+        "analysed": [{"key": k, "root": kaizen_root_key(x), "root_cause": clip(collapse(x.get("root_cause")), 300),
+                      "loss": collapse(x.get("loss")),
+                      "countermeasure_exists": (x.get("countermeasure") or {}).get("exists") is True if isinstance(x.get("countermeasure"), dict) else False,
+                      "where": clip(collapse((x.get("countermeasure") or {}).get("where") if isinstance(x.get("countermeasure"), dict) else ""), 200)}
+                     for k, x in items.items()],
+        ("cards" if dry_run else "created"): [{"id": cid, **f} for cid, f in created], "skipped": skipped,
+    }, ensure_ascii=False, indent=1))
+    return 0
+
+
 # ───────────────────────────── actions ───────────────────────────────
 
 STATUS_ACTIONS = {"park", "unpark", "return", "normalize_status", "slice_revert", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate", "release_exhausted", "fix_precheck", "fix_feed",
@@ -8344,7 +9262,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                                 "release": "release", "adopt_release": "release", "decide": "decide",
                                 "fix_news": "news", "news_catchup": "news", "news_link": "news", "close_kind": "close",
                                 "strategize": "strategy", "strategy_hold": "strategy", "base_advance": "release",
-                                "rebuild_alone": "release", "rnd": "rnd"}.get(kind, kind))
+                                "rebuild_alone": "release", "rnd": "rnd", "kaizen": "kaizen"}.get(kind, kind))
         if not enforce:
             done.append("наблюдение · " + label)
             continue
@@ -8685,6 +9603,24 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 if study.get("requested_by"):
                     rec["requested_by"] = study["requested_by"]
                 state.save()
+            elif kind == "kaizen":
+                ks = kaizen_state(state)
+                keys = [k for k in act["incidents"] if isinstance(ks["incidents"].get(k), dict)]
+                incs = [dict(ks["incidents"][k], key=k) for k in keys]
+                rel = kaizen_report_rel(cfg, keys)
+                try:
+                    try:
+                        brief = brief_kaizen(cfg, state, data, incs, rel)
+                    except Exception as error:  # noqa: BLE001 - an odd record must not abort the tick before the notes
+                        raise LeanError(f"бриф разбора потерь не собран: {type(error).__name__}: {error}")
+                    run_id = spawn(cfg, state, "kaizen", {"id": slug(keys[0]) if keys else "batch"}, brief, task_id="",
+                                   incidents=keys, report=rel, actor=kaizen_actor(cfg))
+                except LeanError:
+                    note_failed_start(state, "kaizen_failures")  # counts like a run for the cooldown and the daily cap
+                    raise
+                for k in keys:
+                    ks["incidents"][k].update({"status": "running", "analysis_run": run_id, "report": rel})
+                state.save()
             elif kind == "decide":
                 actor = cfg.actor + "-decider"
                 cards = [by_id[x] for x in act["task_ids"] if x in by_id]
@@ -8953,6 +9889,10 @@ def standing_lines(cfg: Config, a: Assessment, state: State | None = None) -> li
                    f"на доработку {m.get('strategy_reworked_24h', 0)}")
     if rnd_on(cfg) and a.metrics.get("rnd_line"):
         out.append(a.metrics["rnd_line"])
+    if kaizen_on(cfg) and a.metrics.get("kaizen_line"):
+        out.append(a.metrics["kaizen_line"])
+    if state is not None and capacity_line(cfg, state):
+        out.append(capacity_line(cfg, state))
     cl = state.data.get("cleanup") if state is not None and isinstance(state.data.get("cleanup"), dict) else None
     if cfg.cleanup.get("enabled") and cl:
         out.append(f"Уборка {str(cl.get('at') or '')[11:16]}: убрано копий {cl.get('worktrees_removed', 0)}, веток "
@@ -9137,6 +10077,10 @@ def tick(cfg: Config, state: State, board: Board) -> Assessment:
         closed = resources_tick(cfg, state)
     except Exception as error:  # noqa: BLE001 - resources are a side duty, never a reason to stop the line
         state.event("error", what="resources", error=f"{type(error).__name__}: {error}")
+    try:  # independent of the board: the capacity reading the release gate uses this tick ([capacity])
+        capacity_tick(cfg, state)
+    except Exception as error:  # noqa: BLE001 - a broken probe command is shown, never a reason to stop the line
+        state.event("error", what="capacity", error=f"{type(error).__name__}: {error}")
     data = board.read()
     data = reap(cfg, state, board, data)
     a = assess(data, cfg, state)
@@ -9560,6 +10504,19 @@ rules = []                       # постоянные решения влад�
 # max_cards = 3                  # 0..10 карточек-предложений из одного исследования (тег tag, proposed_by lean-rnd)
 # tag = "rnd"
 
+# [kaizen]                       # разбор потерь: остановленный или откатанный выпуск, серия возвратов -> корень и контрмера
+# enabled = false                # одноразовый аналитик на аккаунтах исполнителей, вне слотов; карточки идут через стратега
+# cooldown_minutes = 60          # пауза между разборами; per_day по умолчанию 24*60 / пауза
+# max_cards = 2                  # 0..10 карточек-контрмер за разбор (тег kaizen, proposed_by lean-kaizen)
+# returns_threshold = 2          # столько возвратов карточки — случай для разбора (один раз на критерий)
+# max_incidents = 5              # случаев в одном разборе
+# max_minutes = 60               # время одного разбора
+# out_dir = "reports/kaizen"     # отчёты <дата>_<ключ>.md
+
+# [capacity]                     # андон запаса ресурсов: free < min -> новый выпуск не запускается до восстановления
+# cmd = ".claude/lean/capacity.sh"  # печатает JSON {{"имя": {{"free": 9.3, "min": 3, "unit": "GB"}}}}; код ≠ 0 — «не проверен»
+# every_minutes = 10
+
 # [[agents.watch]]               # интерактивные сеансы Codex, чьё здоровье показывать в lean-agents и outputs/lean/agents.md
 # name = "Ведущий сеанс"         # как подписать строку
 # codex_session = "00000000-0000-0000-0000-000000000000"  # UUID сеанса: хвост имени rollout-*-<UUID>.jsonl в ~/.codex*/sessions
@@ -9866,6 +10823,19 @@ def doctor(cfg: Config) -> int:
             warnings.append(f"strategy.path: в {st['path']} нет разделов {', '.join('«' + x + '»' for x in doc['missing'])} "
                             "(заголовок Markdown с этим словом) — стратег судит по неполному документу")
     rd = cfg.rnd
+    kz = cfg.kaizen
+    report["kaizen"] = {"enabled": kz["enabled"], "out_dir": kz["out_dir"], "max_cards": kz["max_cards"],
+                        "returns_threshold": kz["returns_threshold"]}
+    if capacity_on(cfg):
+        report["capacity"] = {"cmd": cfg.capacity["cmd"], "every_minutes": cfg.capacity["every_minutes"]}
+        try:
+            proc = subprocess.run(["/bin/sh", "-c", cfg.capacity["cmd"]], cwd=str(cfg.root), capture_output=True, text=True,
+                                  timeout=float(cfg.capacity["timeout_seconds"]))
+            if proc.returncode != 0:
+                raise ValueError(f"код {proc.returncode}: {clip(collapse(proc.stderr or proc.stdout), 160)}")
+            report["capacity"]["reading"] = capacity_parse(proc.stdout.strip())
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            warnings.append(f"capacity.cmd: {clip(error, 200)} — запас не проверяется, выпуск не придерживается")
     report["rnd"] = {"enabled": rd["enabled"], "charter": rd["charter"], "out_dir": rd["out_dir"],
                      "notebooks_dir": rd["notebooks_dir"], "max_cards": rd["max_cards"]}
     if rd["charter"] or rd["enabled"]:
@@ -9989,6 +10959,12 @@ def main(argv=None) -> int:
     p = sub.add_parser("strategy-audit")
     p.add_argument("--since", required=True, help="ISO 8601: released cards since then, checked against [strategy] path")
     p.add_argument("--dry-run", action="store_true", help="print the strategist brief, start nothing")
+    p = sub.add_parser("kaizen", help="loss analysis of past incidents: kaizen --replay --since ISO [--dry-run] [--brief]")
+    p.add_argument("--replay", action="store_true", help="collect past incidents from events.jsonl and state, run the agent now")
+    p.add_argument("--since", help="ISO 8601: incidents at or after this time")
+    p.add_argument("--dry-run", action="store_true", help="run the agent, write nothing to the board: cards are only printed")
+    p.add_argument("--brief", action="store_true", help="print the brief, start nothing")
+    p.add_argument("--max", type=int, help=f"incidents in the run (default {KAIZEN_REPLAY_MAX}, up to {KAIZEN_INCIDENTS_LIMIT})")
     p = sub.add_parser("slot", help="run a command in a place of a shared [[resources]] entry: slot NAME [--timeout MIN] -- CMD...")
     p.add_argument("name")
     p.add_argument("--timeout", type=float, help=f"minutes to wait for a place (default {SLOT_TIMEOUT_MINUTES}); exit {SLOT_TIMEOUT_CODE}")
@@ -10030,6 +11006,10 @@ def main(argv=None) -> int:
             return news_backfill(cfg, args.since)
         if args.cmd == "strategy-audit":
             return strategy_audit(cfg, args.since, args.dry_run)
+        if args.cmd == "kaizen":
+            if not args.replay or not args.since:
+                raise LeanError("kaizen: нужен --replay --since <ISO 8601> (живой разбор идёт сам при [kaizen] enabled = true)", 2)
+            return kaizen_replay(cfg, args.since, args.dry_run, args.brief, args.max)
     except LeanError as error:
         print(str(error), file=sys.stderr)
         return error.code
