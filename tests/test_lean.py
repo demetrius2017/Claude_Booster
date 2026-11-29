@@ -736,6 +736,7 @@ def test_repeated_fail_offers_a_slice_and_a_slice_needs_its_remainder(tmp_path):
         assert "нарежь" in t["next"] and "sliced_from" in t["next"] and len(t["next"]) <= 320, t["next"]
         assert h.state()["dispatched"]["wide"]["slice"]["fields"]["criterion"] == "виды 1, 2, 3"
         h.tick(); h.wait_workers()
+        assert h.state()["dispatched"]["wide"]["slice"]["crit"]                      # survives the redispatch
         t = h.task("wide")
         h.post("task", "wide", {"criterion": "виды 1"}, t["version"])   # narrowed, no remainder
         out = h.tick()

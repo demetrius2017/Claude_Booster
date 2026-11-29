@@ -1894,7 +1894,7 @@ def strategy_rejected(t: dict) -> bool:
 
 
 RETURNS_HARD_CAP_FACTOR = 3  # returns of one card across all its criterion versions: RETURNS_HARD_CAP_FACTOR × max_returns
-RETURN_LEDGER = ("returns", "returns_total", "returns_crit", "rework_crit")  # kept when a dispatch rewrites the record
+RETURN_LEDGER = ("returns", "returns_total", "returns_crit", "rework_crit", "slice")  # kept when a dispatch rewrites the record
 
 
 def returns_cap(cfg: Config) -> int:
