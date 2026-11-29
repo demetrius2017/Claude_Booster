@@ -1182,12 +1182,12 @@ def after_ids(t: dict) -> list:
 def after_blockers(t: dict, board_by_id: dict, seen: dict, now_: datetime) -> tuple:
     """(waits, missing) for a card's ``after`` field: ids of referenced cards not yet released (status released / done,
     or a release proof of their current candidate) and ids that can never release — no board card carries them, or the
-    card is rejected (a wait on it would never end). Either non-empty = the card is not dispatched (and is not counted
+    card is rejected (status rejected, or done by the strategist's reject: a wait on it would never end). Either non-empty = the card is not dispatched (and is not counted
     as queue for the planner); ``missing`` is a violation."""
     waits, missing = [], []
     for dep in after_ids(t):
         d = board_by_id.get(dep)
-        if not isinstance(d, dict) or d.get("status") == "rejected":
+        if not isinstance(d, dict) or d.get("status") == "rejected" or strategy_rejected(d):
             missing.append(dep)
         elif d.get("status") not in {"released", "done"} \
                 and not release_proof(d, now_, (seen.get(dep) or {}).get("release_mark") if isinstance(seen, dict) else None):
@@ -1196,14 +1196,14 @@ def after_blockers(t: dict, board_by_id: dict, seen: dict, now_: datetime) -> tu
 
 
 def after_cycle(t: dict, board_by_id: dict) -> list:
-    """Ids of an ``after`` chain leading back to the card itself through cards not yet released / done / rejected
-    (each waits for the next: none ever starts), ending with the card's own id; [] = no cycle."""
+    """Ids of an ``after`` chain leading back to the card itself through queued (status open) cards — ``after`` gates
+    only the queue, so each waits for the next and none ever starts — ending with the card's own id; [] = no cycle."""
     start, visited = t.get("id"), set()
 
     def walk(cur: dict, path: list) -> list:
         for dep in after_ids(cur):
             d = board_by_id.get(dep)
-            if not isinstance(d, dict) or d.get("status") in {"released", "done", "rejected"}:
+            if not isinstance(d, dict) or d.get("status") != "open":
                 continue
             if dep == start:
                 return path + [dep]
@@ -2046,7 +2046,7 @@ SLICE_AFTER_RETURNS = 1  # a FAIL on a criterion version that already had this m
 def slice_next(t: dict, audit: dict) -> str:
     """`next` of a repeated return under the same criterion (fits the board's 320-character field): slice the card
     instead of retrying the whole criterion."""
-    head = (f"Повторный FAIL. Часть критерия доказана — нарежь: сузь критерий до неё, создай карточку-остаток "
+    head = (f"Повторный FAIL. Если часть критерия доказана — нарежь: сузь критерий до неё, создай карточку-остаток "
             f"(open, sliced_from {t['id']}; проверка лишь после выпуска — ещё after с тем же id); без неё критерий вернётся. Иначе: ")
     return clip(head + str(audit.get("next") or "см. аудит"), 320)
 

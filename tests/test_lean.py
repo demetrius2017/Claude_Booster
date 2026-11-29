@@ -11,6 +11,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -8394,13 +8395,26 @@ def test_after_cycle_and_rejected_reference_are_violations(tmp_path):
     # A chain through a released card is no cycle: the waiting card is dispatched once its reference is released.
     a = mod.assess({"tasks": [a1, dict(b1, status="released")], "entries": []}, cfg, state)
     assert not any("цикл" in v for v in a.violations) and [x["task_id"] for x in a.actions if x["type"] == "dispatch"] == ["a1"]
-    # A plain wait (reference in work, no way back) is no cycle either.
-    a = mod.assess({"tasks": [a1, dict(b1, status="in_progress", after="")], "entries": []}, cfg, state)
+    # A reference already in work is no cycle even when its own after points back: after gates only the queue.
+    a = mod.assess({"tasks": [a1, dict(b1, status="in_progress")], "entries": []}, cfg, state)
     assert not any("цикл" in v for v in a.violations) and a.metrics["after_waits"] == {"a1": ["b1"]}
     # A rejected reference never releases: a violation, not a silent endless wait.
     a = mod.assess({"tasks": [a1, dict(b1, status="rejected", after="")], "entries": []}, cfg, state)
     assert any(v.startswith("a1: в поле after указана карточка b1") and "rejected" in v for v in a.violations), a.violations
     assert not any(x["type"] == "dispatch" for x in a.actions) and a.metrics["after_waits"] == {}
+    # So is a card the strategist closed by its reject (done, no release).
+    a = mod.assess({"tasks": [a1, dict(b1, status="done", after="", strategy_verdict="reject")], "entries": []}, cfg, state)
+    assert any(v.startswith("a1: в поле after указана карточка b1") for v in a.violations), a.violations
+    assert not any(x["type"] == "dispatch" for x in a.actions)
+
+
+def test_every_non_audit_return_kind_is_excluded_from_the_class_fix_brief(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    src = (Path(__file__).resolve().parents[1] / "templates" / "scripts" / "lean.py").read_text(encoding="utf-8")
+    literal = set(re.findall(r'"returned": "([^"]+)"', src))
+    assert literal and literal <= mod.NON_PROBE_RETURNS, literal - mod.NON_PROBE_RETURNS
+    assert all(mod.class_fix_section(x) == "" for x in literal)
+    assert mod.class_fix_section("audit-probe-api-x").startswith("## Возврат по пробе audit-probe-api-x")
 
 
 def test_sliced_remainder_a_person_moved_out_of_the_line_is_not_normalized(tmp_path):
