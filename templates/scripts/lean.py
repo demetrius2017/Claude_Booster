@@ -2628,11 +2628,58 @@ def strategy_rework_due(cfg: Config, state: State, tid: str, cand: str = "", t: 
 NEWS_REWORK_LIMIT = 2  # news-only strategist blocks returned to work per card and criterion version (not limits.max_returns)
 
 
+# A strategist block whose why says the candidate was built on an older production base: it reverts or drops what is
+# already released, differs from the current base, or was assembled before a release. Mechanical, not a strategy
+# question: a rebuild on the current base (block_scope "base", or this text when the field is absent or another scope).
+STRATEGY_BASE_RE = re.compile(
+    r"(?:откат\w*|убира\w*|убер\w*|удаля\w*|удал[ёе]н\w*|теря\w*|потер\w*|выбрасыва\w*|затира\w*|стира\w*)"
+    r"[^.;]{0,80}?(?:уже\s+)?выпущ\w*"
+    r"|откатыва\w*|откатит\w*"
+    r"|расход\w*\s+с\s+(?:рабоч\w+\s+|текущ\w+\s+|указанн\w+\s+|продакшн\w*\s+|последн\w+\s+)?(?:баз\w*|основ\w*|продакшн\w*|рабоч\w+\s+верси\w*)"
+    r"|собран\w*\s+(?:до\s+(?:выпуск|публикац|релиз|текущ|последн|базов|рабоч)|(?:от|из|поверх)\s+[0-9a-f]{7,40}\b"
+    r"|на\s+(?:старой|прежней|устаревшей|предыдущей)\s+(?:баз|основ|верси))"
+    r"|(?:старой|устаревшей|отстающей)\s+(?:баз|основ)\w*"
+    r"|не\s+содержит\s+(?:изменени\w+\s+|коммит\w*\s+)?(?:рабоч\w*|выпущ\w*|текущ\w*|[0-9a-f]{7,40}\b)"
+    r"|относительно\s+(?:указанн\w+\s+|рабоч\w+\s+|текущ\w+\s+)?(?:баз\w*\s+|основ\w*\s+|верси\w*\s+)?(?:[0-9a-f]{7,40}\s+)?"
+    r"[^.;]{0,40}?(?:убира|убер|теря|потер|откат|удаля|возвраща)"
+    r"|(?:при\s+замене\s+основы|переход\w*\s+с)\s+[0-9a-f]{7,40}\b"
+    r"|(?:перенес|пересобер|собер|перестро)\w*\s+[^.;]{0,60}?(?:на|поверх|от)\s+(?:актуальн|текущ|рабоч|последн|свеж)\w*\s+"
+    r"(?:рабоч\w+\s+)?(?:основ|баз|верси)"
+    r"|(?:перенес|пересобер)\w*\s+[^.;]{0,60}?(?:на|поверх)\s+[0-9a-f]{7,40}\b"
+    r"|(?:убира|убер|теря|потер|удаля|откат)\w*[^.;]{0,80}?\bиз\s+[0-9a-f]{7,40}\b"
+    r"|\brevert\w*\b|\b(?:older|stale|outdated)\s+base\b|\bbehind\s+(?:production|the\s+base)\b",
+    re.IGNORECASE)
+# Weaker words (the candidate removes or loses something): a base drift only when git proves the candidate lacks the base.
+STRATEGY_BASE_WEAK_RE = re.compile(r"убира\w*|убер[её]т\w*|удаля\w*|теря\w*|потеря\w*|\bdrops?\b|\bremoves?\b", re.IGNORECASE)
+STRATEGY_REBASE_LIMIT = RELEASE_RECOMBINE_LIMIT  # rebase returns per card and base (note_rebase), then the owner
+
+
 def block_scope(v: Any) -> str:
-    """Scope of a strategist release block: "news" (the change is approved, only the news text is off) or "change"
-    (default: the result itself goes against the strategy, or the scope is missing or unknown)."""
+    """Scope of a strategist release block: "base" (the candidate is built on an older production base — reverts or
+    drops released work: block_scope "base" or its why matches STRATEGY_BASE_RE), "news" (the change is approved, only
+    the news text is off) or "change" (default: the result itself goes against the strategy, or the scope is missing or
+    unknown)."""
     raw = str((v or {}).get("block_scope") or "").strip().lower() if isinstance(v, dict) else ""
+    if raw == "base" or (isinstance(v, dict) and STRATEGY_BASE_RE.search(collapse(v.get("why")))):
+        return "base"
     return "news" if raw == "news" else "change"
+
+
+def strategy_base_drift(cfg: Config, v: Any, cand: str, base: dict | None) -> bool:
+    """A block the line rebuilds on the current base instead of asking the owner: a "base" block (block_scope) unless
+    git proves the candidate already contains the production version and every pending advance (then a rebase changes
+    nothing and the objection is the strategist's own: the change or news path); or a why with only weaker removal
+    words (STRATEGY_BASE_WEAK_RE) when git proves the candidate lacks the production version."""
+    bver = str((base or {}).get("version") or "").strip()
+    has = git_descends(cfg.root, bver, cand) if bver else None
+    if block_scope(v) == "base":
+        return not (has is True and not missing_advances(cfg, cand, base))
+    return has is False and isinstance(v, dict) and bool(STRATEGY_BASE_WEAK_RE.search(collapse(v.get("why"))))
+
+
+def strategy_objection(why: Any) -> str:
+    """A strategist's why normalised for the "same objection again" check (case, spaces, end punctuation)."""
+    return collapse(why).strip().rstrip(".!;: ").lower()
 
 
 def news_reworks_used(state: State, tid: str, crit: str) -> int:
@@ -2656,6 +2703,17 @@ def strategy_rework_section(t: dict) -> str:
         return ""
     cand = str(t.get("strategy_release_candidate") or "").strip()
     why = clip(collapse(t.get("strategy_release_why")) or "противоречит стратегии", 320)
+    if str(t.get("strategy_release_scope") or "").strip().lower() == "base":
+        return (f"## Пересборка на текущей рабочей основе\nСтратег остановил выпуск {cand or 'прошлой версии'}: {why}\n"
+                "Причина механическая: версия собрана на старой основе и откатывает или теряет уже выпущенное. Это и есть "
+                "задание, не вопрос владельцу:\n"
+                "1. Влей текущую рабочую основу (строка «рабочая версия» выше и next карточки) одним git merge в прежнюю "
+                "версию, без cherry-pick и без переписывания чужих изменений.\n"
+                "2. Сохрани всё выпущенное: поведение других карточек и записи ленты новостей остаются как в основе; конфликт "
+                "решай в пользу основы плюс изменение этой карточки.\n"
+                "3. Проверь, что ничего выпущенного не откатано: git diff <основа>..<новая версия> содержит только изменение "
+                "этой карточки (ни удалённых записей ленты, ни возвращённого старого кода); вывод сохрани в evidence.\n"
+                "4. Собери новую версию (новый candidate) и верни карточку в ready — пробы и стратег проверят её заново.\n\n")
     if str(t.get("strategy_release_scope") or "").strip().lower() == "news":
         return (f"## Исправление новости по стратегии\nСтратег допустил само изменение версии {cand or 'прошлой версии'}, "
                 f"но остановил выпуск из-за новости: {why}\n"
@@ -4225,6 +4283,51 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                             "audit_id": "", "why": why_ap})
     holds = [t for t in holds if t["id"] not in passing_closed]
     holds_unparked = [t for t in holds_unparked if t["id"] not in passing_closed]
+    # Holds for a resource shortage lean measures itself ([capacity]): released once the named resource is above the
+    # blocker's minimum on RESOURCE_RECOVER_READINGS fresh readings in a row (a reading counts once, however many ticks
+    # see it; an errored reading resets the streak), back to the status before the hold (ready with its candidate, else
+    # open with a retry in next). RESOURCE_RELEASE_LIMIT per card and candidate, then the owner keeps it.
+    res_holds = state.data.get("resource_holds") if isinstance(state.data.get("resource_holds"), dict) else {}
+    state.data["resource_holds"] = res_holds
+    res_released = state.data.get("resource_released") if isinstance(state.data.get("resource_released"), dict) else {}
+    state.data["resource_released"] = res_released
+    cap_rec = state.data.get("capacity") if isinstance(state.data.get("capacity"), dict) else {}
+    resource_freed: set = set()
+    for t in holds:
+        items_r = {} if t["id"] in state.data["parked"] else resource_hold_items(cfg, state, t)
+        if not items_r:
+            res_holds.pop(t["id"], None)
+            continue
+        cand_r = str(t.get("candidate") or "").strip()
+        rh = res_holds.get(t["id"]) if isinstance(res_holds.get(t["id"]), dict) else {}
+        if rh.get("version") != t.get("version"):
+            rh = {"version": t.get("version"), "ok": 0, "at": ""}
+        since_r = parse_ts(seen.get(t["id"], {}).get("status_since"))
+        at_r = parse_ts(cap_rec.get("at"))
+        if at_r is not None and cap_rec.get("at") != rh.get("at") and (since_r is None or at_r > since_r):
+            rh["at"] = cap_rec["at"]
+            rh["ok"] = int(rh.get("ok", 0)) + 1 if resource_recovered(state, items_r) else 0
+        res_holds[t["id"]] = rh
+        if int(rh.get("ok", 0)) < RESOURCE_RECOVER_READINGS:
+            continue
+        used_r = int(res_released.get(f"{t['id']}:{cand_r}", 0) or 0)
+        names_r = ", ".join(sorted(items_r))
+        if used_r >= RESOURCE_RELEASE_LIMIT:
+            violations.append(f"{t['id']}: ресурс {names_r} восстановлен, но удержание из-за нехватки повторилось {used_r} раз "
+                              "на этой версии — решает владелец (замер конвейера не совпадает с проверкой проекта?)")
+            continue
+        prev_r = str(seen.get(t["id"], {}).get("prev_status") or "")
+        to_r = "ready" if prev_r == "ready" and cand_r else "open"
+        resource_freed.add(t["id"])
+        actions.append({"type": "resource_release", "task_id": t["id"], "candidate": cand_r, "to": to_r, "items": sorted(items_r),
+                        "why": f"нехватка ресурса {names_r} прошла: выше минимума {RESOURCE_RECOVER_READINGS} замера подряд, "
+                               f"возвращаю в {to_r}"})
+    for tid_r in [k for k in res_holds if k not in {t["id"] for t in holds}]:
+        res_holds.pop(tid_r, None)
+    for rk in [k for k in res_released if str(k).split(":", 1)[0] not in by_id]:
+        res_released.pop(rk, None)
+    holds = [t for t in holds if t["id"] not in resource_freed]
+    holds_unparked = [t for t in holds_unparked if t["id"] not in resource_freed]
     # Holds: park those naming neither a human nor a date; collect asks for the rest.
     for t in holds_unparked:
         if t["id"] in state.data["parked"]:
@@ -4601,8 +4704,12 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                                   "решает владелец (выпустить всё же: strategy_release = ok и пустой strategy_release_fp; "
                                   "иначе исправить итог или новость)")
                 hkey = f"strategy-block-hold:{t['id']}:{cand}"
-                news_back = f"strategy-news-rework:{t['id']}:{cand}:{strategy_release_fp(cfg, t)}" in state.data["returns"]
-                if (f"strategy-rework:{t['id']}:{cand}" in state.data["returns"] or news_back) and hkey not in state.data["returns"]:
+                fp_b = strategy_release_fp(cfg, t)
+                news_back = any(k in state.data["returns"] for k in (f"strategy-news-rework:{t['id']}:{cand}:{fp_b}",
+                                                                     f"strategy-extra:{t['id']}:{cand}:{fp_b}"))
+                back = any(k in state.data["returns"] for k in (f"strategy-rework:{t['id']}:{cand}", f"strategy-rebase:{t['id']}:{cand}",
+                                                                f"strategy-extra:{t['id']}:{cand}"))
+                if (back or news_back) and hkey not in state.data["returns"]:
                     # Sent back for rework and ready again on the same version and news: the strategist's block stands
                     # and the line has no second rework — the owner decides (a hold, not a silent wait in the column).
                     why_b = clip(t.get("strategy_release_why") or "противоречит стратегии", 240)
@@ -6354,13 +6461,13 @@ def brief_strategist(cfg: Config, doc: dict, cards: list, releases: list, base: 
 
 ## Как судить
 1. Вход. accept — карточка ведёт к шагу видения (назови его в why). rewrite — цель верная, но критерий ведёт не туда по документу (например, оставляет решение человеку там, где по стратегии его должен делать продукт): дай новый criterion до 320 знаков — что изменится для пользователя и как это проверить; карточка будет принята с ним. rewrite и тогда, когда в критерии чужие общие проверки любого выпуска (лента новостей и объявления, маршруты шлюза и nginx, вход в систему, стандартный smoke) или закреплены точный образ или коммит: убери их из критерия — общие проверки делает шаг выпуска, версия живёт в поле candidate. reject — работа противоречит миссии или стратегии или не ведёт ни к одному шагу видения: close "deferred" (отложить, может пригодиться) или "done" (не нужна); если автору нужно что-то уточнить — question до 240.
-2. Выход. ok — итог (result, изменения версии) соответствует миссии, видению и стратегии, а новость понятна пользователю: что изменилось для него — по меркам документа (например, «продукт делает сам»), без внутренних терминов и без чуши. block — итог или новость идут против стратегии (например, новость «добавили ручное подтверждение инженером», когда стратегия — чтобы продукт решал сам), или новость непонятна; в why — что именно не так и что исправить. block_scope: "news" — само изменение соответствует стратегии, исправить нужно только заголовок или текст новости; "change" — против стратегии сам итог или изменение версии (так же, если сомневаешься).
+2. Выход. ok — итог (result, изменения версии) соответствует миссии, видению и стратегии, а новость понятна пользователю: что изменилось для него — по меркам документа (например, «продукт делает сам»), без внутренних терминов и без чуши. block — итог или новость идут против стратегии (например, новость «добавили ручное подтверждение инженером», когда стратегия — чтобы продукт решал сам), или новость непонятна; в why — что именно не так и что исправить. block_scope: "news" — само изменение соответствует стратегии, исправить нужно только заголовок или текст новости; "change" — против стратегии сам итог или изменение версии (так же, если сомневаешься); "base" — версия собрана на старой рабочей основе: в разнице с основой видно удаление или откат уже выпущенного (чужих изменений, записей ленты), а не решение этой карточки — это пересборка на текущей основе, конвейер вернёт её исполнителю сам. Прежде чем писать "откатывает выпущенное", проверь, предок ли основа версии (git merge-base --is-ancestor <основа> <версия>).
 3. Не придумывай фактов: нет данных — reject на входе с вопросом или block на выходе с причиной. Каждая карточка пакета получает вердикт.
 
 ## Ответ
 Последним сообщением — ровно один JSON-объект без текста вокруг (если можешь писать файлы, тот же JSON запиши в файл из переменной окружения LEAN_LAST):
 {{"cards": [{{"id": "<id>", "verdict": "accept|rewrite|reject", "why": "<до 320>", "criterion": "<только для rewrite>", "close": "deferred|done", "question": "<необязательно>"}}],
- "releases": [{{"id": "<id>", "candidate": "<версия>", "verdict": "ok|block", "why": "<до 320>", "block_scope": "news|change (только для block)"}}]}}
+ "releases": [{{"id": "<id>", "candidate": "<версия>", "verdict": "ok|block", "why": "<до 320>", "block_scope": "news|change|base (только для block)"}}]}}
 Поле {crit_field} карточки — её критерий приёмки.
 """
 
@@ -7489,6 +7596,15 @@ def missing_advances(cfg: Config, cand: str, base: dict | None) -> list:
             and same_version_key(p["candidate"]) != same_version_key(cand) and git_descends(cfg.root, p["candidate"], cand) is False]
 
 
+def rebase_count(state: State, tid: str, base: str) -> int:
+    """Rebuilds (or base returns) of card ``tid`` already counted on base ``base`` by note_rebase (0 on another base)."""
+    cur = (state.data.get("rebased") or {}).get(tid) if isinstance(state.data.get("rebased"), dict) else None
+    try:
+        return int(cur.get("n", 0) or 0) if isinstance(cur, dict) and cur.get("base") == base else 0
+    except (TypeError, ValueError):
+        return 0
+
+
 def note_rebase(state: State, tid: str, base: str) -> int:
     """Count one rebuild (or base return) of card ``tid`` on production version ``base``; the counter resets when the
     base moves (a busy line moves production on every release). Returns the count on this base."""
@@ -8110,9 +8226,13 @@ def strategy_log(state: State, tid: str, what: str, why: str = "") -> None:
 def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dict, data: dict) -> str:
     """Apply a strategist run's JSON answer to the board through lean's own writes, each at the card's current version.
     Input (r["batch"] = {id: strategy_crit at spawn}): accept / rewrite (new criterion, then accepted) / reject
-    (deferred = yes, or done + release_skip). Output (r["releases"] = {id: {candidate, fp}}): ok / block. The first
-    block on a card goes back to work (status open, the why in next and in the executor brief; strategy_rework_due);
-    a second block, or a block with the returns exhausted, is a hold to the owner, escalated. A card whose criterion, status, candidate or news changed since the spawn is skipped (checked
+    (deferred = yes, or done + release_skip). Output (r["releases"] = {id: {candidate, fp}}): ok / block. A block on a
+    candidate built on an older production base (block_scope "base" / STRATEGY_BASE_RE, git cannot prove it contains
+    the base) is a rebuild on the current base (status open, the rebase brief), STRATEGY_REBASE_LIMIT per card and base,
+    never the owner's before that. The first block on a card goes back to work (status open, the why in next and in the
+    executor brief; strategy_rework_due); past the news / rework budget a block with a why gets one more return per
+    base and criterion version (strategy-extra-budget), unless the same objection repeats on a rebuilt candidate; then,
+    or with the returns exhausted (limits.max_returns, returns_cap), a hold to the owner, escalated. A card whose criterion, status, candidate or news changed since the spawn is skipped (checked
     again later); a card without a verdict counts one try (state["strategy_tries"]); a quota-hit run counts none."""
     batch = r.get("batch") if isinstance(r.get("batch"), dict) else {}
     rels = r.get("releases") if isinstance(r.get("releases"), dict) else {}
@@ -8124,7 +8244,7 @@ def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dic
     by_rel = {str(x.get("id")): x for x in answer_items(answer, "releases")}
     enforce = cfg.enforced("strategy")
     crit_field = cfg.raw["board"]["criterion_fields"][0]
-    done = {"accept": [], "rewrite": [], "reject": [], "ok": [], "block": [], "rework": [], "news": []}
+    done = {"accept": [], "rewrite": [], "reject": [], "ok": [], "block": [], "rework": [], "news": [], "rebase": [], "extra": []}
     missing, changed, failed = [], [], []
 
     def write(t: dict, fields: dict) -> bool:
@@ -8205,12 +8325,51 @@ def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dic
         fields = {"strategy_release": verdict, "strategy_release_why": why or ("соответствует стратегии" if verdict == "ok" else "противоречит стратегии"),
                   "strategy_release_candidate": cand, "strategy_release_fp": fp, "strategy_release_at": iso()}
         scope = block_scope(v) if verdict == "block" else ""
+        base = state.data.get("base") if isinstance(state.data.get("base"), dict) else {}
+        rkey = rebase_key(str(base.get("version") or ""), base_required(base))
+        recombined = shared_recombined((state.data.get("releases") or {}).get(f"{tid}:{cand}"))
+        rebase = rebase_used = 0
+        if verdict == "block" and strategy_base_drift(cfg, v, cand, base):
+            scope = "base"
+            rebase_used = rebase_count(state, tid, rkey)
+            rebase = not recombined and rebase_used < STRATEGY_REBASE_LIMIT
+        elif scope == "base":  # git proves the candidate contains the base: the objection is the strategist's own
+            scope = "news" if str(v.get("block_scope") or "").strip().lower() == "news" else "change"
         if scope or str(t.get("strategy_release_scope") or "").strip():
             fields["strategy_release_scope"] = scope  # only on a board that already carries it, or with a block
         news_crit = strategy_crit(cfg, t)
         news_rework = scope == "news" and news_rework_due(state, tid, news_crit)
-        rework = verdict == "block" and not news_rework and scope != "news" and strategy_rework_due(cfg, state, tid, cand, t)
-        if news_rework:
+        rework = verdict == "block" and not news_rework and scope not in {"news", "base"} and strategy_rework_due(cfg, state, tid, cand, t)
+        # Past the news / rework budget a concrete fix (a why) gets one more return per base and criterion version —
+        # unless the strategist repeats the same objection word for word on a rebuilt candidate (then it is the owner's).
+        extra_key = f"strategy-extra-budget:{tid}:{rkey}:{news_crit}"
+        n_r0, total_r0, _ = card_returns(cfg, state, t)
+        repeat = (str(t.get("strategy_release") or "").strip().lower() == "block" and bool(strategy_objection(why))
+                  and strategy_objection(t.get("strategy_release_why")) == strategy_objection(why)
+                  and (norm_candidate(str(t.get("strategy_release_candidate") or "")) != norm_candidate(cand)
+                       or str(t.get("strategy_release_fp") or "") != fp))
+        extra = (verdict == "block" and scope in {"news", "change"} and not news_rework and not rework and bool(why)
+                 and not recombined and not repeat and extra_key not in state.data["returns"]
+                 and (scope == "news" or (n_r0 < int(cfg.limits["max_returns"]) and total_r0 < returns_cap(cfg))))
+        if rebase:
+            # Built on an older production base: a rebuild on the current one, not a question to the owner; bounded
+            # per card and base (note_rebase, shared with the release-time rebuilds), the defect budget is not spent.
+            fields.update({"status": "open", "next": clip(f"Пересобрать на текущей основе {rebuild_recipe(base)}; сохранить "
+                                                         "выпущенное поведение и записи ленты; проверить, что ничего выпущенного "
+                                                         "не откатано: " + fields["strategy_release_why"], 320),
+                           "lean_note": clip(f"Конвейер: стратег остановил выпуск {cand}: версия собрана на старой основе — "
+                                             "карточка возвращена на пересборку (механическое исправление, не вопрос "
+                                             "владельцу): " + fields["strategy_release_why"], 320),
+                           **stale_release_fields(t)})
+        elif extra:
+            fields.update({"status": "open", "next": clip(("Исправить новость по стратегии" if scope == "news" else
+                                                           "Доработать по стратегии") + " (дополнительный возврат): "
+                                                          + fields["strategy_release_why"], 320),
+                           "lean_note": clip(f"Конвейер: стратег остановил выпуск {cand} — бюджет возвратов исчерпан, но "
+                                             "исправление названо: один дополнительный возврат на эту основу и версию "
+                                             "критерия. " + fields["strategy_release_why"], 320),
+                           **stale_release_fields(t)})
+        elif news_rework:
             # The change itself is approved, only the news text is off: the card goes back for the news, the version
             # stays, and the defect budget (limits.max_returns) is not spent — a small budget of its own per criterion.
             fields.update({"status": "open", "next": clip("Исправить новость по стратегии: " + fields["strategy_release_why"], 320),
@@ -8226,12 +8385,19 @@ def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dic
                            **stale_release_fields(t)})
         elif verdict == "block":
             n_r, total_r, _ = card_returns(cfg, state, t)
-            why_left = (f" Исправлений новости не осталось: {news_reworks_used(state, tid, news_crit)} на текущем критерии "
-                        f"(предел {NEWS_REWORK_LIMIT})." if scope == "news" else
+            why_left = (f" Пересборок на основе не осталось: {rebase_used} на основе {rkey or '?'} (предел {STRATEGY_REBASE_LIMIT})."
+                        if scope == "base" and not recombined else
+                        " Версия общая для поезда выпуска: пересборку одной карточки не делаю." if scope == "base" else
+                        " Стратег повторил то же возражение на пересобранной версии." if repeat else
+                        f" Исправлений новости не осталось: {news_reworks_used(state, tid, news_crit)} на текущем критерии "
+                        f"(предел {NEWS_REWORK_LIMIT})" + (", дополнительный возврат на эту основу уже был." if extra_key in state.data["returns"]
+                                                     else ".") if scope == "news" else
                         f" Возвратов на доработку не осталось: {total_r} за все версии критерия (предел {returns_cap(cfg)})."
                         if total_r >= returns_cap(cfg) else
                         f" Возвратов на доработку не осталось: {n_r} на текущем критерии (limits.max_returns {cfg.limits['max_returns']})."
-                        if n_r >= int(cfg.limits["max_returns"]) else "")
+                        if n_r >= int(cfg.limits["max_returns"]) else
+                        " Доработка и дополнительный возврат на эту основу и версию критерия уже были."
+                        if extra_key in state.data["returns"] else "")
             fields.update({"status": "hold", "blocker_owner": owner, "hold_resolution": "mixed", "escalated_to_owner": "yes",
                            "due": iso(now() + timedelta(days=1)),
                            "escalation_reason": clip("Стратег остановил выпуск: " + fields["strategy_release_why"] + why_left, 320),
@@ -8240,6 +8406,18 @@ def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dic
                                            "strategy_release_fp, статус ready) или снять карточку.", 500)})
         if write(t, fields):
             tries.pop(key, None)
+            if rebase:
+                note_rebase(state, tid, rkey)
+                state.data["returns"][f"strategy-rebase:{tid}:{cand}"] = iso()
+                done["rebase"].append(tid)
+                strategy_log(state, tid, "rebase", why)
+                continue
+            if extra:
+                state.data["returns"][extra_key] = iso()
+                state.data["returns"][f"strategy-extra:{tid}:{cand}" + (f":{fp}" if scope == "news" else "")] = iso()
+                done["extra"].append(tid)
+                strategy_log(state, tid, "extra", why)
+                continue
             if news_rework:
                 if not isinstance(state.data.get("news_reworks"), dict):
                     state.data["news_reworks"] = {}
@@ -8266,7 +8444,9 @@ def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dic
     if rels:
         parts.append(f"выпуск: допущено {len(done['ok'])}, остановлено {len(done['block'])}"
                      + (f", на доработку {len(done['rework'])}" if done["rework"] else "")
-                     + (f", исправить новость {len(done['news'])}" if done["news"] else ""))
+                     + (f", исправить новость {len(done['news'])}" if done["news"] else "")
+                     + (f", пересобрать на основе {len(done['rebase'])}" if done["rebase"] else "")
+                     + (f", дополнительный возврат {len(done['extra'])}" if done["extra"] else ""))
     if answer is None:
         parts.append("ответа JSON нет")
     if missing:
@@ -9645,6 +9825,9 @@ def capacity_parse(text: str) -> dict:
                 raise ValueError(f"{name}.{k} должен быть числом, сейчас {x!r}")
             vals[k] = float(x)
         out[str(name)] = {**vals, "unit": clip(str(v.get("unit") or ""), 12)}
+        aliases = v.get("aliases")
+        if isinstance(aliases, list) and aliases:  # optional words a worker's blocker may name the resource by
+            out[str(name)]["aliases"] = [clip(str(a), 40) for a in aliases[:8] if str(a or "").strip()]
     return out
 
 
@@ -9708,6 +9891,74 @@ def capacity_line(cfg: Config, state: State) -> str:
     body = ", ".join(f"{n} {v['free']:g}" + (f" {v['unit']}" if v.get("unit") else "") + f" (мин {v['min']:g})"
                      + (" — НЕХВАТКА" if n in (rec.get("low") or []) else "") for n, v in items.items())
     return head + (body or "нет данных") + (" · выпуск придержан" if rec.get("low") else "")
+
+
+# Holds a worker wrote for a resource shortage lean measures itself ([capacity]): «свободно N байт при минимуме M»,
+# «Need 10 GiB free disk», «нехватка места». Released by the line once the named resource is back above the blocker's
+# own minimum (and the item's) on RESOURCE_RECOVER_READINGS fresh readings in a row; RESOURCE_RELEASE_LIMIT per card and
+# candidate, then the owner. A blocker that asks something (a «?») or names no measured resource stays parked.
+RESOURCE_SHORT_RE = re.compile(
+    r"свободн\w*|при\s+минимуме|нехватк\w*\s+(?:места|диска|памяти|запаса)|недостаточно\s+(?:места|свободн\w*|памяти)"
+    r"|no\s+space\s+left|disk\s+full|ENOSPC|\bneed\s+[\d.,]+\s*[KMGT]i?B\s+free", re.IGNORECASE)
+RESOURCE_NEED_RE = re.compile(
+    r"(?:при\s+минимуме|минимум\w*|\bneed|не\s+менее)\s+(?P<n>\d[\d\s\u00a0\u202f\u2009,.]*\d|\d)\s*(?P<u>байт\w*|bytes?|[KMGTКМГТ]i?[BБ]|[кмгт]?иб|[кмгт]б)?(?=[\s.,;:)]|$)",
+    re.IGNORECASE)
+RESOURCE_UNITS = {"": 1, "b": 1, "byte": 1, "bytes": 1, "байт": 1, "байта": 1, "байтов": 1,
+                  "kb": 1024, "kib": 1024, "кб": 1024, "киб": 1024, "mb": 1024 ** 2, "mib": 1024 ** 2, "мб": 1024 ** 2,
+                  "миб": 1024 ** 2, "gb": 1024 ** 3, "gib": 1024 ** 3, "гб": 1024 ** 3, "гиб": 1024 ** 3,
+                  "tb": 1024 ** 4, "tib": 1024 ** 4, "тб": 1024 ** 4, "тиб": 1024 ** 4}
+RESOURCE_ALIASES = {"root": ("корнев", "корень", "корня", "rootfs"), "archive": ("архив",), "disk": ("диск",),
+                    "memory": ("памят", "ram"), "mem": ("памят", "ram"), "swap": ("своп",)}
+RESOURCE_RECOVER_READINGS = 2
+RESOURCE_RELEASE_LIMIT = 2
+
+
+def resource_bytes(number: str, unit: str) -> float | None:
+    """«10 735 837 184» + «байт» / «1,32» + «ГБ» -> bytes (binary units: df-style); None when unreadable."""
+    raw = re.sub(r"[\s\u00a0\u202f\u2009]", "", str(number or "")).rstrip(".,")
+    if raw.count(",") == 1 and "." not in raw:
+        raw = raw.replace(",", ".")
+    mult = RESOURCE_UNITS.get(str(unit or "").strip().lower().replace("ё", "е"))
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value * mult if mult is not None and math.isfinite(value) else None
+
+
+def resource_hold_items(cfg: Config, state: State, t: dict) -> dict:
+    """{item: need in bytes or None} of the measured [capacity] resources a shortage hold names; {} when the hold is not a
+    measured shortage (no match, a question in it, capacity off, or no item named)."""
+    text = collapse(t.get("blocker"))
+    if not capacity_on(cfg) or not text or "?" in text or not RESOURCE_SHORT_RE.search(text):
+        return {}
+    rec = state.data.get("capacity") if isinstance(state.data.get("capacity"), dict) else {}
+    items = rec.get("items") if isinstance(rec.get("items"), dict) else {}
+    low = text.lower()
+    named = [n for n, v in items.items() if isinstance(v, dict) and any(
+        re.search(r"(?<![\w-])" + re.escape(w.lower()), low)
+        for w in (n, *RESOURCE_ALIASES.get(n.lower(), ()), *(v.get("aliases") or [])) if w)]
+    m = RESOURCE_NEED_RE.search(text)
+    need = resource_bytes(m.group("n"), m.group("u") or "") if m else None
+    return {n: need for n in named}
+
+
+def resource_recovered(state: State, items: dict) -> bool:
+    """Every named item is at or above its own minimum and the blocker's (in bytes, when its unit converts) in the last
+    reading, and that reading has no error."""
+    rec = state.data.get("capacity") if isinstance(state.data.get("capacity"), dict) else {}
+    have = rec.get("items") if isinstance(rec.get("items"), dict) else {}
+    if rec.get("error") or not items:
+        return False
+    for name, need in items.items():
+        v = have.get(name)
+        if not isinstance(v, dict) or v.get("free") is None or float(v["free"]) < float(v.get("min") or 0):
+            return False
+        if need is not None:
+            free_b = resource_bytes(str(v["free"]), str(v.get("unit") or "").strip() or "?")
+            if free_b is None or free_b < need:
+                return False
+    return True
 
 
 def kaizen_replay_incidents(cfg: Config, state: State, since: datetime) -> list:
@@ -9857,7 +10108,7 @@ def kaizen_replay(cfg: Config, since_raw: str, dry_run: bool = False, brief_only
 
 # ───────────────────────────── actions ───────────────────────────────
 
-STATUS_ACTIONS = {"park", "unpark", "return", "normalize_status", "slice_revert", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate", "release_exhausted", "fix_precheck", "fix_feed",
+STATUS_ACTIONS = {"resource_release", "park", "unpark", "return", "normalize_status", "slice_revert", "gate", "dispatch", "redispatch", "probe_blocked", "reopen", "adopt_release", "fix_candidate", "release_exhausted", "fix_precheck", "fix_feed",
                   "rebuild_alone", "fix_news", "news_catchup", "close_kind", "close_passing", "strategy_hold"}
 RELEASE_FIELDS = ("released_at", "release_evidence", "release_receipt", "release_not_before", "release_candidate", "released_candidate",
                   "rollback_check", "release_skip", *RELEASE_OUTCOME_FIELDS, *BASE_ADVANCE_FIELDS)
@@ -10076,7 +10327,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
             continue
         enforce = cfg.enforced({"dispatch": "dispatch", "redispatch": "dispatch", "probe": "probe", "return": "return", "slice_revert": "return", "beyond_card": "return",
                                 "gate": "gate", "park": "park", "unpark": "park", "normalize_status": "return", "news": "news", "kill": "dispatch", "cancel": "probe",
-                                "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "fix_candidate": "return", "release_exhausted": "release", "fix_precheck": "return", "fix_feed": "return", "plan": "plan",
+                                "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "resource_release": "park", "fix_candidate": "return", "release_exhausted": "release", "fix_precheck": "return", "fix_feed": "return", "plan": "plan",
                                 "release": "release", "adopt_release": "release", "decide": "decide",
                                 "fix_news": "news", "news_catchup": "news", "news_link": "news", "close_kind": "close", "close_passing": "close",
                                 "strategize": "strategy", "strategy_hold": "strategy", "base_advance": "release",
@@ -10275,6 +10526,22 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
             elif kind == "base_advance" and t:
                 touched.add(tid)  # a refusal may return or hold the card: one status write per card per tick
                 base = apply_base_advance(cfg, state, board, data, a, t, act, base)
+            elif kind == "resource_release" and t:
+                names_r = ", ".join(act.get("items") or [])
+                fields = {"status": act["to"], "blocker": "", "next": clip(
+                    f"Повторить: нехватка {names_r} прошла (замер конвейера выше минимума {RESOURCE_RECOVER_READINGS} раза подряд)"
+                    + (f", выпуск {act['candidate']} снова в очереди." if act["to"] == "ready" else "; продолжить работу по критерию."), 320),
+                          "lean_note": clip(f"Конвейер: удержание из-за нехватки ресурса {names_r} снято — ресурс восстановлен "
+                                            f"по замеру [capacity] {RESOURCE_RECOVER_READINGS} раза подряд; карточка возвращена в "
+                                            f"{act['to']} без владельца.", 320)}
+                fields.update({k: "" for k in ("hold_resolution", "escalated_to_owner") if str(t.get(k) or "").strip()})
+                fields.update({k: "" for k in RELEASE_OUTCOME_FIELDS if str(t.get(k) or "").strip()} if act["to"] == "ready"
+                              else stale_release_fields(t))
+                board.write("task", tid, fields, t["version"])
+                rk = f"{tid}:{act.get('candidate') or ''}"
+                rr = state.data.setdefault("resource_released", {})
+                rr[rk] = int(rr.get(rk, 0) or 0) + 1
+                (state.data.get("resource_holds") or {}).pop(tid, None)
             elif kind == "reopen" and t:
                 board.write("task", tid, {"status": "open", "hold_resolution": "", "lean_note": "Конвейер: удержание на исполнителе возвращено в очередь как незавершённая работа.",
                                           **stale_release_fields(t)}, t["version"])

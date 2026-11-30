@@ -5868,12 +5868,23 @@ def test_strategy_block_without_returns_left_goes_straight_to_the_owner(tmp_path
     effect = mod.strategist_effect(cfg, state, B(), "s1", r, {"tasks": [t]})
     assert effect.startswith("выпуск: допущено 0, остановлено 1") and t["status"] == "hold" and t["blocker_owner"] == "Иван Петров"
     assert "strategy-block-hold:r1:v1" in state.data["returns"] and not any(k.startswith("strategy-rework:") for k in state.data["returns"])
-    # A rework already used on an earlier version: the next block goes to the owner even with returns left.
+    # A rework already used on an earlier version, returns left and a concrete fix named: one extra return on this base
+    # and criterion (30.11: such holds were not owner decisions); the next block on it goes to the owner.
     state.data["dispatched"]["r1"] = {"returns": 0}
     state.data["returns"] = {"strategy-rework:r1:v0": mod.iso()}
     t = dict(card)
-    mod.strategist_effect(cfg, state, B(), "s2", r, {"tasks": [t]})
-    assert t["status"] == "hold" and t["escalated_to_owner"] == "yes"
+    effect = mod.strategist_effect(cfg, state, B(), "s2", r, {"tasks": [t]})
+    assert t["status"] == "open" and "дополнительный возврат 1" in effect and "(дополнительный возврат)" in t["next"], (effect, t)
+    assert state.data["dispatched"]["r1"]["returns"] == 0  # the defect budget is not spent
+    t = dict(card)
+    mod.strategist_effect(cfg, state, B(), "s3", r, {"tasks": [t]})
+    assert t["status"] == "hold" and t["escalated_to_owner"] == "yes" and "дополнительный возврат" in t["blocker"]
+    # Exhausted max_returns stays a hard stop: no extra return.
+    state.data["returns"] = {"strategy-rework:r1:v0": mod.iso()}
+    state.data["dispatched"]["r1"] = {"returns": 1}
+    t = dict(card)
+    mod.strategist_effect(cfg, state, B(), "s4", r, {"tasks": [t]})
+    assert t["status"] == "hold" and not any(k.startswith("strategy-extra") for k in state.data["returns"])
 
 
 def test_strategy_block_on_a_recombined_train_card_goes_to_the_owner_not_to_rework(tmp_path):
@@ -5971,14 +5982,15 @@ def test_strategy_block_after_a_criterion_rewrite_goes_to_rework_not_the_owner(t
     assert t["status"] == "open" and "strategy-rework:r1:v1" in state.data["returns"]
     d = state.data["dispatched"]["r1"]
     assert d["returns"] == 1 and d["returns_total"] == 3 and d["rework_crit"] == mod.strategy_crit(cfg, card)
-    # A second block under the same criterion is the owner's, as before.
-    t = {**card, "candidate": "v2"}
-    (run_dir / "last.md").write_text(json.dumps({"releases": [{"id": "r1", "candidate": "v2", "verdict": "block", "why": "против"}]}),
+    # A second block under the same criterion with the same objection word for word on the rebuilt v2: the owner's.
+    prev = {k: t[k] for k in ("strategy_release", "strategy_release_why", "strategy_release_candidate", "strategy_release_fp")}
+    t = {**card, **prev, "candidate": "v2"}
+    (run_dir / "last.md").write_text(json.dumps({"releases": [{"id": "r1", "candidate": "v2", "verdict": "block", "why": "Против."}]}),
                                      encoding="utf-8")
     mod.strategist_effect(cfg, state, B(), "s2", {"dir": str(run_dir), "batch": {},
                                                   "releases": {"r1": {"candidate": "v2", "fp": mod.strategy_release_fp(cfg, t)}}},
                           {"tasks": [t]})
-    assert t["status"] == "hold" and t["blocker_owner"] == "Иван Петров"
+    assert t["status"] == "hold" and t["blocker_owner"] == "Иван Петров" and "то же возражение" in t["blocker"]
 
 
 def test_rework_due_without_the_card_uses_the_raw_counter(tmp_path):
@@ -7039,13 +7051,24 @@ def test_news_scoped_strategy_block_has_its_own_budget(tmp_path):
         assert state.data["dispatched"]["r1"]["returns"] == 1  # defect budget untouched
         assert "## Исправление новости по стратегии" in mod.strategy_rework_section(t)
     assert not any(k.startswith("strategy-rework:") for k in state.data["returns"])
-    # Third news block under the same criterion: the owner decides, as before.
+    # Third news block under the same criterion, a concrete fix named: one extra return on this base and criterion.
     t = {**card, "news_title": "Новость 3"}
-    _news_block(mod, cfg, state, tmp_path, t, "news", run="s3")
-    assert t["status"] == "hold" and t["blocker_owner"] == "Иван Петров" and "Исправлений новости не осталось" in t["escalation_reason"]
-    # A new criterion is new work: the news budget starts again.
-    t = {**card, "criterion": "крит новый", "news_title": "Новость 4"}
+    effect = _news_block(mod, cfg, state, tmp_path, t, "news", run="s3")
+    assert t["status"] == "open" and "дополнительный возврат 1" in effect and t["next"].startswith("Исправить новость по стратегии (дополнительный")
+    assert state.data["news_reworks"][f"r1:{crit}"] == 2 and state.data["dispatched"]["r1"]["returns"] == 1
+    # Fourth: the extra return on this base is used — the owner decides.
+    t = {**card, "news_title": "Новость 4"}
     _news_block(mod, cfg, state, tmp_path, t, "news", run="s4")
+    assert t["status"] == "hold" and t["blocker_owner"] == "Иван Петров" and "Исправлений новости не осталось" in t["escalation_reason"]
+    assert "дополнительный возврат на эту основу уже был" in t["blocker"]
+    # A new production base: one more extra return.
+    state.data["base"] = {"version": "b2"}
+    t = {**card, "news_title": "Новость 5"}
+    _news_block(mod, cfg, state, tmp_path, t, "news", run="s5")
+    assert t["status"] == "open" and f"strategy-extra-budget:r1:b2:{crit}" in state.data["returns"]
+    # A new criterion is new work: the news budget starts again.
+    t = {**card, "criterion": "крит новый", "news_title": "Новость 6"}
+    _news_block(mod, cfg, state, tmp_path, t, "news", run="s6")
     assert t["status"] == "open"
 
 
@@ -7087,6 +7110,231 @@ def test_strategist_brief_asks_for_block_scope(tmp_path):
     t = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1", "criterion": "крит"}
     brief = mod.brief_strategist(cfg, mod.strategy_doc(cfg), [], [(t, "v1")])
     assert '"block_scope": "news|change' in brief and 'block_scope: "news"' in brief
+
+
+def _base_block(mod, cfg, state, tmp_path, t, why, scope="", run="b1"):
+    class B:
+        def write(self, kind, key, fields, version=None):
+            return {"record": {"version": (version or 0) + 1}}
+
+    run_dir = tmp_path / run
+    run_dir.mkdir(exist_ok=True)
+    item = {"id": t["id"], "candidate": t["candidate"], "verdict": "block", "why": why}
+    if scope:
+        item["block_scope"] = scope
+    (run_dir / "last.md").write_text(json.dumps({"releases": [item]}), encoding="utf-8")
+    r = {"dir": str(run_dir), "batch": {}, "releases": {t["id"]: {"candidate": t["candidate"], "fp": mod.strategy_release_fp(cfg, t)}}}
+    return mod.strategist_effect(cfg, state, B(), run, r, {"tasks": [t]})
+
+
+STALE_WHY = "Шины прошли проверку. Но выкладка кандидата уберёт уже выпущенный автоматический подсчёт ТТ из e9c4911d."
+
+
+def test_strategist_base_block_is_a_bounded_rebase_not_an_owner_hold(tmp_path):
+    # 30.11: nine cards sat with the owner because the strategist said the candidate reverts released work — a rebuild
+    # on the current base, not a decision. Bounded: 2 rebases per card and base, then the owner; a new base resets.
+    mod, cfg, state = _strategy(tmp_path, limits="max_returns = 1", extra='[decider]\nowner_names = ["Иван Петров"]')
+    cfg.enforce = True
+    state.data["base"] = {"version": "b1"}
+    state.data["dispatched"]["r1"] = {"returns": 1}  # the defect budget is already used: a rebase does not need it
+    card = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1", "criterion": "крит"}
+    for n, cand in ((1, "v1"), (2, "v2")):
+        t = {**card, "candidate": cand}
+        effect = _base_block(mod, cfg, state, tmp_path, t, STALE_WHY, run=f"b{n}")
+        assert "пересобрать на основе 1" in effect and t["status"] == "open" and t["strategy_release_scope"] == "base", (effect, t)
+        assert t["next"].startswith("Пересобрать на текущей основе поверх b1") and not t.get("escalated_to_owner")
+        assert f"strategy-rebase:r1:{cand}" in state.data["returns"] and state.data["rebased"]["r1"] == {**state.data["rebased"]["r1"], "base": "b1", "n": n}
+        assert state.data["dispatched"]["r1"]["returns"] == 1  # max_returns untouched
+        sec = mod.strategy_rework_section(t)
+        assert sec.startswith("## Пересборка на текущей рабочей основе") and "ничего выпущенного не откатано" in sec
+        assert "записи ленты" in sec and "git merge" in sec
+    t = {**card, "candidate": "v3"}
+    _base_block(mod, cfg, state, tmp_path, t, STALE_WHY, run="b3")
+    assert t["status"] == "hold" and t["blocker_owner"] == "Иван Петров" and "Пересборок на основе не осталось: 2 на основе b1" in t["blocker"]
+    state.data["base"] = {"version": "b2"}  # production moved: a new base, a new rebase budget
+    t = {**card, "candidate": "v4"}
+    _base_block(mod, cfg, state, tmp_path, t, "кандидат откатывает поддержку", scope="base", run="b4")
+    assert t["status"] == "open" and state.data["rebased"]["r1"]["base"] == "b2"
+    # The structured field alone is enough, and so is the text alone; a plain strategy objection is not a rebase.
+    assert mod.block_scope({"block_scope": "base", "why": "что угодно"}) == "base"
+    for why in ("Кандидат расходится с указанной базой e9c4911d и теряет подсчёт", "Кандидат собран от 583f7e19 и не содержит изменения 30e36959",
+                "Но кандидат собран до базовой версии и возвращает вопрос", "Относительно 89692ddd кандидат убирает предложение комплектов"):
+        assert mod.block_scope({"why": why}) == "base", why
+    for why in ("Новость про ручное подтверждение инженером против стратегии", "Версия убирает дубли, но просит сметчика искать ответ",
+                "Пусть смета сама применяет ответ, а не оставляет сметчику"):
+        assert mod.block_scope({"why": why}) == "change", why
+
+
+def test_strategist_base_block_judged_by_git_and_recombined_versions_stay_with_the_owner(tmp_path):
+    mod, cfg, state = _strategy(tmp_path, extra='[decider]\nowner_names = ["Иван Петров"]')
+    cfg.enforce = True
+    c = _git_repo(cfg.root)
+    state.data["base"] = {"version": c["base"]}
+    card = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "criterion": "крит"}
+    # git proves the candidate already contains the base: a rebase changes nothing — the strategist's own objection
+    # (the usual rework path), never a rebase loop.
+    t = {**card, "candidate": c["child"]}
+    effect = _base_block(mod, cfg, state, tmp_path, t, STALE_WHY, run="g1")
+    assert "на доработку 1" in effect and t["strategy_release_scope"] == "change" and "strategy-rebase:r1:" + c["child"] not in state.data["returns"]
+    # Weaker words («убирает») with git proving the candidate lacks the base: a rebase.
+    t = {**card, "id": "r2", "candidate": c["side"]}
+    effect = _base_block(mod, cfg, state, tmp_path, t, "Кандидат убирает проверку статуса шкафа.", run="g2")
+    assert "пересобрать на основе 1" in effect and t["strategy_release_scope"] == "base" and t["status"] == "open"
+    # The same words on a candidate that contains the base: an ordinary rework.
+    t = {**card, "id": "r3", "candidate": c["child"]}
+    effect = _base_block(mod, cfg, state, tmp_path, t, "Кандидат убирает проверку статуса шкафа.", run="g3")
+    assert "на доработку 1" in effect and t["strategy_release_scope"] == "change"
+    # A train's combined version: a rebase of one card would strand its mates — the owner.
+    state.data["releases"] = {"r4:" + c["side"]: {"recombined": 1}}
+    t = {**card, "id": "r4", "candidate": c["side"]}
+    _base_block(mod, cfg, state, tmp_path, t, STALE_WHY, run="g4")
+    assert t["status"] == "hold" and "поезда" in t["blocker"]
+
+
+def test_rebased_card_ready_again_on_the_same_version_goes_to_the_owner(tmp_path):
+    mod, cfg, state = _strategy(tmp_path, extra='[decider]\nowner_names = ["Иван Петров"]')
+    cfg.enforce = True
+    state.data["base"] = {"version": "b1"}
+    card = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1", "criterion": "крит", "strategy_verdict": "accept"}
+    card["strategy_crit"] = mod.strategy_crit(cfg, card)
+    t = dict(card)
+    _base_block(mod, cfg, state, tmp_path, t, STALE_WHY)
+    assert t["status"] == "open"
+    back = {**t, "status": "ready"}  # the executor did not rebuild: same candidate
+    holds = _types(mod.assess({"tasks": [back], "entries": _probe_audits("r1", "v1")}, cfg, state), "strategy_hold")
+    assert holds and holds[0]["key"] == "strategy-block-hold:r1:v1", holds
+
+
+def test_extra_strategy_return_is_once_per_base_and_parks_a_verbatim_repeat(tmp_path):
+    mod, cfg, state = _strategy(tmp_path, extra='[decider]\nowner_names = ["Иван Петров"]')
+    cfg.enforce = True
+    state.data["base"] = {"version": "b1"}
+    card = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1", "criterion": "крит",
+            "news_title": "Добавили ручное подтверждение"}
+    crit = mod.strategy_crit(cfg, card)
+    state.data["news_reworks"] = {f"r1:{crit}": mod.NEWS_REWORK_LIMIT}  # the news budget is used up
+    t = dict(card)
+    effect = _news_block(mod, cfg, state, tmp_path, t, "news")
+    assert "дополнительный возврат 1" in effect and t["status"] == "open" and t["candidate"] == "v1"
+    assert f"strategy-extra:r1:v1:{mod.strategy_release_fp(cfg, card)}" in state.data["returns"]
+    # A rebuilt candidate on a NEW base, but the strategist repeats the objection word for word: the owner decides.
+    state.data["base"] = {"version": "b2"}
+    prev = {k: t[k] for k in ("strategy_release", "strategy_release_why", "strategy_release_candidate", "strategy_release_fp")}
+    t2 = {**card, **prev, "candidate": "v2"}
+    _news_block(mod, cfg, state, tmp_path, t2, "news", run="s2")
+    assert t2["status"] == "hold" and "то же возражение" in t2["blocker"] and t2["escalated_to_owner"] == "yes"
+    # A block without a named fix (no why) is never an extra return.
+    state.data["base"] = {"version": "b3"}
+    t3 = {**card, "candidate": "v3"}
+    run_dir = tmp_path / "s3"
+    run_dir.mkdir()
+    (run_dir / "last.md").write_text(json.dumps({"releases": [{"id": "r1", "candidate": "v3", "verdict": "block", "block_scope": "news"}]}),
+                                     encoding="utf-8")
+
+    class B:
+        def write(self, kind, key, fields, version=None):
+            return {"record": {"version": (version or 0) + 1}}
+    mod.strategist_effect(cfg, state, B(), "s3", {"dir": str(run_dir), "batch": {},
+                                                  "releases": {"r1": {"candidate": "v3", "fp": mod.strategy_release_fp(cfg, t3)}}},
+                          {"tasks": [t3]})
+    assert t3["status"] == "hold"
+
+
+def test_strategist_brief_offers_the_base_scope(tmp_path):
+    mod, cfg, state = _strategy(tmp_path)
+    t = {"id": "r1", "version": 1, "status": "ready", "title": "Готово", "candidate": "v1", "criterion": "крит"}
+    brief = mod.brief_strategist(cfg, mod.strategy_doc(cfg), [], [(t, "v1")])
+    assert '"block_scope": "news|change|base' in brief and '"base" — версия собрана на старой рабочей основе' in brief
+
+
+RESOURCE_BLOCKER = ("На корневом разделе eea-prod свободно 10 735 837 184 байт при минимуме 10 737 418 240. Диспетчеру обеспечить "
+                    "минимум 10 ГиБ после подготовки изолированной копии, затем повторить штатную репетицию 7/7 на точном кандидате.")
+
+
+_READINGS = [0]
+
+
+def _reading(mod, state, root_free, error="", minutes_ago=0):
+    _READINGS[0] += 1  # every reading gets its own time stamp (iso seconds), like capacity_tick every_minutes apart
+    at = mod.now() - mod.timedelta(minutes=minutes_ago + 30) + mod.timedelta(seconds=_READINGS[0])
+    state.data["capacity"] = {"at": mod.iso(at), "error": error,
+                              "items": {} if error else {"archive": {"free": 9.0, "min": 3.0, "unit": "GB"},
+                                                         "root": {"free": root_free, "min": 5.0, "unit": "GB"}},
+                              "low": []}
+
+
+def test_resource_shortage_hold_is_released_after_two_fresh_readings(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[capacity]\ncmd = "./cap.sh"')
+    cfg.enforce = True
+    ready = {"id": "h1", "version": 1, "status": "ready", "title": "Выпуск", "candidate": "v1", "criterion": "к",
+             "updated_at": _at(mod, -2)}
+    mod.assess({"tasks": [ready], "entries": []}, cfg, state)  # seen in ready first
+    hold = {**ready, "version": 2, "status": "hold", "blocker": RESOURCE_BLOCKER, "blocker_owner": "Диспетчер конвейера",
+            "hold_resolution": "external", "due": _at(mod, 24), "release_outcome": "stopped", "release_stop_reason": "host_guard",
+            "updated_at": _at(mod, -1)}
+    data = {"tasks": [hold], "entries": []}
+    assert mod.resource_hold_items(cfg, state, hold) == {}  # no reading yet: nothing to match against
+    _reading(mod, state, 10.5, minutes_ago=90)  # a reading from before the hold never counts
+    assert not _types(mod.assess(data, cfg, state), "resource_release")
+    assert state.data["resource_holds"]["h1"]["ok"] == 0
+    _reading(mod, state, 10.5)
+    assert mod.resource_hold_items(cfg, state, hold) == {"root": 10737418240.0}
+    a = mod.assess(data, cfg, state)
+    assert not _types(a, "resource_release") and state.data["resource_holds"]["h1"]["ok"] == 1
+    assert not _types(mod.assess(data, cfg, state), "resource_release")  # the same reading again counts once
+    _reading(mod, state, 9.99)  # above lean's minimum (5) but below the blocker's own 10 GiB: not recovered
+    assert not _types(mod.assess(data, cfg, state), "resource_release") and state.data["resource_holds"]["h1"]["ok"] == 0
+    _reading(mod, state, 10.5)
+    mod.assess(data, cfg, state)
+    _reading(mod, state, "x", error="код 2: ssh failed")  # an errored reading is unknown: the streak starts again
+    mod.assess(data, cfg, state)
+    assert state.data["resource_holds"].get("h1", {}).get("ok", 0) == 0
+    _reading(mod, state, 10.5)
+    mod.assess(data, cfg, state)
+    _reading(mod, state, 11.0)
+    a = mod.assess(data, cfg, state)
+    rel = _types(a, "resource_release")
+    assert rel and rel[0]["to"] == "ready" and rel[0]["items"] == ["root"], a.actions
+    assert not any(x["task_id"] == "h1" for x in a.asks), a.asks  # not a question to people any more
+
+    class B:
+        writes = []
+
+        def write(self, kind, key, fields, version=None):
+            self.writes.append((key, fields, version))
+            return {"record": {"version": (version or 0) + 1}}
+    board = B()
+    done = mod.apply(cfg, state, board, data, dataclasses.replace(a, actions=rel))
+    assert any(d.startswith("сделано · resource_release h1") for d in done), done
+    key, fields, version = board.writes[0]
+    assert key == "h1" and version == 2 and fields["status"] == "ready" and fields["blocker"] == ""
+    assert fields["release_outcome"] == "" and fields["release_stop_reason"] == "" and fields["hold_resolution"] == ""
+    assert fields["next"].startswith("Повторить: нехватка root прошла") and "candidate" not in fields
+    assert state.data["resource_released"]["h1:v1"] == 1
+
+
+def test_resource_release_is_bounded_and_owner_questions_stay_parked(tmp_path):
+    mod, cfg, state = _offline(tmp_path, extra_toml='[capacity]\ncmd = "./cap.sh"')
+    cfg.enforce = True
+    old = _at(mod, -1)
+    hold = {"id": "h1", "version": 3, "status": "hold", "title": "Т", "candidate": "v1", "criterion": "к", "updated_at": old,
+            "blocker": RESOURCE_BLOCKER, "blocker_owner": "Диспетчер конвейера", "due": _at(mod, 24)}
+    asks = [{**hold, "id": "q1", "blocker": "Антон должен подтвердить тестовый контур 1С: сервер и базу."},
+            {**hold, "id": "q2", "blocker": "Свободно 4 ГБ на корневом разделе при минимуме 5 ГБ — удалить старые копии или расширить диск?"},
+            {**hold, "id": "q3", "blocker": "На стенде tesla свободно 3 ГБ при минимуме 20 ГБ."}]  # tesla is not measured
+    state.data["resource_released"] = {"h1:v1": mod.RESOURCE_RELEASE_LIMIT}
+    data = {"tasks": [hold, *asks], "entries": []}
+    for free in (10.5, 11.0):
+        _reading(mod, state, free)
+        a = mod.assess(data, cfg, state)
+    assert not _types(a, "resource_release"), a.actions
+    assert any(v.startswith("h1: ресурс root восстановлен, но удержание из-за нехватки повторилось 2 раз") for v in a.violations), a.violations
+    assert {x["task_id"] for x in a.asks} >= {"h1", "q1", "q2", "q3"}
+    for q in asks:
+        assert mod.resource_hold_items(cfg, state, q) == {}, q["id"]
+    # Capacity off: no measured resource, nothing is released.
+    mod2, cfg2, state2 = _offline(tmp_path / "off")
+    assert mod2.resource_hold_items(cfg2, state2, hold) == {}
 
 
 def test_release_warning_scoped_to_where_the_run_left_the_card(tmp_path):
