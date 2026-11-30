@@ -10489,3 +10489,77 @@ def test_prebuilt_train_rebuilt_on_an_advanced_base_keeps_the_train_path(tmp_pat
     a = mod.assess({"tasks": [dict(t, candidate=v2, version=6) for t in cards], "entries": entries2}, cfg, state)
     acts = _probe_acts(a)
     assert len(acts) == 1 and acts[0][1] == "api" and sorted(acts[0][2]) == ["a", "b"], (a.actions, state.data["fast_reverify"])
+
+
+def test_train_combined_probe_through_apply_and_reap(tmp_path, monkeypatch):
+    mod, cfg, state, c, g, entries = _train_setup(tmp_path)
+    v = c["V"]
+    cards = _on_train(state, v)
+    data = {"tasks": cards, "entries": entries}
+    a = mod.assess(data, cfg, state)
+    spawned = []
+
+    def fake_spawn(cfg_, state_, role, task, brief, env_extra=None, **meta):
+        spawned.append((role, task["id"], brief, meta))
+        return "run"
+    monkeypatch.setattr(mod, "spawn", fake_spawn)
+    done = mod.apply(cfg, state, _Writes(), data, a)
+    assert [(r, t) for r, t, *_ in spawned] == [("probe-api", "a")], (spawned, done)
+    role, tid, brief, meta = spawned[0]
+    ids = {x: mod.probe_audit_id("api", x, v) for x in ("a", "b")}
+    assert meta["train_cards"] == ["a", "b"] and meta["audit_ids"] == ids and meta["candidate"] == v, meta
+    assert ids["a"] in brief and ids["b"] in brief and "Карточка b" in brief
+    # The run ends: reap() records the api kind for both cards from the audits the run wrote.
+    proc = subprocess.Popen(["true"]); proc.wait()
+    run_dir = tmp_path / "run"; run_dir.mkdir()
+    (run_dir / "stdout.log").write_text("готово\n", encoding="utf-8")
+    state.data["runs"]["probe-api-a-train"] = {"role": "probe-api", "task_id": "a", "pid": proc.pid, "account": "acc",
+                                               "started_at": _at(mod, 0), "status": "running", "dir": str(run_dir),
+                                               "candidate": v, **{k: meta[k] for k in ("train_cards", "audit_ids", "audit_id")}}
+    written = [dict(_pass(x, v, "api"), id=ids[x], updated_at=_at(mod, 0)) for x in ("a", "b")]
+    mod.reap(cfg, state, _Writes(), {"tasks": cards, "entries": [*entries, *written]})
+    r = state.data["runs"]["probe-api-a-train"]
+    assert r["status"] == "exited" and state.data["probes"][f"a:{v}"] == ["api"] and state.data["probes"][f"b:{v}"] == ["api"]
+    ev = [json.loads(x) for x in (state.path.parent / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert any(e["kind"] == "exit" and e.get("effect") == "аудиты поезда: a PASS; b PASS" for e in ev), ev[-3:]
+
+
+def test_train_brief_checks_each_cards_news_preview(tmp_path):
+    mod, cfg, state, c, g, entries = _train_setup(tmp_path)
+    cfg.news["enabled"] = True
+    cfg.news["mode"] = "in_release"
+    v = c["V"]
+    cards = _on_train(state, v)
+    brief = mod.brief_probe_train(cfg, cards, "api", v, {t["id"]: mod.probe_audit_id("api", t["id"], v) for t in cards},
+                                  {}, "lean-probe")
+    assert brief.count("Предпросмотр новости в интерфейсе") == 2 and "«Новость a»" in brief and "«Новость b»" in brief
+    assert "Новость соседней карточки поезда — не причина FAIL" in brief
+
+
+def test_prebuild_train_once_per_card_set_and_rolls_back_a_partial_write(tmp_path):
+    mod, cfg, state, c, g, entries = _prebuild_setup(tmp_path)
+    cards = [_tcard("a", c["A"], news_title=""), _tcard("b", c["B"], news_title="")]
+    data = {"tasks": cards, "entries": entries}
+    pb = next(x for x in mod.assess(data, cfg, state).actions if x["type"] == "prebuild_train")
+
+    class _FailB(_Writes):
+        def write(self, kind, key, fields, version=None, actor=None):
+            if key == "b" and fields.get("candidate") != c["B"]:
+                raise mod.LeanError("конфликт версии")
+            return super().write(kind, key, fields, version, actor)
+    board = _FailB()
+    out = mod.prebuild_train(cfg, state, board, {t["id"]: t for t in cards}, pb, state.data["base"])
+    assert out.startswith("поезд не собран: запись карточки b отказала"), out
+    writes_a = [f for _, k, f, _ in board.writes if k == "a"]
+    assert writes_a[0]["candidate"] != c["A"] and writes_a[-1]["candidate"] == c["A"], writes_a  # moved, then put back
+    assert "prebuilt_train" not in state.data and not [k for k in state.data.get("releases", {}) if k.startswith("a:")]
+    # The same card set is never assembled again (refused or assembled): the normal release takes it.
+    a = mod.assess(data, cfg, state)
+    assert not [x for x in a.actions if x["type"] == "prebuild_train"], a.actions
+    mod2, cfg2, state2, c2, g2, entries2 = _prebuild_setup(tmp_path / "ok")
+    cards2 = [_tcard("a", c2["A"], news_title=""), _tcard("b", c2["B"], news_title="")]
+    data2 = {"tasks": cards2, "entries": entries2}
+    pb2 = next(x for x in mod2.assess(data2, cfg2, state2).actions if x["type"] == "prebuild_train")
+    assert mod2.prebuild_train(cfg2, state2, _Writes(), {t["id"]: t for t in cards2}, pb2, state2.data["base"]).startswith("поезд собран")
+    a = mod2.assess(data2, cfg2, state2)  # the train bounced back to the same versions
+    assert "prebuilt_train" not in state2.data and not [x for x in a.actions if x["type"] == "prebuild_train"], a.actions

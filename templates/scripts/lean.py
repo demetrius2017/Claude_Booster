@@ -2304,7 +2304,7 @@ def prebuild_train(cfg: Config, state: State, board: Any, by_id: dict, act: dict
                 return refuse(f"проверка допуска на {v[:7]} отказала ({t['id']}, код {proc.returncode}): "
                               f"{clip((proc.stdout or proc.stderr or '').strip()[-200:], 200)}")
     releases = state.data.setdefault("releases", {})
-    moved = []
+    moved: list = []  # (card, old candidate, version after the write)
     for t, c in cards:
         fields = {"candidate": v, "lean_note": clip(f"Конвейер собрал поезд выпуска заранее: {v[:12]} — чистое слияние "
                                                     f"{', '.join(f'{i} ({cc[:7]})' for i, cc in ((x['id'], y) for x, y in cards))}; "
@@ -2312,18 +2312,32 @@ def prebuild_train(cfg: Config, state: State, board: Any, by_id: dict, act: dict
         if pre_cmd:
             fields["precheck_candidate"] = v
         try:
-            board.write("task", t["id"], fields, t.get("version"))
+            rec = board.write("task", t["id"], fields, t.get("version"))
         except LeanError as error:
+            # A card left on its own version while a mate moved to V would let the mate ship V — carrying this card's
+            # unprobed change. Every moved card goes back to its own version, and the set is refused.
             state.event("error", what="prebuild-train-write", task_id=t["id"], error=str(error))
-            continue
+            back_failed = []
+            for mt, mc, mv in moved:
+                try:
+                    board.write("task", mt["id"], {"candidate": mc, "precheck_candidate": str(mt.get("precheck_candidate") or ""),
+                                                   "lean_note": clip(f"Конвейер: поезд {v[:12]} не собран (запись {t['id']} отказала) — "
+                                                                     f"карточка возвращена на свою версию {mc[:12]}.", 320)}, mv)
+                except LeanError as error2:
+                    back_failed.append(mt["id"])
+                    state.event("error", what="prebuild-train-revert", task_id=mt["id"], error=str(error2))
+                releases.pop(f"{mt['id']}:{v}", None)
+            return refuse(f"запись карточки {t['id']} отказала ({clip(error, 80)})"
+                          + (f"; не вернулись на свою версию: {', '.join(back_failed)}" if back_failed else ""))
+        ver = (rec.get("record") or {}).get("version") if isinstance(rec, dict) else None
+        moved.append((t, c, ver if ver is not None else (t.get("version") or 0) + 1))
         releases[f"{t['id']}:{v}"] = {"recombined": 1, "prebuilt": iso(), "from": c}
-        moved.append(t["id"])
-    state.data["prebuilt_train"] = {"version": v, "cards": moved, "at": iso(), "base": str((base or {}).get("version") or ""),
+    state.data["prebuilt_train"] = {"version": v, "cards": ids, "at": iso(), "base": str((base or {}).get("version") or ""),
                                     "from": {t["id"]: c for t, c in cards}}
-    state.event("prebuild_train", candidate=v, cards=moved, ok=bool(moved), base=str((base or {}).get("version") or ""),
-                missed=[i for i in ids if i not in moved])
-    return f"поезд собран заранее: {v[:12]} для {', '.join(moved) or '—'}" + (
-        f" (не записаны: {', '.join(i for i in ids if i not in moved)})" if len(moved) < len(ids) else "")
+    # Assembled once per card set: a train that bounces back to the same versions goes the normal way next time.
+    state.data.setdefault("prebuild_refused", {})[act["key"]] = f"поезд из этих версий уже собирался заранее ({v[:12]})"
+    state.event("prebuild_train", candidate=v, cards=ids, ok=True, base=str((base or {}).get("version") or ""))
+    return f"поезд собран заранее: {v[:12]} для {', '.join(ids)}"
 
 
 def fast_reverify_fresh(cfg: Config, t: dict) -> list:
@@ -6510,6 +6524,19 @@ def brief_probe(cfg: Config, t: dict, kind: str, candidate: str, audit_id: str, 
 {resources_block(cfg)}"""
 
 
+def train_news_section(cfg: Config, t: dict, candidate: str) -> str:
+    """The combined train probe's news preview of one card: the API and the UI news checks of the probe briefs (the
+    UI part — where the feed, the article, its public announcement and illustration open — is not carried: a train
+    version changes what the gateway serves; 30.11 313026ee: the announcement answered 302 instead of 200 on V)."""
+    if not news_on(cfg):
+        return ""
+    api, ui = probe_news_section(cfg, t, "api", candidate), probe_news_section(cfg, t, "ui", candidate)
+    if api == ui:
+        return api
+    return (api + ui.replace("\n## Новость\n", "Предпросмотр новости в интерфейсе: ", 1)
+            + "Новость соседней карточки поезда — не причина FAIL этой карточки; сверяй новость с изменением этой карточки.\n")
+
+
 def brief_probe_train(cfg: Config, cards: list, kind: str, candidate: str, audit_ids: dict, recorded: dict,
                       actor: str) -> str:
     """Brief of the one combined quick verification of a release train version (fast_reverify_trains): every card's
@@ -6528,7 +6555,7 @@ def brief_probe_train(cfg: Config, cards: list, kind: str, candidate: str, audit
         parts.append(f"### Карточка {t['id']}\n{card_block(t, kind_field(cfg))}\n"
                      f"Записанные PASS на кандидате карточки (их ключевые сценарии и команды повтори на {candidate}):\n"
                      + ("\n".join(lines) or "- (записи не найдены — пройди сценарий критерия сам)") + "\n"
-                     + probe_news_section(cfg, t, kind, candidate)
+                     + train_news_section(cfg, t, candidate)
                      + f"\nЗапись аудита этой карточки: id \"{audit_ids[t['id']]}\", task_id \"{t['id']}\".\n")
     ids = ", ".join(t["id"] for t in cards)
     return f"""# Задание конвейера · общая быстрая проба {kind.upper()} поезда выпуска · версия {candidate} · карточки {ids}
@@ -8092,6 +8119,11 @@ def probe_train_effect(cfg: Config, state: State, board: Any, r: dict, data: dic
         aid = str((r.get("audit_ids") or {}).get(mid) or "")
         a = entries.get(aid)
         verdict = str((a or {}).get("verdict") or "")
+        since = parse_ts(((state.data.get("probe_crit") or {}).get(f"{mid}:{cand}") or {}).get("since"))
+        started = parse_ts(r.get("started_at"))
+        if since and started and started < since:
+            parts.append(f"{mid} критерий сменился после запуска — пробы заново")  # not attempted: fresh probes
+            continue
         if a is not None and verdict in {"PASS", "FAIL"} and a.get("task_id") == mid:
             state.data["probes"].setdefault(f"{mid}:{cand}", []).append(kind)
             parts.append(f"{mid} {verdict}")
