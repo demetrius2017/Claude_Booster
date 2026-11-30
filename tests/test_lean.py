@@ -9772,3 +9772,145 @@ def test_reaper_thread_of_a_run_outranks_labels_the_worker_overwrote(tmp_path, m
     assert {k: (v["reason"], v["run"]) for k, v in found.items()} == {150: ("b", "probe-ui-done-1")}, (found, counts)
     assert counts["kept_live"] == 1 and counts["kept_unknown"] == 1 and counts["kept_other"] == 1, counts
 
+
+
+# ───────────── probes judge the criterion as written: findings beyond it become cards, old-criterion FAILs re-probe ─────────────
+
+def _beyond(title, crit="критерий остатка", found="воспроизведено"):
+    return {"title": title, "criterion": crit, "found": found}
+
+
+def test_probe_brief_judges_only_the_written_criterion_and_names_the_beyond_field(tmp_path):
+    mod, cfg, _ = _offline(tmp_path)
+    card = {"id": "c1", "version": 1, "status": "ready", "title": "ТТ", "candidate": "v1",
+            "criterion": "НЕ ПРОВЕРЯТЬ здесь (карточки c1-rest): диапазоны TA1−TA25\nВРУ_147586 → 6 ТТ"}
+    for kind in ("ui", "api"):
+        brief = mod.brief_probe(cfg, card, kind, "v1", mod.probe_audit_id(kind, "c1", "v1"), "lean-probe")
+        assert "## Граница критерия" in brief and "Судишь только критерий карточки" in brief
+        assert "НЕ ПРОВЕРЯТЬ здесь" in brief and "не FAIL этой карточки" in brief
+        assert f'"{mod.BEYOND_FIELD}":[]' in brief and "регрессия" in brief
+        assert "твоя задача опровергнуть её" not in brief
+
+
+def test_finding_beyond_the_criterion_is_pass_plus_capped_deduped_remainder_cards(tmp_path):
+    mod, cfg, state = _offline(tmp_path)
+    cfg.enforce = True
+    card = {"id": "c1", "version": 2, "status": "ready", "title": "ТТ на узле", "candidate": "v1", "criterion": "ВРУ → 6 ТТ",
+            "news_skip": "внутреннее", "workstream": "Смета"}
+    audits = _probe_audits("c1", "v1")
+    audits[0][mod.BEYOND_FIELD] = [_beyond("Диапазон TA1−TA25 сохраняет 25 ТТ"),
+                                   _beyond("диапазон  TA1-TA25 сохраняет 25 тт."),  # same title, other dash/case/spacing
+                                   _beyond("Смешанный ВРУ 3ф+1ф"), _beyond("Метка PL1 — 5(10) А"), _beyond("Четвёртая")]
+    audits[1][mod.BEYOND_FIELD] = [_beyond("Смешанный ВРУ 3ф+1ф"), {"title": "без критерия"}, 7]
+    a = mod.assess({"tasks": [card], "entries": audits}, cfg, state)
+    beyond = _types(a, "beyond_card")
+    # PASS stays PASS (the card goes on to its release), the findings are cards: 3 per audit, deduped across audits.
+    assert _types(a, "release_ok") and not _types(a, "return") and not _types(a, "probe_blocked")
+    assert [x["fields"]["title"] for x in beyond] == ["Диапазон TA1−TA25 сохраняет 25 ТТ", "Смешанный ВРУ 3ф+1ф", "Метка PL1 — 5(10) А"]
+    board = _NewsBoard()
+    done = mod.apply(cfg, state, board, {"tasks": [card], "entries": audits}, a)
+    created = [w for w in board.writes if w[0] == "task"]
+    assert len(created) == 3 and all(w[3] == 0 for w in created), done
+    f = created[0][2]
+    assert (f["status"], f["priority"], f["sliced_from"], f["after"], f["beyond_from"]) == ("open", "P1", "c1", "c1", audits[0]["id"])
+    assert f["criterion"] == "критерий остатка" and f["workstream"] == "Смета"
+    assert len([w for w in board.writes if w[0] == "journal"]) == 3
+    # Idempotent: the next tick files nothing again; neither does a lost state when the board already has the cards.
+    a2 = mod.assess({"tasks": [card], "entries": audits}, cfg, state)
+    assert not _types(a2, "beyond_card")
+    mod3, cfg3, st3 = _offline(tmp_path / "lost")
+    kids = [{"id": w[1], "version": 1, **w[2]} for w in created]
+    a3 = mod3.assess({"tasks": [card, *kids], "entries": audits}, cfg3, st3)
+    assert not _types(a3, "beyond_card"), _types(a3, "beyond_card")
+    # A card filed from a finding does not file more (no chain): a violation line for the owner instead.
+    kid = dict(kids[0], status="ready", candidate="v9", news_skip="внутреннее")
+    kid_audits = _probe_audits(kid["id"], "v9")
+    kid_audits[0][mod.BEYOND_FIELD] = [_beyond("Ещё дальше")]
+    a4 = mod3.assess({"tasks": [card, kid], "entries": kid_audits}, cfg3, st3)
+    assert not _types(a4, "beyond_card") and any("дальше не нарезаю" in v for v in a4.violations)
+    # A beyond card is not the remainder of a silent narrowing (slice_reverts still restores the criterion).
+    st3.data["dispatched"]["c1"] = {"slice": {"crit": "старый", "fields": {"criterion": "ВРУ → 6 ТТ и всё прочее"}}}
+    a5 = mod3.assess({"tasks": [dict(card, status="in_progress"), *kids], "entries": []}, cfg3, st3)
+    assert _types(a5, "slice_revert")
+
+
+def _return_flow(mod, cfg, state, monkeypatch, card, minutes=0):
+    """FAIL on ``card`` (ready) -> the return applied -> in work: the state the lead narrows the criterion in."""
+    fails = [dict(a, updated_at=mod.iso()) for a in _probe_audits(card["id"], card["candidate"], "FAIL")]
+    fails[1]["verdict"] = "PASS"
+    a = mod.assess({"tasks": [card], "entries": fails}, cfg, state)
+    assert _types(a, "return"), a.actions
+    mod.apply(cfg, state, _Writes(), {"tasks": [card], "entries": fails}, a)
+    mod.assess({"tasks": [dict(card, status="in_progress", version=card["version"] + 1)], "entries": fails}, cfg, state)
+    _shift(monkeypatch, mod, minutes + 5)
+    return fails
+
+
+NARROWED = "НЕ ПРОВЕРЯТЬ здесь (карточки c1-rest): диапазон TA1−TA25, смешанный ВРУ\nВРУ_147586 → 6 ТТ; ВРУ_148124 → 6 ТТ + 2 ККИ"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_fail_on_an_older_criterion_reprobes_the_same_candidate_without_the_same_candidate_hold(tmp_path, monkeypatch, legacy):
+    mod, cfg, state = _offline(tmp_path)
+    cfg.enforce = True
+    card = {"id": "c1", "version": 2, "status": "ready", "title": "ТТ", "candidate": "v3", "criterion": "ВРУ → 6 ТТ, все случаи",
+            "news_skip": "внутреннее"}
+    state.data["probes"]["c1:v3"] = ["ui", "api"]
+    fails = _return_flow(mod, cfg, state, monkeypatch, card)
+    if legacy:  # returned before judged_crit existed: the dispatch record of the last return tells the criterion
+        state.data.pop("judged_crit", None)
+        assert state.data["dispatched"]["c1"]["returned"] == fails[0]["id"]
+    rest = {"id": "c1-rest", "version": 1, "status": "open", "title": "Остаток", "criterion": "TA1−TA25", "sliced_from": "c1"}
+    narrowed = dict(card, version=5, criterion=NARROWED, updated_at=mod.iso())
+    a = mod.assess({"tasks": [narrowed, rest], "entries": fails}, cfg, state)
+    assert not _types(a, "probe_blocked") and not _types(a, "return") and not _types(a, "slice_revert"), a.actions
+    assert sorted(x["probe"] for x in _types(a, "probe")) == ["api", "ui"], (a.actions, a.violations)
+    # Next tick (probes started and running): nothing repeats, still no hold.
+    for k in ("ui", "api"):
+        state.data["runs"][f"run-{k}"] = {"role": f"probe-{k}", "status": "running", "task_id": "c1", "candidate": "v3",
+                                          "started_at": mod.iso()}
+    a = mod.assess({"tasks": [narrowed, rest], "entries": fails}, cfg, state)
+    assert not _types(a, "probe") and not _types(a, "probe_blocked") and not _types(a, "return"), a.actions
+    # The re-probe FAILs on the narrowed criterion itself (same deterministic audit id): a return, not the owner.
+    _shift(monkeypatch, mod, 20)
+    for k in ("ui", "api"):
+        state.data["runs"][f"run-{k}"]["status"] = "exited"
+    state.data["probes"]["c1:v3"] = ["ui", "api"]  # reaped
+    fails2 = [dict(x, updated_at=mod.iso()) for x in fails]
+    a = mod.assess({"tasks": [narrowed, rest], "entries": fails2}, cfg, state)
+    assert _types(a, "return") and not _types(a, "probe_blocked"), a.actions
+    mod.apply(cfg, state, _Writes(), {"tasks": [narrowed, rest], "entries": fails2}, a)
+    assert mod.judged_fail(cfg, state, narrowed, fails2[0]) == ""  # now judged under the current criterion
+
+
+def test_genuine_fail_on_the_current_criterion_still_holds_the_same_candidate(tmp_path, monkeypatch):
+    mod, cfg, state = _offline(tmp_path)
+    cfg.enforce = True
+    card = {"id": "c1", "version": 2, "status": "ready", "title": "ТТ", "candidate": "v3", "criterion": "ВРУ → 6 ТТ",
+            "news_skip": "внутреннее"}
+    state.data["probes"]["c1:v3"] = ["ui", "api"]
+    fails = _return_flow(mod, cfg, state, monkeypatch, card)
+    again = dict(card, version=5, updated_at=mod.iso())  # criterion unchanged, same candidate
+    a = mod.assess({"tasks": [again], "entries": fails}, cfg, state)
+    blocked = _types(a, "probe_blocked")
+    assert len(blocked) == 1 and "той же версии" in blocked[0]["why"] and not _types(a, "probe"), a.actions
+
+
+def test_return_cap_on_an_older_criterion_does_not_hold_the_narrowed_card(tmp_path, monkeypatch):
+    mod, cfg, state = _offline(tmp_path)
+    cfg.enforce = True
+    card = {"id": "c1", "version": 2, "status": "ready", "title": "ТТ", "candidate": "v3", "criterion": "крит A",
+            "news_skip": "внутреннее"}
+    state.data["probes"]["c1:v3"] = ["ui", "api"]
+    state.data["dispatched"]["c1"] = {"returns": 2, "returns_total": 2, "returns_crit": mod.strategy_crit(cfg, card)}
+    fails = [dict(x, updated_at=mod.iso()) for x in _probe_audits("c1", "v3", "FAIL")]
+    a = mod.assess({"tasks": [card], "entries": fails}, cfg, state)
+    caps = _types(a, "probe_blocked")
+    assert caps and all(x["key"].startswith("return-cap:") for x in caps), a.actions
+    mod.apply(cfg, state, _Writes(), {"tasks": [card], "entries": fails}, a)
+    mod.assess({"tasks": [dict(card, status="hold", version=3)], "entries": fails}, cfg, state)
+    _shift(monkeypatch, mod, 5)
+    narrowed = dict(card, version=6, criterion="крит A без диапазонов", updated_at=mod.iso())
+    a = mod.assess({"tasks": [narrowed], "entries": fails}, cfg, state)
+    assert not _types(a, "probe_blocked") and not _types(a, "return"), a.actions
+    assert sorted(x["probe"] for x in _types(a, "probe")) == ["api", "ui"]

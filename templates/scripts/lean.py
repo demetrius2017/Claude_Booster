@@ -2402,6 +2402,153 @@ def card_returns(cfg: Config, state: State, t: dict) -> tuple:
     return (n if crit == cur else 0), total, cur
 
 
+def judged_rec(state: State, tid: str, aid: str) -> dict | None:
+    """{crit, at[, reprobed]} of FAIL audit ``aid`` that a return (or the return cap) of card ``tid`` already handled:
+    the criterion digest it judged and the audit's time (state judged_crit); for a return recorded before judged_crit,
+    the dispatch record of the card's last return (returned = aid, returns_crit, at). None = not handled."""
+    rec = (state.data.get("judged_crit") or {}).get(f"{tid}:{aid}")
+    if isinstance(rec, dict) and str(rec.get("crit") or "").strip():
+        return rec
+    d = state.data["dispatched"].get(tid)
+    if isinstance(d, dict) and aid and str(d.get("returned") or "") == aid and str(d.get("returns_crit") or "").strip():
+        return {"crit": str(d["returns_crit"]), "at": d.get("at")}
+    return None
+
+
+def judged_fail(cfg: Config, state: State, t: dict, a: dict) -> str:
+    """How a FAIL audit ``a`` already handled by a return / return cap of card ``t`` relates to the card's CURRENT
+    criterion: "" = nothing recorded, or the criterion is the one it judged (the ordinary rules apply: same-candidate
+    hold, return cap); "stale" = this very verdict judged an older criterion version (the lead narrowed or rewrote it
+    after the FAIL): it judges nothing now — no same-candidate hold, no return, no cap; the candidate is re-probed;
+    "fresh" = the probe rewrote the same (deterministic) audit id after that return, under the newer criterion: a new
+    verdict, judged like a first FAIL."""
+    rec = judged_rec(state, t["id"], str(a.get("id") or ""))
+    if rec is None or str(rec["crit"]) == strategy_crit(cfg, t):
+        return ""
+    at, judged_at = parse_ts(a.get("updated_at")), parse_ts(rec.get("at"))
+    return "fresh" if at and judged_at and at > judged_at else "stale"
+
+
+def judged_record(cfg: Config, state: State, t: dict, aid: str, audit_at: Any) -> None:
+    """Remember the criterion a handled FAIL ``aid`` judged (the card's criterion at the return or the cap)."""
+    if not aid:
+        return
+    store = state.data.get("judged_crit") if isinstance(state.data.get("judged_crit"), dict) else {}
+    state.data["judged_crit"] = store
+    store[f"{t['id']}:{aid}"] = {"crit": strategy_crit(cfg, t), "at": str(audit_at or "") or iso()}
+
+
+BEYOND_FIELD = "beyond_criterion"  # probe audit field: findings outside the card's criterion, proposed as new cards
+BEYOND_PER_AUDIT = 3                # cards lean files from one audit at most
+BEYOND_PER_CARD = 6                 # ... and from all audits of one card (each round brings a new audit id)
+
+
+def beyond_norm(title: Any) -> str:
+    """Dedupe key of a proposed card title: case, ё, dashes and minus signs, punctuation and spacing do not count."""
+    s = collapse(title).casefold().replace("ё", "е")
+    s = re.sub(r"[‐-―−\-]+", "-", s)
+    return re.sub(r"[^\w\-]+", " ", s).strip()
+
+
+def beyond_props(a: dict) -> list:
+    """[{title, criterion, found}] of a probe audit's beyond_criterion field (a list of dicts, or of strings
+    "title — criterion"), cleaned and clipped; malformed items are dropped, never guessed."""
+    raw = a.get(BEYOND_FIELD)
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raw = [x for x in raw.splitlines() if x.strip()]
+    out = []
+    for x in raw if isinstance(raw, list) else []:
+        if isinstance(x, str):
+            parts = re.split(r"\s+[—–-]\s+|:\s+", x.strip(), maxsplit=1)
+            x = {"title": parts[0], "criterion": parts[1] if len(parts) > 1 else ""}
+        if not isinstance(x, dict):
+            continue
+        title, crit = clip(collapse(x.get("title")), 140), clip(collapse(x.get("criterion")), 320)
+        if not title or not crit or not beyond_norm(title):
+            continue
+        out.append({"title": title, "criterion": crit, "found": clip(collapse(x.get("found") or x.get("result")), 300)})
+    return out
+
+
+def beyond_card_id(tid: str, norm: str) -> str:
+    return f"{tid[:96 - 13]}-beyond-{sha(norm)[:6]}"
+
+
+def beyond_card_fields(cfg: Config, t: dict, aid: str, p: dict) -> dict:
+    """Fields of the open P1 card lean files for a finding a probe of card ``t`` recorded outside its criterion: a
+    remainder of ``t`` (sliced_from, after = t: it waits for t's release), marked beyond_from = the audit."""
+    fields = {"title": p["title"], "status": "open", "priority": "P1", "criterion": p["criterion"],
+              "sliced_from": str(t["id"]), "after": str(t["id"]), "beyond_from": aid, "tags": ["вне критерия"],
+              "proposed_by": cfg.actor + "-probe", "proposed_at": iso(),
+              "lean_note": clip(f"Конвейер: проба {aid} нашла это вне критерия карточки {t['id']}"
+                                + (f": {p['found']}" if p.get("found") else "") + f". Карточка {t['id']} за это не возвращалась.", 320)}
+    for name in cfg.raw.get("board", {}).get("criterion_fields") or []:
+        if isinstance(name, str) and name and name not in fields:
+            fields[name] = p["criterion"]
+    if str(t.get("workstream") or "").strip():
+        fields["workstream"] = str(t["workstream"])
+    return fields
+
+
+def beyond_actions(cfg: Config, state: State, data: dict, audits: list, by_id: dict, seen: dict) -> tuple:
+    """(actions, violations): one beyond_card action per finding a probe recorded outside its card's criterion
+    (beyond_criterion) that no card covers yet — deduped per card by normalized title (state beyond, and the board's
+    cards sliced_from the card), at most BEYOND_PER_AUDIT per audit and BEYOND_PER_CARD per card. A card lean filed
+    from such a finding (beyond_from) never files more: its own findings are a violation line for the owner."""
+    store = state.data.get("beyond") if isinstance(state.data.get("beyond"), dict) else {}
+    state.data["beyond"] = store
+    for gone in [k for k in store if k not in by_id]:
+        store.pop(gone, None)
+    children: dict = {}
+    from_audit: dict = {}  # audit id -> cards already filed from it (board), for the per-audit cap after a lost state
+    for e in data.get("tasks", []):
+        if isinstance(e, dict) and str(e.get("sliced_from") or "").strip():
+            children.setdefault(str(e["sliced_from"]).strip(), set()).add(beyond_norm(e.get("title")))
+            if str(e.get("beyond_from") or "").strip():
+                from_audit.setdefault(str(e["beyond_from"]).strip(), set()).add(beyond_norm(e.get("title")))
+    actions, violations, planned = [], [], {}
+    for a in audits:
+        aid = str(a.get("id") or "")
+        t = by_id.get(a.get("task_id") or "")
+        if not t or not aid.startswith("probe-"):
+            continue
+        props = beyond_props(a)
+        if not props:
+            continue
+        first_seen, audit_at = parse_ts((seen.get(t["id"]) or {}).get("first_seen")), parse_ts(a.get("updated_at"))
+        if first_seen and audit_at and audit_at < first_seen:
+            continue  # pre-conveyor audit: history
+        if str(t.get("beyond_from") or "").strip():
+            violations.append(f"{t['id']}: проба {aid} записала находки вне критерия на карточке-остатке — дальше не нарезаю: "
+                              + clip("; ".join(p["title"] for p in props), 200))
+            continue
+        mine = store.setdefault(t["id"], {})
+        have = set(mine) | children.get(t["id"], set()) | planned.setdefault(t["id"], set())
+        made = len({n for n, r in mine.items() if isinstance(r, dict) and r.get("audit") == aid} | from_audit.get(aid, set()))
+        for p in props:
+            n = beyond_norm(p["title"])
+            if n in have:
+                continue
+            if made >= BEYOND_PER_AUDIT:
+                violations.append(f"{t['id']}: проба {aid} записала больше {BEYOND_PER_AUDIT} находок вне критерия — "
+                                  f"не заведено: {clip(p['title'], 80)}")
+                continue
+            if len(mine) + len(planned[t["id"]]) >= BEYOND_PER_CARD:
+                violations.append(f"{t['id']}: находка вне критерия «{clip(p['title'], 80)}» не заведена — предел "
+                                  f"{BEYOND_PER_CARD} карточек на карточку")
+                continue
+            have.add(n)
+            planned[t["id"]].add(n)
+            made += 1
+            actions.append({"type": "beyond_card", "task_id": t["id"], "audit_id": aid, "card": beyond_card_id(t["id"], n),
+                            "norm": n, "fields": beyond_card_fields(cfg, t, aid, p),
+                            "why": f"проба {aid} нашла вне критерия: «{clip(p['title'], 80)}» — новая карточка P1 после {t['id']}"})
+    return actions, violations
+
+
 def count_return(cfg: Config, state: State, t: dict, rec: dict) -> dict:
     """Store the card's new dispatch record `rec` with one more return under its current criterion."""
     n, total, cur = card_returns(cfg, state, t)
@@ -2430,7 +2577,9 @@ def slice_reverts(cfg: Config, state: State, data: dict, tasks: list) -> list:
     carries sliced_from = id: the narrowing dropped work silently — restore the criterion (action slice_revert). A
     remainder card closes the record (the slice stands); a card that left work drops it."""
     out = []
-    rest_of = {str(e.get("sliced_from") or "").strip() for e in data.get("tasks", [])}  # any status: a done rest counts
+    # any status: a done rest counts; a card lean filed from a probe's finding outside the criterion (beyond_from) is
+    # not a remainder of the narrowing
+    rest_of = {str(e.get("sliced_from") or "").strip() for e in data.get("tasks", []) if not str(e.get("beyond_from") or "").strip()}
     for t in tasks:
         d = state.data["dispatched"].get(t["id"])
         rec = d.get("slice") if isinstance(d, dict) else None
@@ -3942,6 +4091,9 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     state.data["probe_news"] = probe_news
     for ck in [k for k in probe_news if str(k).split(":", 1)[0] not in by_id]:
         probe_news.pop(ck, None)
+    if isinstance(state.data.get("judged_crit"), dict):
+        for ck in [k for k in state.data["judged_crit"] if str(k).split(":", 1)[0] not in by_id]:
+            state.data["judged_crit"].pop(ck, None)
     for t in ready:
         cand_t = str(t.get("candidate") or "").strip()
         if not cand_t:
@@ -3949,6 +4101,24 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         ck = f"{t['id']}:{cand_t}"
         live_keys.add(ck)
         digest = sha(json.dumps([t.get(f) for f in crit_fields], ensure_ascii=False, sort_keys=True, default=str))
+        # A FAIL a return already handled, judged under an older criterion version (the card went back to work, the
+        # criterion was narrowed or rewritten, the card is ready again on the SAME candidate — or it sits ready/held so):
+        # its verdict judges nothing now. Fresh probes under the new criterion, once per candidate and criterion
+        # version; no same-candidate hold and no return cap on the old verdict (judged_fail).
+        stale_f = [a for a in probes_by_task.get(t["id"], {}).get(cand_t, {}).values()
+                   if a.get("verdict") == "FAIL" and judged_fail(cfg, state, t, a) == "stale"]
+        mark = f"{cand_t}:{strategy_crit(cfg, t)}"
+        if stale_f and any((judged_rec(state, t["id"], str(a["id"])) or {}).get("reprobed") != mark for a in stale_f):
+            jc = state.data.get("judged_crit") if isinstance(state.data.get("judged_crit"), dict) else {}
+            state.data["judged_crit"] = jc
+            for a in stale_f:
+                jc[f"{t['id']}:{a['id']}"] = {**(judged_rec(state, t["id"], str(a["id"])) or {}), "reprobed": mark}
+            probe_crit[ck] = {"digest": digest, "since": iso(now_)}
+            fast_reverify_retire(state, t["id"], cand_t, "FAIL судил прежнюю версию критерия")
+            state.data["probes"].pop(ck, None)
+            for k in (f"probe-blocked:{ck}", f"same-candidate:{t['id']}:{cand_t}"):
+                state.data["returns"].pop(k, None)
+            state.event("criterion_reprobe", task_id=t["id"], candidate=cand_t, audits=[str(a["id"]) for a in stale_f])
         if news_on(cfg):
             fp = news_fp(cfg, t)
             old_fp, probe_news[ck] = probe_news.get(ck), fp
@@ -4107,6 +4277,10 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                      "due_unparsed": bool(str(t.get("due") or "").strip()) and parse_ts(t.get("due")) is None})
 
     actions.extend(slice_reverts(cfg, state, data, tasks))  # a slice without its remainder card does not count
+    # Findings a probe recorded outside its card's criterion: new open P1 cards after the card, not a FAIL of it.
+    beyond_acts, beyond_viol = beyond_actions(cfg, state, data, audits, by_id, seen)
+    actions.extend(beyond_acts)
+    violations.extend(beyond_viol)
     # FAIL audits on ready/released cards -> return to work.
     fails = []
     owner_wait: dict = {}  # ready card id -> "release" (all probes PASS) | "probes" (ran, not confirmed): waits for the owner
@@ -4119,7 +4293,10 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         if not t or t["status"] not in {"ready", "released"}:
             continue
         key = f"{t['id']}:{a['id']}"
-        if key in state.data["returns"]:
+        jf = judged_fail(cfg, state, t, a)
+        if jf == "stale":
+            continue  # handled under an older criterion version: it judges nothing now (no return, no cap)
+        if key in state.data["returns"] and jf != "fresh":
             continue
         if t["id"] in releasing:
             # A release run is switching production on this card: returning it now would put an executor on a card the
@@ -4154,20 +4331,20 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         returns_so_far, returns_total, crit_now = card_returns(cfg, state, t)  # per criterion version, capped in total
         cap_key = f"return-cap:{t['id']}:{a['id']}"
         capped = returns_so_far >= int(cfg.limits["max_returns"]) or returns_total >= returns_cap(cfg)
-        if not capped and cap_key in state.data["returns"]:
+        if not capped and cap_key in state.data["returns"] and jf != "fresh":
             # This FAIL already went to the owner past the budget: a later criterion version (fresh budget) does not
             # turn the old verdict into a return — only new probes on the new criterion can.
             continue
         if capped:
             if t["status"] == "ready":
                 owner_wait[t["id"]] = "probes"  # repeated FAIL past max_returns: the owner decides, not the line
-            if cap_key not in state.data["returns"]:
+            if cap_key not in state.data["returns"] or jf == "fresh":
                 why_cap = (f"{returns_so_far} возвратов по карточке на текущем критерии ({crit_now[:8]}), FAIL {a['id']} повторился"
                            if returns_so_far >= int(cfg.limits["max_returns"]) else
                            f"{returns_total} возвратов по карточке за все версии критерия (предел {returns_cap(cfg)}), "
                            f"FAIL {a['id']} повторился")
                 actions.append({"type": "probe_blocked", "task_id": t["id"], "key": cap_key, "candidate": t.get("candidate", ""),
-                                "why": why_cap})
+                                "why": why_cap, "audit_id": a["id"], "audit_at": a.get("updated_at") or ""})
             continue
         if parse_ts(a.get("updated_at")) and parse_ts(t.get("updated_at")) and parse_ts(a["updated_at"]) < parse_ts(t["updated_at"]) \
                 and t.get("candidate") and a.get("candidate") and t["candidate"] != a["candidate"]:
@@ -4332,7 +4509,11 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         pending = [k for k in req if k not in have]
         running = [r for r in running_probes if r.get("task_id") == t["id"] and r.get("candidate") == cand]
         attempted = state.data["probes"].get(f"{t['id']}:{cand}", [])
-        if any(have.get(k, {}).get("verdict") == "FAIL" for k in req) and f"{t['id']}:{have[next(k for k in req if have.get(k, {}).get('verdict') == 'FAIL')]['id']}" in state.data["returns"]:
+        # A FAIL already returned on this very candidate under the CURRENT criterion: ready again without a new version
+        # is the owner's call. One judged under an older criterion (judged_fail "stale") was re-probed above; a probe's
+        # new verdict under the new criterion ("fresh") is returned like a first FAIL.
+        if any(have.get(k, {}).get("verdict") == "FAIL" and f"{t['id']}:{have[k].get('id')}" in state.data["returns"]
+               and not judged_fail(cfg, state, t, have[k]) for k in req):
             key = f"same-candidate:{t['id']}:{cand}"
             owner_wait[t["id"]] = "probes"
             if key not in state.data["returns"]:
@@ -5801,19 +5982,34 @@ def brief_probe(cfg: Config, t: dict, kind: str, candidate: str, audit_id: str, 
         cmd += (f"\nДопуск выпуска: исполнитель прогнал проверку допуска проекта ({cfg.release['precheck_cmd']}); квитанция — "
                 f"outputs/lean/{t['id']}/precheck.txt (в evidence). Можешь прочитать её; precheck_candidate должен быть {candidate}.\n")
     return f"""# Задание конвейера · независимая проба {kind.upper()} · карточка {t['id']} · версия {candidate}
-Проект {cfg.name}, корень {cfg.root}. Ты независимый аудитор. Исполнитель заявил готовность; твоя задача опровергнуть её. Проверяй {what}. Не чини код и не меняй карточку.
+Проект {cfg.name}, корень {cfg.root}. Ты независимый аудитор. Исполнитель заявил, что критерий карточки выполнен; твоя задача — проверить именно этот критерий и опровергнуть заявление, если он не выполнен. Проверяй {what}. Не чини код и не меняй карточку.
 {cmd}
 ## Карточка
 {card_block(t, kind_field(cfg))}
 {probe_news_section(cfg, t, kind, candidate)}
+{probe_scope_section()}
 ## Что сделать
 1. Убедись, что проверяешь именно версию {candidate}. Если версия не та или недоступна, вердикт "НЕ ПРОВЕРЕНО" с точным условием.
-2. Пройди сценарий критерия и один контрпример (прежнее корректное поведение не сломано). Сохрани квитанцию (вывод, код выхода, скриншот) в outputs/lean/{t['id']}/probe-{kind}/.
+2. Пройди сценарии критерия, контрпримеры, которые он называет, и проверь, что прежнее корректное поведение не сломано. Сохрани квитанцию (вывод, код выхода, скриншот) в outputs/lean/{t['id']}/probe-{kind}/.
 3. Запиши ровно одну запись аудита: POST {cfg.url}/api/workspace с JSON
-   {{"kind":"audit","id":"{audit_id}","actor":"{actor}","fields":{{"title":"Проба {kind.upper()} · {clip(t.get('title',''),60)}","task_id":"{t['id']}","probe":"{kind}","candidate":"{candidate}","criterion":"<критерий, до 320>","verdict":"PASS|FAIL|НЕ ПРОВЕРЕНО","timing":"<когда, до 160>","result":"<факт, до 600>","body":"<шаги и ожидание, до 1200>","next":"<что исправить или подтвердить, до 320>","evidence":["outputs/lean/{t['id']}/probe-{kind}/..."]}}}}
-   FAIL только с воспроизведением: шаги, ожидание, факт. PASS только с квитанцией на точной версии.
+   {{"kind":"audit","id":"{audit_id}","actor":"{actor}","fields":{{"title":"Проба {kind.upper()} · {clip(t.get('title',''),60)}","task_id":"{t['id']}","probe":"{kind}","candidate":"{candidate}","criterion":"<критерий, до 320>","verdict":"PASS|FAIL|НЕ ПРОВЕРЕНО","timing":"<когда, до 160>","result":"<факт, до 600>","body":"<шаги и ожидание, до 1200>","next":"<что исправить или подтвердить, до 320>","evidence":["outputs/lean/{t['id']}/probe-{kind}/..."],"{BEYOND_FIELD}":[]}}}}
+   FAIL только с воспроизведением по критерию: шаги, ожидание, факт. PASS только с квитанцией на точной версии.
 4. В next {line_addressee_line()}.
 {resources_block(cfg)}"""
+
+
+def probe_scope_section() -> str:
+    """The ui/api probe brief's scope rule: the verdict judges the card's criterion as written; a scenario the probe
+    invents beyond it is a finding for a new card (beyond_criterion), never a FAIL of this card."""
+    return (f"## Граница критерия\nСудишь только критерий карточки в том виде, как он записан. Если первая строка критерия — "
+            "«НЕ ПРОВЕРЯТЬ здесь (карточки …): …», перечисленное в ней вне этой карточки: не проверяй и не учитывай. "
+            "FAIL — только если не выполнен сам критерий, не проходит контрпример, который критерий называет, или сломано "
+            "прежнее корректное поведение (регрессия). Сценарий, который ты придумал сверх критерия (другая подпись или "
+            "метка, иной формат диапазона, смешанный состав, соседний случай), и он не проходит, — не FAIL этой карточки: "
+            "вердикт ставь по критерию (PASS, если критерий выполнен), а находку запиши в поле "
+            f"{BEYOND_FIELD} записи аудита: [{{\"title\":\"<название новой карточки, до 140>\",\"criterion\":\"<одна строка "
+            "проверяемого критерия, до 320>\",\"found\":\"<что воспроизведено, до 300>\"}], не больше "
+            f"{BEYOND_PER_AUDIT}. Конвейер сам заведёт по ним карточки P1 после этой. Находок нет — пустой список.\n")
 
 
 def brief_news(cfg: Config, t: dict, actor: str) -> str:
@@ -9878,7 +10074,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
         if (kind in STATUS_ACTIONS or kind == "probe") and tid in touched:
             done.append("отложено до следующего такта · " + label)  # one status write per card per tick
             continue
-        enforce = cfg.enforced({"dispatch": "dispatch", "redispatch": "dispatch", "probe": "probe", "return": "return", "slice_revert": "return",
+        enforce = cfg.enforced({"dispatch": "dispatch", "redispatch": "dispatch", "probe": "probe", "return": "return", "slice_revert": "return", "beyond_card": "return",
                                 "gate": "gate", "park": "park", "unpark": "park", "normalize_status": "return", "news": "news", "kill": "dispatch", "cancel": "probe",
                                 "release_ok": "notes", "probe_blocked": "probe", "reopen": "park", "fix_candidate": "return", "release_exhausted": "release", "fix_precheck": "return", "fix_feed": "return", "plan": "plan",
                                 "release": "release", "adopt_release": "release", "decide": "decide",
@@ -9917,6 +10113,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                                                   clip(f"Устранить: {audit.get('next') or 'см. аудит'}", 320),
                                           **stale_release_fields(t)}, t["version"])
                 rec_ret = count_return(cfg, state, t, {"retries": 0, "at": iso(), "needs_retry": True, "returned": act["audit_id"]})
+                judged_record(cfg, state, t, act["audit_id"], audit.get("updated_at"))  # the criterion this FAIL judged
                 if sliceable:
                     rec_ret["slice"] = {"crit": strategy_crit(cfg, t), "at": iso(),
                                         "fields": {f: t.get(f) for f in cfg.raw["board"]["criterion_fields"]}}
@@ -9980,6 +10177,24 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 board.write("task", tid, {"status": "hold", "blocker": clip(act.get("blocker") or ("Конвейер: " + act["why"] + ". Нужно решение: уточнить команду пробы, версию или снять карточку."), 500),
                                           "blocker_owner": "владелец", "due": iso(now() + timedelta(days=1)), "hold_resolution": "mixed"}, t["version"])
                 state.data["returns"][act["key"]] = iso()
+                if act.get("audit_id"):  # the return cap on a FAIL: remember the criterion it judged
+                    judged_record(cfg, state, t, act["audit_id"], act.get("audit_at"))
+            elif kind == "beyond_card" and t:
+                rec_b = {"card": act["card"], "audit": act["audit_id"], "at": iso()}
+                if board.task(act["card"]) is not None:  # create-only: an existing card (already in work) is never reset
+                    rec_b["existing"] = True
+                else:
+                    board.write("task", act["card"], act["fields"], 0)
+                store_b = state.data.get("beyond") if isinstance(state.data.get("beyond"), dict) else {}
+                state.data["beyond"] = store_b
+                store_b.setdefault(tid, {})[act["norm"]] = rec_b
+                state.event("beyond_card", task_id=tid, card=act["card"], audit=act["audit_id"], existing=bool(rec_b.get("existing")))
+                if not rec_b.get("existing"):
+                    board.write("journal", f"lean-beyond-{act['card']}"[:96], {
+                        "title": f"Вне критерия · {clip(t.get('title', ''), 60)}", "task_id": tid, "timing": iso()[:16],
+                        "result": clip(f"Проба {act['audit_id']} нашла сценарий вне критерия карточки {tid}. Это не FAIL карточки: "
+                                       f"заведена карточка {act['card']} (P1, после {tid}) «{act['fields']['title']}».", 600),
+                        "next": clip(f"Критерий новой карточки: {act['fields']['criterion']}", 320)})
             elif kind == "release_exhausted" and t:
                 board.write("task", tid, {"status": "hold", "blocker_owner": "владелец", "hold_resolution": "mixed",
                                           "due": iso(now() + timedelta(days=1)),
