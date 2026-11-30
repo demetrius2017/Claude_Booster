@@ -2235,8 +2235,9 @@ PREBUILD_PRECHECK_TIMEOUT = 300
 
 def prebuild_check(cfg: Config, cands: list, base: str) -> str:
     """"" when lean may pre-assemble a train from the card versions ``cands`` over production ``base``: each is a git
-    commit that contains production and is not production itself, at least two distinct, none contains another (a
-    linear history ships its newest version as is). Otherwise why not."""
+    commit other than production, at least two distinct, none contains another (a linear history ships its newest
+    version as is). A version that lacks production is fine: production then becomes a parent of the train (a release
+    moved it after the cards were checked). Otherwise why not."""
     x, why = _git_commit(cfg.root, "рабочая версия", base)
     if why:
         return why
@@ -2245,11 +2246,8 @@ def prebuild_check(cfg: Config, cands: list, base: str) -> str:
         s_, why = _git_commit(cfg.root, "кандидат карточки", c)
         if why:
             return why
-        if s_ == x:
-            return f"кандидат {s_[:7]} совпадает с рабочей версией"
-        code, _ = _git_out(cfg.root, "merge-base", "--is-ancestor", x, s_)
-        if code != 0:
-            return f"кандидат {s_[:7]} не содержит рабочую версию {x[:7]}" if code == 1 else "git merge-base не ответил"
+        if s_ == x or _git_out(cfg.root, "merge-base", "--is-ancestor", s_, x)[0] == 0:
+            return f"кандидат {s_[:7]} уже в рабочей версии"
         shas.append(s_)
     uniq = list(dict.fromkeys(shas))
     if len(uniq) < 2:
@@ -2283,13 +2281,23 @@ def prebuild_train(cfg: Config, state: State, board: Any, by_id: dict, act: dict
             return refuse(why)
         shas.append(s_)
     shas = list(dict.fromkeys(shas))
-    tree, why = _git_clean_merge_tree(cfg.root, shas)
+    base_v = str((base or {}).get("version") or "")
+    x, why = _git_commit(cfg.root, "рабочая версия", base_v)
     if why:
         return refuse(why)
-    code, v = _git_out(cfg.root, "commit-tree", tree, *[a for s_ in shas for a in ("-p", s_)],
-                       "-m", clip(f"Поезд выпуска: {', '.join(ids)} (собран конвейером)", 200))
+    parents = shas + ([x] if any(_git_out(cfg.root, "merge-base", "--is-ancestor", x, s_)[0] != 0 for s_ in shas) else [])
+    tree, why = _git_clean_merge_tree(cfg.root, parents)
+    if why:
+        return refuse(why)
+    code, v = _git_out(cfg.root, "commit-tree", tree, *[a for s_ in parents for a in ("-p", s_)],
+                       "-m", clip(f"Поезд выпуска: {', '.join(ids)} (собран конвейером"
+                                  + (f", с рабочей версией {x[:12]})" if x in parents else ")"), 200))
     if code != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", v):
         return refuse(f"git commit-tree не ответил: {clip(v, 80)}")
+    # Built only when the train path will accept it (files disjoint between cards and against production).
+    chk = fast_reverify_train_check(cfg.root, [c for _, c in cards], v, base_v, tuple(cfg.probes.get("fast_reverify_shared") or ()))
+    if not chk["ok"]:
+        return refuse(chk["why"])
     _git_out(cfg.root, "update-ref", f"refs/lean/trains/{v[:12]}", v)
     pre_cmd = str(cfg.release.get("precheck_cmd") or "").strip()
     if pre_cmd:

@@ -10456,8 +10456,33 @@ def test_prebuild_train_skips_linear_history_and_stale_base(tmp_path):
     g("checkout", "-q", "main")
     (cfg.root / "prod.py").write_text("новый выпуск\n", encoding="utf-8")
     g("commit", "-q", "-am", "X2")
-    assert "не содержит рабочую версию" in mod.prebuild_check(cfg, [c["A"], c["B"]], g("rev-parse", "HEAD"))
+    x2 = g("rev-parse", "HEAD")
     assert mod.prebuild_check(cfg, [c["A"], c["B"]], c["X"]) == ""
+    assert "уже в рабочей версии" in mod.prebuild_check(cfg, [c["A"], c["X"]], x2)
+    # Production moved after the cards were checked: production becomes a parent of the train, and the train path
+    # accepts it (production changed prod.py only) — one combined probe, no rebuild by a release run.
+    assert mod.prebuild_check(cfg, [c["A"], c["B"]], x2) == ""
+    state.data["base"] = {"version": x2, "source": "доска"}
+    cards = [_tcard("a", c["A"], news_title=""), _tcard("b", c["B"], news_title="")]
+    a = mod.assess({"tasks": cards, "entries": entries}, cfg, state)
+    pb = next(x for x in a.actions if x["type"] == "prebuild_train")
+    out = mod.prebuild_train(cfg, state, _Writes(), {t["id"]: t for t in cards}, pb, state.data["base"])
+    v = state.data["prebuilt_train"]["version"]
+    assert out.startswith("поезд собран") and x2 in _git(cfg.root, "rev-list", "--parents", "-n", "1", v).split(), out
+    a = mod.assess({"tasks": [dict(t, candidate=v, version=4) for t in cards], "entries": entries}, cfg, state)
+    acts = _probe_acts(a)
+    assert len(acts) == 1 and sorted(acts[0][2]) == ["a", "b"], (a.actions, state.data["fast_reverify"])
+    # A production change in a card's file: not built (the train path would refuse it).
+    mod2, cfg2, state2, c2, g2, e2 = _prebuild_setup(tmp_path / "overlap")
+    g2("checkout", "-q", "main")
+    (cfg2.root / "a.py").write_text("строка 1\nстрока 2\nстрока 3\nпроизводство\n", encoding="utf-8")
+    g2("commit", "-q", "-am", "X2")
+    state2.data["base"] = {"version": g2("rev-parse", "HEAD"), "source": "доска"}
+    cards2 = [_tcard("a", c2["A"], news_title=""), _tcard("b", c2["B"], news_title="")]
+    a = mod2.assess({"tasks": cards2, "entries": e2}, cfg2, state2)
+    pb = next(x for x in a.actions if x["type"] == "prebuild_train")
+    out = mod2.prebuild_train(cfg2, state2, _Writes(), {t["id"]: t for t in cards2}, pb, state2.data["base"])
+    assert out.startswith("поезд не собран: карточки поезда меняют одни файлы") and "prebuilt_train" not in state2.data, out
 
 
 def test_prebuilt_train_rebuilt_on_an_advanced_base_keeps_the_train_path(tmp_path):
