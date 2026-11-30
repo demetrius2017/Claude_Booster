@@ -2097,6 +2097,235 @@ def fast_reverify_check(root: Path, old: str, new: str, base: str, shared: tuple
     return out
 
 
+# ── release train fast re-verification ([probes] fast_reverify, a train's combined version) ──
+# A release train merges the candidates of its cards into one version V and returns them to ready on V. V judged card
+# by card would get every required probe again (ui + api per card, 30-40 min each) and a train would save nothing.
+# The train path (fast_reverify_trains) instead lets the PASS of each card's own candidate stand on V when lean proves
+# with git: (a) every parent of V is the last all-PASS candidate of a card returned on V (criterion, news and the PASS
+# audits unchanged, the per-card conditions of the base-advance path), or production itself; (b) every such candidate
+# already contains the production base, or production is a parent of V; (c) V's tree is the conflict-free merge of its
+# parents (no edit and no resolved conflict hidden in it); (d) the files the different parents changed are disjoint
+# except probes.fast_reverify_shared (the news feed), and none of them overlaps what production changed since a parent
+# that lacks it. Then ONE combined probe-api run on V re-runs each card's recorded key scenarios and evidence commands
+# plus its news preview, and writes the api audit of every card on V (TRAIN_FRESH); the other required kinds carry.
+# Anything else is today's full probe set per card, the reason in events (fast_reverify_train) and in lean-status.
+TRAIN_FRESH = "api"
+
+
+def _git_commit(root: Path, label: str, v: str) -> tuple[str, str]:
+    """(full sha, "") of a version's commit part in ``root``, or ("", why) when it is no git commit git knows."""
+    c = norm_candidate(str(v or "")).split("/")[0].lower()
+    if not COMMIT_RE.fullmatch(c):
+        return "", f"{label} {clip(v, 40) or '(нет)'} — не git-коммит"
+    code, sha_ = _git_out(root, "rev-parse", "--verify", "--quiet", f"{c}^{{commit}}")
+    if code != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", sha_):
+        return "", f"git не знает {label} {c}"
+    return sha_, ""
+
+
+def _git_clean_merge_tree(root: Path, parents: list) -> tuple[str, str]:
+    """(tree, "") of the conflict-free merge of ``parents`` (two or more commits, folded left to right through
+    throw-away merge commits for an octopus), or ("", why) on a conflict or a git failure."""
+    acc = parents[0]
+    tree = ""
+    for i, p in enumerate(parents[1:], start=1):
+        code, merged = _git_out(root, "merge-tree", "--write-tree", "--no-messages", acc, p)
+        if code == 1:
+            return "", "слияние кандидатов поезда даёт конфликты"
+        if code != 0 or not merged:
+            return "", f"git merge-tree не ответил: {clip(merged, 80)}"
+        tree = merged.splitlines()[0].strip()
+        if i < len(parents) - 1:
+            code, acc = _git_out(root, "-c", "user.name=lean", "-c", "user.email=lean@localhost", "commit-tree", tree,
+                                 "-p", acc, "-p", p, "-m", "lean: проверка слияния поезда")
+            if code != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", acc):
+                return "", f"git commit-tree не ответил: {clip(acc, 80)}"
+    return tree, ""
+
+
+def fast_reverify_train_check(root: Path, olds: list, new: str, base: str, shared: tuple = ()) -> dict:
+    """{"ok", "why", "files": {old sha: [files]}, "counts", "common", "base_in_parents"}: may the PASS of the train
+    cards' own candidates ``olds`` stand on the train version ``new`` over production ``base``? Conditions (a)-(d) of
+    the section comment on the git side (that every parent is one of ``olds`` or production; the card side is the
+    caller's). Every git failure or unknown commit is a refusal (the full probe set), never a pass."""
+    out = {"ok": False, "why": "", "files": {}, "counts": {}, "common": [], "base_in_parents": False}
+    n, why = _git_commit(root, "версия поезда", new)
+    x, why_x = _git_commit(root, "рабочая версия", base) if not why else ("", "")
+    why = why or why_x
+    olds_sha: list = []
+    for v in olds:
+        if why:
+            break
+        s_, why = _git_commit(root, "кандидат карточки", v)
+        olds_sha.append(s_)
+    if why:
+        out["why"] = why
+        return out
+    olds_set = set(olds_sha)
+    if n in olds_set or n == x:
+        out["why"] = "версия поезда совпадает с кандидатом карточки или с рабочей версией"
+        return out
+    code, line = _git_out(root, "rev-list", "--parents", "-n", "1", n)
+    parents = line.split()[1:] if code == 0 else []
+    card_parents = [q for q in parents if q != x]
+    out["base_in_parents"] = x in parents
+    if len(parents) < 2 or len(set(parents)) != len(parents) or set(card_parents) != olds_set:
+        out["why"] = ("версия поезда — не слияние PASS-кандидатов своих карточек (родители: "
+                      + (", ".join(q[:7] for q in parents) or "?") + "; кандидаты: "
+                      + ", ".join(q[:7] for q in sorted(olds_set)) + ")")
+        return out
+    lacking = []
+    for q in card_parents:
+        code, _ = _git_out(root, "merge-base", "--is-ancestor", x, q)
+        if code not in (0, 1):
+            out["why"] = "git merge-base --is-ancestor не ответил"
+            return out
+        if code == 1:
+            lacking.append(q)
+    if lacking and not out["base_in_parents"]:
+        out["why"] = ("рабочая версия ушла вперёд: кандидаты " + ", ".join(q[:7] for q in lacking)
+                      + f" не содержат рабочую версию {x[:7]}, и поезд её не вливает")
+        return out
+    tree, why = _git_clean_merge_tree(root, parents)
+    if why:
+        out["why"] = why
+        return out
+    code, own = _git_out(root, "rev-parse", f"{n}^{{tree}}")
+    if code != 0 or own != tree:
+        out["why"] = "дерево версии поезда отличается от чистого слияния (в слиянии есть правки или решённые конфликты)"
+        return out
+    files: dict = {}
+    base_files: dict = {}
+    for q in card_parents:
+        if q in lacking:
+            code, mb = _git_out(root, "merge-base", "--all", q, x)
+            bases = mb.split() if code == 0 else []
+            if len(bases) != 1:
+                out["why"] = f"у кандидата {q[:7]} и рабочей версии не одна общая основа ({len(bases)})"
+                return out
+            o = bases[0]
+        else:
+            o = x
+        for tip, slot in ((q, files), (x, base_files)) if q in lacking else ((q, files),):
+            code, names = _git_out(root, "diff", "--name-only", "--no-renames", o, tip)
+            if code != 0:
+                out["why"] = f"git diff не ответил: {clip(names, 80)}"
+                return out
+            slot[q] = sorted({f for f in names.splitlines() if f.strip()})
+    skip = set(shared)
+    common: set = set()
+    qs = sorted(files)
+    for i, a in enumerate(qs):
+        for b in qs[i + 1:]:
+            common |= (set(files[a]) & set(files[b])) - skip
+        if a in base_files:
+            common |= (set(files[a]) & set(base_files[a])) - skip
+    out.update(files={q: files[q][:FAST_REVERIFY_FILES_KEPT] for q in qs}, counts={q: len(files[q]) for q in qs},
+               common=sorted(common)[:FAST_REVERIFY_FILES_KEPT])
+    if common:
+        out["why"] = f"карточки поезда меняют одни файлы ({len(common)}): {clip(', '.join(sorted(common)[:FAST_REVERIFY_SHOW]), 160)}"
+        return out
+    out.update(ok=True, why="чистое слияние PASS-кандидатов поезда" + (" и рабочей версии" if out["base_in_parents"] else
+                                                                       " на рабочей версии") + ", файлы карточек не пересекаются")
+    return out
+
+
+PREBUILD_PRECHECK_TIMEOUT = 300
+
+
+def prebuild_check(cfg: Config, cands: list, base: str) -> str:
+    """"" when lean may pre-assemble a train from the card versions ``cands`` over production ``base``: each is a git
+    commit that contains production and is not production itself, at least two distinct, none contains another (a
+    linear history ships its newest version as is). Otherwise why not."""
+    x, why = _git_commit(cfg.root, "рабочая версия", base)
+    if why:
+        return why
+    shas = []
+    for c in cands:
+        s_, why = _git_commit(cfg.root, "кандидат карточки", c)
+        if why:
+            return why
+        if s_ == x:
+            return f"кандидат {s_[:7]} совпадает с рабочей версией"
+        code, _ = _git_out(cfg.root, "merge-base", "--is-ancestor", x, s_)
+        if code != 0:
+            return f"кандидат {s_[:7]} не содержит рабочую версию {x[:7]}" if code == 1 else "git merge-base не ответил"
+        shas.append(s_)
+    uniq = list(dict.fromkeys(shas))
+    if len(uniq) < 2:
+        return "меньше двух разных версий"
+    for a in uniq:
+        for b in uniq:
+            if a != b and _git_out(cfg.root, "merge-base", "--is-ancestor", a, b)[0] == 0:
+                return f"версия {a[:7]} входит в {b[:7]}: поезд выпускает новейшую как есть"
+    return ""
+
+
+def prebuild_train(cfg: Config, state: State, board: Any, by_id: dict, act: dict, base: dict | None) -> str:
+    """The prebuild_train action: merge the cards' versions into one commit V with git plumbing (merge-tree +
+    commit-tree, no worktree; ref refs/lean/trains/<V> keeps it), run the project's admission check on V per card
+    (release.precheck_cmd), then write candidate V (and precheck_candidate V) to every card and mark V as the cards'
+    train version (releases[<id>:V] recombined, prebuilt: not counted against RELEASE_RECOMBINE_LIMIT). Any refusal
+    leaves the cards untouched and is remembered for the card set (prebuild_refused)."""
+    cards = [(by_id[c["task_id"]], c["candidate"]) for c in act.get("cards") or [] if c.get("task_id") in by_id]
+    ids = [t["id"] for t, _ in cards]
+
+    def refuse(why: str) -> str:
+        state.data.setdefault("prebuild_refused", {})[act["key"]] = why
+        state.event("prebuild_train", cards=ids, ok=False, why=why)
+        return f"поезд не собран: {why}"
+    if len(cards) < 2 or any(t.get("status") != "ready" or str(t.get("candidate") or "").strip() != c for t, c in cards):
+        return "поезд не собран: карточки ушли с проверенных версий"
+    shas = []
+    for _, c in cards:
+        s_, why = _git_commit(cfg.root, "кандидат карточки", c)
+        if why:
+            return refuse(why)
+        shas.append(s_)
+    shas = list(dict.fromkeys(shas))
+    tree, why = _git_clean_merge_tree(cfg.root, shas)
+    if why:
+        return refuse(why)
+    code, v = _git_out(cfg.root, "commit-tree", tree, *[a for s_ in shas for a in ("-p", s_)],
+                       "-m", clip(f"Поезд выпуска: {', '.join(ids)} (собран конвейером)", 200))
+    if code != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", v):
+        return refuse(f"git commit-tree не ответил: {clip(v, 80)}")
+    _git_out(cfg.root, "update-ref", f"refs/lean/trains/{v[:12]}", v)
+    pre_cmd = str(cfg.release.get("precheck_cmd") or "").strip()
+    if pre_cmd:
+        env = {**os.environ, "LEAN_BOARD_URL": cfg.url}
+        for t, _ in cards:
+            try:
+                proc = subprocess.run(precheck_env(cfg, t["id"], v, base), shell=True, cwd=str(cfg.root), env=env,
+                                      capture_output=True, text=True, timeout=PREBUILD_PRECHECK_TIMEOUT)
+            except (OSError, subprocess.SubprocessError) as error:
+                return refuse(f"проверка допуска на {v[:7]} не запустилась ({t['id']}): {clip(error, 120)}")
+            if proc.returncode != 0:
+                return refuse(f"проверка допуска на {v[:7]} отказала ({t['id']}, код {proc.returncode}): "
+                              f"{clip((proc.stdout or proc.stderr or '').strip()[-200:], 200)}")
+    releases = state.data.setdefault("releases", {})
+    moved = []
+    for t, c in cards:
+        fields = {"candidate": v, "lean_note": clip(f"Конвейер собрал поезд выпуска заранее: {v[:12]} — чистое слияние "
+                                                    f"{', '.join(f'{i} ({cc[:7]})' for i, cc in ((x['id'], y) for x, y in cards))}; "
+                                                    "общая быстрая проба, затем выпуск одним прогоном.", 320)}
+        if pre_cmd:
+            fields["precheck_candidate"] = v
+        try:
+            board.write("task", t["id"], fields, t.get("version"))
+        except LeanError as error:
+            state.event("error", what="prebuild-train-write", task_id=t["id"], error=str(error))
+            continue
+        releases[f"{t['id']}:{v}"] = {"recombined": 1, "prebuilt": iso(), "from": c}
+        moved.append(t["id"])
+    state.data["prebuilt_train"] = {"version": v, "cards": moved, "at": iso(), "base": str((base or {}).get("version") or ""),
+                                    "from": {t["id"]: c for t, c in cards}}
+    state.event("prebuild_train", candidate=v, cards=moved, ok=bool(moved), base=str((base or {}).get("version") or ""),
+                missed=[i for i in ids if i not in moved])
+    return f"поезд собран заранее: {v[:12]} для {', '.join(moved) or '—'}" + (
+        f" (не записаны: {', '.join(i for i in ids if i not in moved)})" if len(moved) < len(ids) else "")
+
+
 def fast_reverify_fresh(cfg: Config, t: dict) -> list:
     """The probes a clean base advance still runs fresh: required ∩ probes.fast_reverify ([] = no fast path)."""
     if result_kind(cfg, t):
@@ -2136,6 +2365,87 @@ def _live_pass(index: dict, brief: dict, kind: str) -> bool:
         and str(live.get("id") or "") == str(brief.get("id") or "") and live.get("updated_at") == brief.get("updated_at")
 
 
+def _carry_refusal(cfg: Config, t: dict, seen: dict, index: dict, kinds: list) -> str:
+    """Why the remembered all-PASS candidate ``seen`` (pass_seen) of card ``t`` cannot lend its PASS of ``kinds``
+    to a new version ("" = it can): the criterion or the news changed since, or a PASS is no longer the newest audit
+    of its kind on its own candidate (``index`` = every real verdict of the card by candidate)."""
+    audits = seen.get("audits") if isinstance(seen.get("audits"), dict) else {}
+    lost = [k for k in kinds if not _live_pass(index, audits.get(k) or {}, k)]
+    if seen.get("crit") != strategy_crit(cfg, t):
+        return "критерий изменился после PASS прежнего кандидата"
+    if seen.get("news") is None or seen.get("news") != fast_reverify_news(cfg, t):
+        return "новость изменилась после PASS прежнего кандидата (или не записана)"
+    if lost:
+        return "на прежнем кандидате нет действующего PASS " + ", ".join(lost)
+    return ""
+
+
+def fast_reverify_trains(cfg: Config, state: State, ready: list, base: str, index_all: dict) -> None:
+    """assess() part before fast_reverify_refresh: decide once per train version V (ready cards a release train
+    returned on V, releases[<id>:V]["recombined"]) whether the train path applies; writes state["fast_reverify"][<id>]
+    for every card of the train (ok with the carried kinds, or the refusal) and the event fast_reverify_train. A card
+    record already decided for V by the train path is kept; a refusal the base-advance path wrote before the release
+    run's effect marked V as a train version is replaced (the train was not known yet)."""
+    releases = state.data.get("releases") if isinstance(state.data.get("releases"), dict) else {}
+    groups: dict = {}
+    for t in ready:
+        cand = str(t.get("candidate") or "").strip()
+        rel = releases.get(f"{t['id']}:{cand}") if cand else None
+        if isinstance(rel, dict) and rel.get("recombined"):
+            groups.setdefault(cand, []).append(t)
+    if not groups or TRAIN_FRESH not in (cfg.probes.get("fast_reverify") or []):
+        return
+    store = state.data.setdefault("fast_reverify", {})
+    seen_all = state.data.get("pass_seen") if isinstance(state.data.get("pass_seen"), dict) else {}
+    shared = tuple(cfg.probes.get("fast_reverify_shared") or ())
+    for v, cards in groups.items():
+        if any(isinstance(store.get(t["id"]), dict) and store[t["id"]].get("to") == v and store[t["id"]].get("train")
+               for t in cards):
+            continue  # decided for this version (a card joining later gets the base-advance refusal)
+        if any(result_kind(cfg, t) or TRAIN_FRESH not in required_for(cfg, t) for t in cards):
+            continue
+        reqs = {t["id"]: required_for(cfg, t) for t in cards}
+        have_v = {t["id"]: index_all.get(t["id"], {}).get(v, {}) for t in cards}
+        if all(all(have_v[t["id"]].get(k, {}).get("verdict") == "PASS" for k in reqs[t["id"]]) for t in cards):
+            continue  # already fully probed on V: nothing to carry
+        why, olds = "", {}
+        for t in cards:
+            seen = seen_all.get(t["id"])
+            if not isinstance(seen, dict) or not seen.get("candidate"):
+                why = f"{t['id']}: нет кандидата со всеми PASS до поезда"
+                break
+            if same_version_key(seen["candidate"]) == same_version_key(v):
+                why = f"{t['id']}: последний кандидат со всеми PASS — сама версия поезда"
+                break
+            refused = _carry_refusal(cfg, t, seen, index_all.get(t["id"], {}), reqs[t["id"]])
+            if refused:
+                why = f"{t['id']}: {refused}"
+                break
+            olds[t["id"]] = str(seen["candidate"])
+        res: dict = {}
+        if not why and not base:
+            why = "рабочая версия неизвестна"
+        if not why:
+            res = fast_reverify_train_check(cfg.root, list(olds.values()), v, base, shared)
+            why = res["why"]
+        ok = bool(res.get("ok"))
+        mates, at = sorted(t["id"] for t in cards), iso()
+        for t in cards:
+            seen = seen_all.get(t["id"]) if isinstance(seen_all.get(t["id"]), dict) else {}
+            rec = {"from": str(seen.get("candidate") or ""), "to": v, "base": base, "crit": strategy_crit(cfg, t), "at": at,
+                   "fresh": [TRAIN_FRESH], "carried": {}, "ok": ok, "why": why, "train": v, "mates": mates,
+                   "common": list(res.get("common") or [])}
+            if ok:
+                old_sha = _git_commit(cfg.root, "", olds[t["id"]])[0]
+                rec["cand_files"] = list((res.get("files") or {}).get(old_sha) or [])
+                rec["cand_count"] = int((res.get("counts") or {}).get(old_sha) or 0)
+                rec["carried"] = {k: dict(seen["audits"][k]) for k in reqs[t["id"]] if k != TRAIN_FRESH}
+            store[t["id"]] = rec
+        state.event("fast_reverify_train", candidate=v, cards=mates, base=base, ok=ok, why=why,
+                    fresh=[TRAIN_FRESH] if ok else [], common=list(res.get("common") or [])[:FAST_REVERIFY_SHOW],
+                    files={k[:7]: n for k, n in (res.get("counts") or {}).items()})
+
+
 def fast_reverify_refresh(cfg: Config, state: State, t: dict, cand: str, base: str, have: dict,
                           index: dict | None = None) -> None:
     """assess() part for a ready card on candidate ``cand``: decide once per (last all-PASS candidate, new candidate)
@@ -2149,7 +2459,7 @@ def fast_reverify_refresh(cfg: Config, state: State, t: dict, cand: str, base: s
     if rec is not None and rec.get("to") == cand:
         if rec.get("ok") and rec.get("crit") != crit:
             fast_reverify_retire(state, tid, cand, "критерий изменился после переноса PASS")
-        elif rec.get("ok") and _train_version(state, tid, cand):
+        elif rec.get("ok") and _train_version(state, tid, cand) and not rec.get("train"):
             fast_reverify_retire(state, tid, cand, "версию собрал поезд выпуска")
         return
     seen = (state.data.get("pass_seen") or {}).get(tid)
@@ -2165,13 +2475,9 @@ def fast_reverify_refresh(cfg: Config, state: State, t: dict, cand: str, base: s
     audits = seen.get("audits") if isinstance(seen.get("audits"), dict) else {}
     new = {"from": old, "to": cand, "base": base, "crit": crit, "at": iso(), "fresh": fresh,
            "carried": {}, "ok": False}
-    lost = [k for k in carry if not _live_pass(index or {}, audits.get(k) or {}, k)]
-    if seen.get("crit") != crit:
-        new["why"] = "критерий изменился после PASS прежнего кандидата"
-    elif seen.get("news") is None or seen.get("news") != fast_reverify_news(cfg, t):
-        new["why"] = "новость изменилась после PASS прежнего кандидата (или не записана)"
-    elif lost:
-        new["why"] = "на прежнем кандидате нет действующего PASS " + ", ".join(lost)
+    refused = _carry_refusal(cfg, t, seen, index or {}, carry)
+    if refused:
+        new["why"] = refused
     elif _train_version(state, tid, cand) or _train_version(state, tid, old):
         new["why"] = "версию собрал поезд выпуска (общая версия нескольких карточек)"
     elif not base:
@@ -2231,6 +2537,16 @@ def fast_reverify_status(state: State | None) -> list:
         if not at or at < cutoff:
             continue
         head = f"{tid}: {same_version_key(rec.get('to') or '')} ← {same_version_key(rec.get('from') or '')}"
+        if rec.get("train"):
+            mates = ", ".join(m for m in rec.get("mates") or [] if m != tid) or "—"
+            if rec.get("ok"):
+                out.append(f"Быстрая перепроверка поезда: {head} (соседи: {mates}) — {rec.get('why')}; файлы карточки "
+                           f"{files(rec.get('cand_files') or [], int(rec.get('cand_count') or 0))}; PASS перенесены: "
+                           f"{', '.join(sorted(rec.get('carried') or {})) or '—'}; общая проба поезда: {', '.join(rec.get('fresh') or [])}")
+            else:
+                out.append(f"Полная перепроверка поезда: {head} (соседи: {mates}) — {clip(rec.get('why') or '?', 200)}"
+                           + (" (перенос снят)" if rec.get("retired_at") else ""))
+            continue
         if rec.get("ok"):
             out.append(f"Быстрая перепроверка: {head} — {rec.get('why')} {same_version_key(rec.get('base') or '')}; "
                        f"файлы рабочей версии {files(rec.get('base_files') or [], int(rec.get('base_count') or 0))}; "
@@ -4062,6 +4378,14 @@ def stale_probe_runs(state: State, by_id: dict) -> dict:
     for rid, r in state.data["runs"].items():
         if not isinstance(r, dict) or r.get("status") != "running" or not str(r.get("role", "")).startswith("probe-"):
             continue
+        if r.get("train_cards"):
+            # A train's combined probe judges every card on the train version: stale only when it judges none of them.
+            cand = str(r.get("candidate") or "").strip()
+            live = [m for m in r["train_cards"] if m not in by_id
+                    or (str(by_id[m].get("candidate") or "").strip() == cand and by_id[m].get("status") in PROBE_JUDGING)]
+            if not live:
+                out[rid] = "все карточки поезда ушли с версии"
+            continue
         t = by_id.get(r.get("task_id") or "")
         if not t:
             continue
@@ -4220,6 +4544,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             for gone in [k for k in state.data[name] if k not in by_id]:
                 state.data[name].pop(gone, None)
     base_fr = str((state.data.get("base") or {}).get("version") or "") if isinstance(state.data.get("base"), dict) else ""
+    fast_reverify_trains(cfg, state, ready, base_fr, probes_by_task)
     for t in ready:
         cand_t = str(t.get("candidate") or "").strip()
         if cand_t and not re.search(r"\s", cand_t):
@@ -4494,6 +4819,33 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     if isinstance(state.data.get("feed_guard"), dict):
         for gone in [k for k in state.data["feed_guard"] if k not in by_id]:
             state.data["feed_guard"].pop(gone, None)
+    train_probed: set = set()  # train versions whose combined quick probe is dispatched this tick
+
+    def train_probe_due(mid: str, v: str) -> bool:
+        """Mate ``mid`` of the train on ``v`` still needs the combined probe there: ready on v under an accepted train
+        record, no real verdict of that kind on v, not attempted, no probe of that kind running for it on v."""
+        o = by_id.get(mid)
+        rec_m = (state.data.get("fast_reverify") or {}).get(mid)
+        if not o or o.get("status") != "ready" or str(o.get("candidate") or "").strip() != v:
+            return False
+        if not (isinstance(rec_m, dict) and rec_m.get("ok") and rec_m.get("train") == v and rec_m.get("to") == v):
+            return False
+        if TRAIN_FRESH in probes_by_task.get(mid, {}).get(v, {}) or TRAIN_FRESH in state.data["probes"].get(f"{mid}:{v}", []):
+            return False
+        return not any(r.get("role") == f"probe-{TRAIN_FRESH}" and r.get("candidate") == v
+                       and (r.get("task_id") == mid or mid in (r.get("train_cards") or [])) for r in running_probes)
+
+    def train_recorded(mid: str) -> list:
+        """The PASS audits of the mate's own candidate the train carries from: what the combined probe re-runs."""
+        rec_m = (state.data.get("fast_reverify") or {}).get(mid) or {}
+        old = str(rec_m.get("from") or "")
+        out = []
+        for k, a in sorted(probes_by_task.get(mid, {}).get(old, {}).items()):
+            if isinstance(a, dict) and a.get("verdict") == "PASS":
+                out.append({"probe": k, "id": str(a.get("id") or ""), "candidate": old,
+                            "result": clip(a.get("result") or "", 400), "body": clip(a.get("body") or "", 900),
+                            "evidence": [str(e) for e in (a.get("evidence") or [])][:8] if isinstance(a.get("evidence"), list) else []})
+        return out
     for t in sorted(ready, key=prio_key):
         if t["id"] in passing_closed:
             continue  # closed this tick: criterion already holds on the base (close_passing)
@@ -4610,8 +4962,11 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                                                             f"{feed_guard_recipe(cfg, prod_version, fg)} — или снять карточку.", 500)})
                     continue
         pending = [k for k in req if k not in have]
-        running = [r for r in running_probes if r.get("task_id") == t["id"] and r.get("candidate") == cand]
+        running = [r for r in running_probes if (r.get("task_id") == t["id"] or t["id"] in (r.get("train_cards") or []))
+                   and r.get("candidate") == cand]
         attempted = state.data["probes"].get(f"{t['id']}:{cand}", [])
+        fr_t = (state.data.get("fast_reverify") or {}).get(t["id"])
+        train_v = cand if isinstance(fr_t, dict) and fr_t.get("ok") and fr_t.get("train") == cand and fr_t.get("to") == cand else ""
         # A FAIL already returned on this very candidate under the CURRENT criterion: ready again without a new version
         # is the owner's call. One judged under an older criterion (judged_fail "stale") was re-probed above; a probe's
         # new verdict under the new criterion ("fresh") is returned like a first FAIL.
@@ -4630,10 +4985,24 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                 # the same probe still runs on an older version (cancelled above): the slot frees when it is reaped
                 violations.append(f"{t['id']}: проба {k} на {cand} ждёт остановки устаревшей пробы")
                 continue
+            if train_v and k == TRAIN_FRESH and train_v in train_probed:
+                continue  # this tick's combined run of the train covers the card
             if probe_budget <= 0 or not accounts_ok:
                 violations.append(f"{t['id']}: проба {k} ждёт свободного слота проб")
                 continue
             probe_budget -= 1
+            if train_v and k == TRAIN_FRESH:
+                # One combined quick verification of the train version instead of every required probe per card
+                # (fast_reverify_trains): the mates that still need it, each with its recorded PASS evidence.
+                train_probed.add(train_v)
+                cards_tr = [m for m in fr_t.get("mates") or [] if train_probe_due(m, train_v)]
+                if t["id"] not in cards_tr:
+                    cards_tr.insert(0, t["id"])
+                actions.append({"type": "probe", "task_id": t["id"], "candidate": cand, "probe": k, "train": cards_tr,
+                                "recorded": {m: train_recorded(m) for m in cards_tr},
+                                "why": f"поезд выпуска {cand}: одна общая быстрая проба {k} для {', '.join(cards_tr)} "
+                                       "(PASS остальных проб перенесены с кандидатов карточек)"})
+                continue
             actions.append({"type": "probe", "task_id": t["id"], "candidate": cand, "probe": k,
                             "why": (f"{WORK_KIND_LABEL[work_kind(cfg, t)]}: результат {cand} готов, независимая проверка результата не проводилась"
                                     if by_result else f"карточка готова на {cand}, проба {k} не проводилась")})
@@ -4793,6 +5162,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                 rec["capacity"] = cap_hold  # held by the capacity andon until the resource recovers
             elif release_budget <= 0 or (release_mode == "executor" and not accounts_ok):
                 rec["slot"] = True  # waits for a free release slot (or an account): the andon below tells
+                if release_budget <= 0 and accounts_ok and release_mode == "executor" and int(cfg.release.get("batch") or 1) > 1:
+                    eligible.append((t, cand, key, rec))  # chunked below only to pre-assemble a train (prebuild_train)
             else:
                 eligible.append((t, cand, key, rec))
     # A card a train returned on a combined version waits while another card returned on the same version is still
@@ -4993,7 +5364,37 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             group.append(x)
             pending.remove(x)
         chunks.append(group)
+    # Pre-assembled train (prebuild_train): a chunk of two or more checked cards on independent versions that each
+    # contain production would make the release run only merge them and return them for probes (a whole release run
+    # spent on a merge). lean merges them itself (git plumbing, no worktree) — at once, also while another release is in
+    # flight — so the train's one combined quick probe runs before a release slot is free. One pre-assembled train at
+    # a time; a refusal (conflict, admission check) is remembered per card set and the chunk goes the normal way.
+    pre = state.data.get("prebuilt_train") if isinstance(state.data.get("prebuilt_train"), dict) else None
+    if pre and not any(isinstance(by_id.get(m), dict) and by_id[m].get("status") == "ready"
+                       and str(by_id[m].get("candidate") or "").strip() == pre.get("version") for m in pre.get("cards") or []):
+        state.data.pop("prebuilt_train", None)
+        pre = None
+    pb_refused = state.data.get("prebuild_refused") if isinstance(state.data.get("prebuild_refused"), dict) else {}
+    for k in [k for k in pb_refused if not all(str(p).split("=", 1)[0] in by_id for p in str(k).split("|"))]:
+        pb_refused.pop(k, None)
+    state.data["prebuild_refused"] = pb_refused
+    prebuild_free = release_mode == "executor" and size > 1 and pre is None and bool(prod_version) and auto_release
     for chunk in chunks:
+        if prebuild_free and len(chunk) > 1 and not any(recombined_on(x) for x in chunk):
+            pb_key = "|".join(sorted(f"{x[0]['id']}={x[1]}" for x in chunk))
+            why_pb = pb_refused.get(pb_key) or prebuild_check(cfg, [x[1] for x in chunk], prod_version)
+            if not why_pb:
+                prebuild_free = False
+                for *_, rec in chunk:
+                    rec["prebuild"] = True
+                actions.append({"type": "prebuild_train", "task_id": chunk[0][0]["id"], "key": pb_key,
+                                "cards": [{"task_id": x[0]["id"], "candidate": x[1]} for x in chunk],
+                                "why": f"пробы PASS у {len(chunk)} карточек на независимых версиях поверх рабочей: собираю поезд "
+                                       "заранее (слияние без выпуска), общая быстрая проба — до свободного слота выпуска"})
+                continue
+            if pb_key not in pb_refused:
+                pb_refused[pb_key] = why_pb
+                state.event("prebuild_train", cards=[x[0]["id"] for x in chunk], ok=False, why=why_pb)
         if release_budget <= 0:
             for *_, rec in chunk:
                 rec["slot"] = True
@@ -5427,6 +5828,10 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     ticking_since = parse_ts(state.data.get("ticking_since"))
     pace_on = target > 0 and ticking_since is not None and now_ - ticking_since >= timedelta(minutes=60)
     andon_pace = pace_on and released_1h < target
+    # The pace counts released TASKS (a train of three is three), the release runs that shipped them are shown apart.
+    release_runs_1h = sum(1 for r in (state.data.get("runs") or {}).values()
+                          if isinstance(r, dict) and r.get("role") == "release" and r.get("status") != "running"
+                          and parse_ts(r.get("ended_at")) is not None and now_ - parse_ts(r.get("ended_at")) <= timedelta(hours=1))
 
     # Owner-decision agent: asks addressed to the owner (decider.owner_names or the generic fallbacks), minus those
     # already handed to it at their current version (escalated or left alone) until someone else edits the card.
@@ -5546,7 +5951,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                     + (f", ждут стратега {len(strat_wait)} (стратег: {strategist_why or 'запуск'})" if strat_wait else "")
                     + (f", очередь ждёт места в проверке {len(dispatchable)} (колонка {len(checking)}/{lim_ready})" if dispatchable else ""))
     if andon_pace:
-        head.append(f"АНДОН темпа: за час выпущено {released_1h} при цели {target:g}")
+        head.append(f"АНДОН темпа: за скользящий час выпущено задач {released_1h} (прогонов выпуска {release_runs_1h}) при цели {target:g}")
     # Planner: an empty line asks a one-off planner to propose next cards from the project's sources.
     min_queue = int(cfg.planner.get("min_queue") or 0)
     low_queue = min_queue > 0 and len(dispatchable) + len(strat_wait) < min_queue
@@ -5603,7 +6008,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         "kaizen": (kaizen_why or "запуск") if kaizen_on(cfg) else "выключен",
         "kaizen_line": kaizen_line(cfg, state, kaizen_why, kaizen_batch) if kaizen_on(cfg) else "",
         "capacity_low": capacity_low(cfg, state),
-        "released_1h": released_1h, "target": target, "andon_pace": andon_pace,
+        "released_1h": released_1h, "release_runs_1h": release_runs_1h, "target": target, "andon_pace": andon_pace,
         "closed_no_release_24h": len(closed_no_release), "closed_no_release_ids": closed_no_release[:10],
         "closed_by_kind_24h": len(closed_by_kind_ids), "closed_by_kind_ids": closed_by_kind_ids[:10],
         "closed_by_kind_24h_by": closed_by_kind_by,
@@ -5612,7 +6017,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         "news_mode": cfg.news.get("mode") if cfg.news.get("enabled") else "выключены",
         "news_missing": news_counts["missing"], "news_publishing": news_counts["publishing"], "news_skips_24h": news_counts["skips"],
         "pace": ("выключен" if target <= 0 else "разогрев: технолог работает меньше часа" if not pace_on
-                 else f"{released_1h} за час при цели {target:g}"),
+                 else f"{released_1h} задач за час (прогонов выпуска {release_runs_1h}) при цели {target:g}"),
     }
     sc = strategy_counts(state, now_)
     metrics["after_waits"] = after_waits
@@ -6101,6 +6506,43 @@ def brief_probe(cfg: Config, t: dict, kind: str, candidate: str, audit_id: str, 
 3. Запиши ровно одну запись аудита: POST {cfg.url}/api/workspace с JSON
    {{"kind":"audit","id":"{audit_id}","actor":"{actor}","fields":{{"title":"Проба {kind.upper()} · {clip(t.get('title',''),60)}","task_id":"{t['id']}","probe":"{kind}","candidate":"{candidate}","criterion":"<критерий, до 320>","verdict":"PASS|FAIL|НЕ ПРОВЕРЕНО","timing":"<когда, до 160>","result":"<факт, до 600>","body":"<шаги и ожидание, до 1200>","next":"<что исправить или подтвердить, до 320>","evidence":["outputs/lean/{t['id']}/probe-{kind}/..."],"{BEYOND_FIELD}":[]}}}}
    FAIL только с воспроизведением по критерию: шаги, ожидание, факт. PASS только с квитанцией на точной версии.
+4. В next {line_addressee_line()}.
+{resources_block(cfg)}"""
+
+
+def brief_probe_train(cfg: Config, cards: list, kind: str, candidate: str, audit_ids: dict, recorded: dict,
+                      actor: str) -> str:
+    """Brief of the one combined quick verification of a release train version (fast_reverify_trains): every card's
+    PASS on its own candidate carries except ``kind``; the probe re-runs each card's recorded key scenarios and evidence
+    commands on the train version plus the card's news check, and writes the ``kind`` audit of EVERY card on it."""
+    command = cfg.probes.get(kind) or ""
+    cmd = f"\nОбязательная команда пробы (запусти один раз на версии поезда и приложи вывод и код выхода):\n```\n{command}\n```\n" if command else ""
+    parts = []
+    for t in cards:
+        rec = recorded.get(t["id"]) or []
+        lines = []
+        for a in rec:
+            ev = "; ".join(a.get("evidence") or []) or "—"
+            lines.append(f"- PASS {str(a.get('probe') or '').upper()} {a.get('id')} на {a.get('candidate')}: {a.get('result') or '—'}\n"
+                         f"  Шаги: {a.get('body') or '—'}\n  Квитанции: {ev}")
+        parts.append(f"### Карточка {t['id']}\n{card_block(t, kind_field(cfg))}\n"
+                     f"Записанные PASS на кандидате карточки (их ключевые сценарии и команды повтори на {candidate}):\n"
+                     + ("\n".join(lines) or "- (записи не найдены — пройди сценарий критерия сам)") + "\n"
+                     + probe_news_section(cfg, t, kind, candidate)
+                     + f"\nЗапись аудита этой карточки: id \"{audit_ids[t['id']]}\", task_id \"{t['id']}\".\n")
+    ids = ", ".join(t["id"] for t in cards)
+    return f"""# Задание конвейера · общая быстрая проба {kind.upper()} поезда выпуска · версия {candidate} · карточки {ids}
+Проект {cfg.name}, корень {cfg.root}. Ты независимый аудитор. Версия {candidate} — чистое слияние кандидатов карточек поезда (конвейер проверил git: без конфликтов и правок в слиянии, файлы карточек не пересекаются). Каждая карточка уже прошла все пробы на своём кандидате; полные пробы по каждой карточке не повторяются. Твоя задача — одной проверкой подтвердить, что на версии поезда каждое изменение по-прежнему работает и не сломало соседнее, или опровергнуть это. Не чини код и не меняй карточки.
+{cmd}
+## Карточки поезда
+{chr(10).join(parts)}
+{probe_scope_section()}
+## Что сделать
+1. Убедись, что проверяешь именно версию {candidate}. Если версия не та или недоступна, вердикт "НЕ ПРОВЕРЕНО" с точным условием для каждой карточки.
+2. Для каждой карточки повтори на {candidate} ключевые сценарии и команды из её записанных PASS (вызовы API, проверки данных, команды из квитанций; экран — если сценарий без него не проверить) и проверку новости. Квитанции сохрани в outputs/lean/<ID карточки>/probe-{kind}-train/.
+3. Запиши по одной записи аудита НА КАЖДУЮ карточку поезда: POST {cfg.url}/api/workspace с JSON
+   {{"kind":"audit","id":"<id записи карточки>","actor":"{actor}","fields":{{"title":"Проба {kind.upper()} поезда · <название карточки, до 60>","task_id":"<ID карточки>","probe":"{kind}","candidate":"{candidate}","train":"{ids}","criterion":"<критерий, до 320>","verdict":"PASS|FAIL|НЕ ПРОВЕРЕНО","timing":"<когда, до 160>","result":"<факт, до 600>","body":"<шаги и ожидание, до 1200>","next":"<что исправить или подтвердить, до 320>","evidence":["outputs/lean/<ID карточки>/probe-{kind}-train/..."],"{BEYOND_FIELD}":[]}}}}
+   Вердикт ставь каждой карточке отдельно, по её критерию на этой версии. FAIL только с воспроизведением: шаги, ожидание, факт. PASS только с квитанцией на точной версии.
 4. В next {line_addressee_line()}.
 {resources_block(cfg)}"""
 
@@ -7476,6 +7918,8 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
             # A stale probe the line stopped: no fallback audit, and the kind is not spent on that version (a card back
             # in the check on the same version gets a fresh probe).
             effect = f"проба отменена: {r['cancelled']}"
+        elif r["role"].startswith("probe") and isinstance(r.get("audit_ids"), dict) and r.get("train_cards"):
+            effect = probe_train_effect(cfg, state, board, r, data, out)
         elif r["role"].startswith("probe"):
             kind = r["role"].split("-", 1)[1]
             audit_id = r.get("audit_id", "")
@@ -7633,6 +8077,30 @@ def _fresh(t: dict, seen: Any, k: str) -> str:
     """The card's field k if the release run wrote it (differs from the snapshot at its start, or no snapshot of k)."""
     v = str(t.get(k) or "").strip()
     return "" if isinstance(seen, dict) and k in seen and v == str(seen.get(k) or "").strip() else v
+
+
+def probe_train_effect(cfg: Config, state: State, board: Any, r: dict, data: dict, out: str) -> str:
+    """Reap of a train's combined quick probe (fast_reverify_trains): per card, the kind counts as attempted on the
+    train version; a PASS or FAIL audit stands as any probe verdict (FAIL returns the card as usual). No audit, or any
+    other verdict (НЕ ПРОВЕРЕНО), ends that card's train path: its carried PASS go and the kind is not spent, so the
+    next tick runs today's full probe set for it. Returns "аудиты поезда: <per card>"."""
+    kind = r["role"].split("-", 1)[1]
+    cand = str(r.get("candidate") or "")
+    entries = {str(e.get("id") or ""): e for e in data.get("entries", []) if isinstance(e, dict)}
+    parts = []
+    for mid in r.get("train_cards") or []:
+        aid = str((r.get("audit_ids") or {}).get(mid) or "")
+        a = entries.get(aid)
+        verdict = str((a or {}).get("verdict") or "")
+        if a is not None and verdict in {"PASS", "FAIL"} and a.get("task_id") == mid:
+            state.data["probes"].setdefault(f"{mid}:{cand}", []).append(kind)
+            parts.append(f"{mid} {verdict}")
+            continue
+        fast_reverify_retire(state, mid, cand, "общая проба поезда " + ("не записала аудит" if a is None else f"дала {verdict or '?'}")
+                             + " — полные пробы")
+        parts.append(f"{mid} {'аудит не записан' if a is None else verdict or '?'} → полные пробы")
+    state.event("fast_reverify_train", candidate=cand, cards=list(r.get("train_cards") or []), probe=kind, outcome=parts)
+    return "аудиты поезда: " + "; ".join(parts)
 
 
 def release_outcome(t: dict, seen: Any = None) -> tuple:
@@ -8043,7 +8511,7 @@ def release_effect_batch(cfg: Config, state: State, board: Any, run_id: str, r: 
         if status == "ready" and cur and cur != cand:
             # A new combined version: the probes check it on the card's new candidate, then a train ships it.
             new = releases.setdefault(f"{tid}:{cur}", {})
-            new["recombined"] = int(rel.get("recombined", 0)) + 1
+            new["recombined"] = int(rel.get("recombined", 0)) + (0 if rel.get("prebuilt") else 1)  # lean's own assembly is free
             outcomes[tid] = f"возвращено на перепроверку ({cur})"
             if new["recombined"] > RELEASE_RECOMBINE_LIMIT:
                 new.update({"exhausted": True, "failures": new["recombined"],
@@ -10331,7 +10799,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                                 "release": "release", "adopt_release": "release", "decide": "decide",
                                 "fix_news": "news", "news_catchup": "news", "news_link": "news", "close_kind": "close", "close_passing": "close",
                                 "strategize": "strategy", "strategy_hold": "strategy", "base_advance": "release",
-                                "rebuild_alone": "release", "rnd": "rnd", "kaizen": "kaizen"}.get(kind, kind))
+                                "rebuild_alone": "release", "prebuild_train": "release", "rnd": "rnd", "kaizen": "kaizen"}.get(kind, kind))
         if not enforce:
             done.append("наблюдение · " + label)
             continue
@@ -10387,6 +10855,14 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                 board.write("task", tid, {"status": "ready", "lean_note": clip("Конвейер: выпуск без PASS проб. " + act["why"] + ". Статус возвращён в ready до прохождения проб.", 320),
                                           **stale_release_fields(t)}, t["version"])
                 state.data["returns"][act["key"]] = iso()
+            elif kind == "probe" and t and len(act.get("train") or []) > 1:
+                by_tid = {x["id"]: x for x in data.get("tasks", []) if isinstance(x, dict) and x.get("id")}
+                cards_tr = [by_tid[m] for m in act["train"] if m in by_tid]
+                audit_ids = {x["id"]: probe_audit_id(act["probe"], x["id"], act["candidate"]) for x in cards_tr}
+                brief = brief_probe_train(cfg, cards_tr, act["probe"], act["candidate"], audit_ids, act.get("recorded") or {},
+                                          cfg.actor + "-probe")
+                spawn(cfg, state, f"probe-{act['probe']}", t, brief, candidate=act["candidate"], audit_id=audit_ids[tid],
+                      train_cards=list(audit_ids), audit_ids=audit_ids)
             elif kind == "probe" and t:
                 audit_id = probe_audit_id(act["probe"], tid, act["candidate"])
                 brief = brief_probe(cfg, t, act["probe"], act["candidate"], audit_id, cfg.actor + "-probe")
@@ -10600,6 +11076,10 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                     "result": clip(f"{ALREADY_PASSING_SKIP}: {act['why']}. Результат исполнителя: {collapse(t.get('result'))}", 600),
                     "next": "Нужна правка, а не проверка — откройте новую карточку change с воспроизводимым дефектом.",
                     "evidence": (list(t.get("evidence")) if isinstance(t.get("evidence"), list) else [str(t.get("evidence"))])[:5]})
+            elif kind == "prebuild_train" and t:
+                for c in act.get("cards") or []:
+                    touched.add(c["task_id"])
+                label += " · " + prebuild_train(cfg, state, board, by_id, act, base)
             elif kind == "release" and t and act.get("cards"):
                 # A release train: one run for every card of the batch, keyed by the first; each card's record counts.
                 cards = [c for c in act["cards"] if c["task_id"] in by_id]
@@ -11947,6 +12427,9 @@ def status(cfg: Config, as_json: bool) -> int:
     if "metrics" in info:
         m = info["metrics"]
         print(f"В работе {m['in_progress']}/{cfg.limits['in_progress']} · проверка {m['ready']}/{cfg.limits['ready']} · очередь {m['queue']} · удержание {m['holds']} (ждут людей {m['holds_external']}, на себя {m['self_holds']}) · отложено {m['deferred']}")
+        if m.get("target"):
+            print(f"{'АНДОН темпа' if m.get('andon_pace') else 'Темп'}: выпущено задач за скользящий час {m.get('released_1h', 0)} "
+                  f"(прогонов выпуска {m.get('release_runs_1h', 0)}) · цель {m['target']:g}/ч · {m.get('pace')}")
         for line in info["standing"]:
             print("  · " + line)
         for v in info["violations"]:

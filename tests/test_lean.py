@@ -2774,9 +2774,10 @@ def test_throughput_andon_on_off_and_warmup(tmp_path, monkeypatch):
     a = mod.assess(data, cfg, state)
     assert a.metrics["andon_pace"] and a.metrics["target"] == 2
     idx = next(i for i, v in enumerate(a.violations) if v.startswith("АНДОН темпа"))
-    assert a.violations[idx] == "АНДОН темпа: за час выпущено 1 при цели 2" and a.violations[idx - 1].startswith("АНДОН: линия стоит"), a.violations
+    assert a.violations[idx] == "АНДОН темпа: за скользящий час выпущено задач 1 (прогонов выпуска 0) при цели 2" \
+        and a.violations[idx - 1].startswith("АНДОН: линия стоит"), a.violations
     _, notes = _notes(mod, cfg, state, a)
-    assert notes["lean-status"]["title"].startswith("АНДОН · ") and "1 ч — 1 (темп: 1 за час при цели 2)" in notes["lean-status"]["body"]
+    assert notes["lean-status"]["title"].startswith("АНДОН · ") and "1 ч — 1 (темп: 1 задач за час (прогонов выпуска 0) при цели 2)" in notes["lean-status"]["body"]
     tasks.append({"id": "x4", "version": 1, "status": "done", "title": "Ещё", "released_at": _at(mod, -0.5)})
     a = mod.assess(data, cfg, state)
     assert not a.metrics["andon_pace"] and not any(v.startswith("АНДОН темпа") for v in a.violations)
@@ -2784,6 +2785,24 @@ def test_throughput_andon_on_off_and_warmup(tmp_path, monkeypatch):
     state2.data["ticking_since"] = mod2.iso(mod2.now() - mod2.timedelta(hours=5))
     a = mod2.assess({"tasks": [], "entries": []}, cfg2, state2)
     assert not a.metrics["andon_pace"] and a.metrics["pace"] == "выключен"
+
+
+def test_pace_counts_released_tasks_not_release_runs(tmp_path):
+    # One train run shipped three cards: the pace is 3 tasks (meets the target of 2), the run count is 1; a card closed
+    # without a release (release_skip) is not a released task.
+    mod, cfg, state = _offline(tmp_path, "target_releases_per_hour = 2")
+    state.data["ticking_since"] = mod.iso(mod.now() - mod.timedelta(minutes=90))
+    tasks = [{"id": f"t{i}", "version": 1, "status": "released", "title": "В", "released_at": _at(mod, -0.3)} for i in range(3)]
+    tasks.append({"id": "skip", "version": 1, "status": "done", "title": "Нечего", "release_skip": "кандидат = рабочая версия",
+                  "updated_at": _at(mod, -0.3)})
+    state.data["runs"]["release-t0-1"] = {"role": "release", "task_id": "t0", "status": "exited", "cards": {"t0": "v", "t1": "v", "t2": "v"},
+                                          "ended_at": _at(mod, -0.3)}
+    a = mod.assess({"tasks": tasks, "entries": []}, cfg, state)
+    assert a.metrics["released_1h"] == 3 and a.metrics["release_runs_1h"] == 1 and not a.metrics["andon_pace"], a.metrics
+    assert a.metrics["pace"] == "3 задач за час (прогонов выпуска 1) при цели 2"
+    a = mod.assess({"tasks": tasks[:1] + tasks[3:], "entries": []}, cfg, state)
+    assert a.metrics["andon_pace"] and any(v.startswith("АНДОН темпа: за скользящий час выпущено задач 1 (прогонов выпуска 1)")
+                                           for v in a.violations), a.violations
 
 
 def test_ticking_since_resets_after_a_gap(tmp_path):
@@ -9484,13 +9503,14 @@ def test_fast_reverify_train_version_or_git_failure_needs_both_probes(tmp_path):
     state.data.setdefault("releases", {})[f"export:{v}"] = {"recombined": 1}
     a = mod.assess({"tasks": [_ready(v, version=5)], "entries": entries}, cfg, state)
     assert _probes_for(a) == ["api", "ui"] and not state.data["fast_reverify"]["export"]["ok"], a.actions
-    # A version recorded as a train's combined version never carries, even when it has the clean-merge shape.
+    # A version recorded as a train's combined version with the clean-merge shape (the card's PASS candidate merged
+    # with production) is judged by the train path (fast_reverify_trains): the same proof, the api probe only.
     mod, cfg, state, c, g, entries = _fast_setup(tmp_path / "train-shape")
     g("merge", "-q", "--no-edit", c["X"])
     n = g("rev-parse", "HEAD")
     state.data.setdefault("releases", {})[f"export:{n}"] = {"recombined": 1}
     a = mod.assess({"tasks": [_ready(n, version=5)], "entries": entries}, cfg, state)
-    assert _probes_for(a) == ["api", "ui"], a.actions
+    assert _probes_for(a) == ["api"] and state.data["fast_reverify"]["export"]["train"] == n, a.actions
     # git cannot answer (unknown production commit, git not running): full set, never a carry.
     mod, cfg, state, c, g, entries = _fast_setup(tmp_path / "unknown")
     g("merge", "-q", "--no-edit", c["X"])
@@ -10162,3 +10182,310 @@ def test_return_cap_on_an_older_criterion_does_not_hold_the_narrowed_card(tmp_pa
     a = mod.assess({"tasks": [narrowed], "entries": fails}, cfg, state)
     assert not _types(a, "probe_blocked") and not _types(a, "return"), a.actions
     assert sorted(x["probe"] for x in _types(a, "probe")) == ["api", "ui"]
+
+
+# ── release train fast re-verification (fast_reverify_trains): one combined probe on the train version ─────────────
+
+def _train_repo(root, a_files=("a.py",), b_files=("b.py",), a_text="карточка A\nстрока 1\nстрока 2\nстрока 3\n",
+                b_text="строка 1\nстрока 2\nстрока 3\nкарточка B\n"):
+    """O → X (production); A and B branch from X (each card's candidate); V = merge(A, B) like a release train."""
+    def g(*args):
+        return _git(root, *args)
+    g("init", "-q"); g("config", "user.email", "t@example.test"); g("config", "user.name", "t")
+    g("checkout", "-q", "-b", "main")
+    for f in {*a_files, *b_files, "common.txt", "prod.py"}:
+        (root / f).write_text("строка 1\nстрока 2\nстрока 3\n", encoding="utf-8")
+    g("add", "-A"); g("commit", "-q", "-m", "O")
+    (root / "prod.py").write_text("производство\n", encoding="utf-8")
+    g("commit", "-q", "-am", "X")
+    x = g("rev-parse", "HEAD")
+    out = {"X": x}
+    for name, files, text in (("A", a_files, a_text), ("B", b_files, b_text)):
+        g("checkout", "-q", "-b", name.lower(), x)
+        for f in files:
+            (root / f).write_text(text, encoding="utf-8")
+        g("commit", "-q", "-am", name)
+        out[name] = g("rev-parse", "HEAD")
+    return out, g
+
+
+def _tcard(tid, cand, **kw):
+    return {"id": tid, "version": 3, "status": "ready", "title": tid.upper(), "candidate": cand, "criterion": f"к {tid}",
+            "news_title": f"Новость {tid}", **kw}
+
+
+def _train_setup(tmp_path, merge=True, **kw):
+    """Cards a and b all-PASS on their candidates over production X, then returned by a train on V = merge(A, B)."""
+    mod, cfg, state = _offline(tmp_path, "probe_slots = 10")
+    cfg.enforce = True
+    c, g = _train_repo(cfg.root, **kw)
+    entries = [dict(_pass(tid, c[tid.upper()], k), updated_at=_at(mod, -1), result=f"{tid} {k} работает",
+                    body=f"шаги {tid} {k}", evidence=[f"outputs/lean/{tid}/probe-{k}/r.txt"])
+               for tid in ("a", "b") for k in ("ui", "api")]
+    state.data["base"] = {"version": c["X"], "source": "доска"}
+    a = mod.assess({"tasks": [_tcard("a", c["A"]), _tcard("b", c["B"])], "entries": entries}, cfg, state)
+    assert {x["task_id"] for x in a.actions if x["type"] == "release_ok"} == {"a", "b"}, a.actions
+    if merge:
+        g("checkout", "-q", "a")
+        g("merge", "-q", "--no-edit", c["B"])
+        c["V"] = g("rev-parse", "HEAD")
+    return mod, cfg, state, c, g, entries
+
+
+def _on_train(state, v, ids=("a", "b")):
+    for tid in ids:
+        state.data.setdefault("releases", {})[f"{tid}:{v}"] = {"recombined": 1}
+    return [_tcard(tid, v, version=5) for tid in ids]
+
+
+def _probe_acts(a):
+    return sorted((x["task_id"], x["probe"], tuple(x.get("train") or ())) for x in a.actions if x["type"] == "probe")
+
+
+def test_train_fast_reverify_one_combined_probe_and_cards_keep_pass(tmp_path):
+    mod, cfg, state, c, g, entries = _train_setup(tmp_path)
+    v = c["V"]
+    cards = _on_train(state, v)
+    a = mod.assess({"tasks": cards, "entries": entries}, cfg, state)
+    acts = _probe_acts(a)
+    assert len(acts) == 1 and acts[0][1] == "api" and sorted(acts[0][2]) == ["a", "b"], a.actions  # ONE run, no ui
+    act = next(x for x in a.actions if x["type"] == "probe")
+    assert [r["probe"] for r in act["recorded"]["b"]] == ["api", "ui"] and act["recorded"]["b"][0]["candidate"] == c["B"]
+    for tid in ("a", "b"):
+        rec = state.data["fast_reverify"][tid]
+        assert rec["ok"] and rec["train"] == v and sorted(rec["carried"]) == ["ui"] and rec["fresh"] == ["api"], rec
+    assert rec["from"] == c["B"] and rec["cand_files"] == ["b.py"]
+    ev = [json.loads(x) for x in (state.path.parent / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    tr = [e for e in ev if e["kind"] == "fast_reverify_train"]
+    assert len(tr) == 1 and tr[0]["ok"] and tr[0]["cards"] == ["a", "b"], tr
+    lines = mod.fast_reverify_status(state)
+    assert any(x.startswith("Быстрая перепроверка поезда: a:") and "соседи: b" in x and "общая проба поезда: api" in x
+               for x in lines), lines
+    # The brief: one run, both cards, both audit ids, the recorded evidence, on the exact train version.
+    brief = mod.brief_probe_train(cfg, cards, "api", v, {t["id"]: mod.probe_audit_id("api", t["id"], v) for t in cards},
+                                  act["recorded"], "lean-probe")
+    assert brief.count('"probe":"api"') == 1 and mod.probe_audit_id("api", "b", v) in brief \
+        and "outputs/lean/b/probe-ui/r.txt" in brief and "НА КАЖДУЮ карточку" in brief and v in brief
+    # While it runs nothing else is dispatched; the next tick does not decide again.
+    state.data["runs"]["probe-api-a-1"] = {"role": "probe-api", "task_id": "a", "candidate": v, "status": "running",
+                                           "train_cards": ["a", "b"], "audit_ids": {}, "pid": 1, "started_at": _at(mod, 0)}
+    a = mod.assess({"tasks": cards, "entries": entries}, cfg, state)
+    assert not _probe_acts(a) and not [x for x in a.actions if x["type"] == "cancel"], a.actions
+    state.data["runs"].pop("probe-api-a-1")
+    # The combined run wrote both audits: every card has all PASS on V (ui carried) and may be released together.
+    entries2 = [*entries, *(dict(_pass(tid, v, "api"), id=mod.probe_audit_id("api", tid, v), updated_at=_at(mod, 0))
+                            for tid in ("a", "b"))]
+    a = mod.assess({"tasks": cards, "entries": entries2}, cfg, state)
+    assert {x["task_id"] for x in a.actions if x["type"] == "release_ok"} == {"a", "b"} and not _probe_acts(a), a.actions
+    probes = mod.fast_reverify_overlay(state, mod.probes_index(entries2))
+    assert probes["a"][v]["ui"]["carried_from"] == c["A"] and "carried_from" not in probes["a"][v]["api"]
+    assert state.data["fast_reverify"]["a"]["ok"]  # not retired as «версию собрал поезд выпуска»
+
+
+def test_train_fast_reverify_missing_audit_falls_back_to_full_probes(tmp_path):
+    mod, cfg, state, c, g, entries = _train_setup(tmp_path)
+    v = c["V"]
+    cards = _on_train(state, v)
+    mod.assess({"tasks": cards, "entries": entries}, cfg, state)
+    ids = {tid: mod.probe_audit_id("api", tid, v) for tid in ("a", "b")}
+    written = dict(_pass("a", v, "api"), id=ids["a"], updated_at=_at(mod, 0))
+    r = {"role": "probe-api", "task_id": "a", "candidate": v, "train_cards": ["a", "b"], "audit_ids": ids}
+    effect = mod.probe_train_effect(cfg, state, None, r, {"entries": [*entries, written]}, "")
+    assert "a PASS" in effect and "b аудит не записан → полные пробы" in effect, effect
+    assert state.data["probes"][f"a:{v}"] == ["api"] and f"b:{v}" not in state.data["probes"]
+    assert state.data["fast_reverify"]["a"]["ok"] and not state.data["fast_reverify"]["b"]["ok"]
+    a = mod.assess({"tasks": cards, "entries": [*entries, written]}, cfg, state)
+    assert _probe_acts(a) == [("b", "api", ()), ("b", "ui", ())], a.actions  # today's full set for b, a waits for release
+    assert "a" in {x["task_id"] for x in a.actions if x["type"] == "release_ok"}
+
+
+def test_train_fast_reverify_overlapping_files_need_full_probes(tmp_path):
+    # Both cards change shared.py on different lines: git merges cleanly, but the changes meet in one file.
+    mod, cfg, state, c, g, entries = _train_setup(tmp_path, a_files=("a.py", "shared.py"), b_files=("b.py", "shared.py"))
+    v = c["V"]
+    a = mod.assess({"tasks": _on_train(state, v), "entries": entries}, cfg, state)
+    assert _probe_acts(a) == [("a", "api", ()), ("a", "ui", ()), ("b", "api", ()), ("b", "ui", ())], a.actions
+    rec = state.data["fast_reverify"]["a"]
+    assert not rec["ok"] and rec["train"] == v and rec["common"] == ["shared.py"] and "одни файлы" in rec["why"], rec
+    assert any(x.startswith("Полная перепроверка поезда: a:") for x in mod.fast_reverify_status(state))
+
+
+def test_train_fast_reverify_feed_only_overlap_is_allowed(tmp_path):
+    mod, cfg, state, c, g, entries = _train_setup(tmp_path, a_files=("a.py", "feed.ts"), b_files=("b.py", "feed.ts"))
+    cfg.probes["fast_reverify_shared"] = ["feed.ts"]
+    a = mod.assess({"tasks": _on_train(state, c["V"]), "entries": entries}, cfg, state)
+    acts = _probe_acts(a)
+    assert len(acts) == 1 and acts[0][1] == "api" and sorted(acts[0][2]) == ["a", "b"], a.actions
+    assert state.data["fast_reverify"]["b"]["ok"]
+
+
+def test_train_fast_reverify_base_advanced_takes_the_normal_path(tmp_path):
+    mod, cfg, state, c, g, entries = _train_setup(tmp_path)
+    v = c["V"]
+    g("checkout", "-q", "main")
+    (cfg.root / "prod.py").write_text("новый выпуск\n", encoding="utf-8")
+    g("commit", "-q", "-am", "X2")
+    state.data["base"] = {"version": g("rev-parse", "HEAD"), "source": "доска"}  # production moved after the train
+    a = mod.assess({"tasks": _on_train(state, v), "entries": entries}, cfg, state)
+    assert _probe_acts(a) == [("a", "api", ()), ("a", "ui", ()), ("b", "api", ()), ("b", "ui", ())], a.actions
+    assert "рабочая версия ушла вперёд" in state.data["fast_reverify"]["a"]["why"]
+
+
+def test_train_fast_reverify_conflict_or_edited_merge_needs_full_probes(tmp_path):
+    mod, cfg, state, c, g, entries = _train_setup(tmp_path, merge=False, a_files=("same.py",), b_files=("same.py",),
+                                                  a_text="A\n", b_text="B\n")
+    g("checkout", "-q", "a")
+    subprocess.run(["git", "-C", str(cfg.root), "merge", "-q", "--no-edit", c["B"]], capture_output=True)
+    (cfg.root / "same.py").write_text("решено\n", encoding="utf-8")
+    g("add", "-A"); g("commit", "-q", "--no-edit")
+    v = g("rev-parse", "HEAD")
+    a = mod.assess({"tasks": _on_train(state, v), "entries": entries}, cfg, state)
+    assert len(_probe_acts(a)) == 4 and "конфликт" in state.data["fast_reverify"]["a"]["why"], a.actions
+    # A clean merge with an edit hidden in it.
+    mod, cfg, state, c, g, entries = _train_setup(tmp_path / "edited", merge=False)
+    g("checkout", "-q", "a")
+    g("merge", "-q", "--no-edit", "--no-commit", c["B"])
+    (cfg.root / "common.txt").write_text("правка в слиянии\n", encoding="utf-8")
+    g("add", "-A"); g("commit", "-q", "--no-edit")
+    v = g("rev-parse", "HEAD")
+    a = mod.assess({"tasks": _on_train(state, v), "entries": entries}, cfg, state)
+    assert len(_probe_acts(a)) == 4 and "дерево" in state.data["fast_reverify"]["a"]["why"], a.actions
+
+
+def test_train_fast_reverify_replaces_a_refusal_written_before_the_train_was_known(tmp_path):
+    # The card is ready on V while the release run still works (no recombined mark yet): the base-advance path refuses.
+    # Once the run's effect marks V as the train's version, the train path decides (the 11:37 train 313026ee case).
+    mod, cfg, state, c, g, entries = _train_setup(tmp_path)
+    v = c["V"]
+    cards = [_tcard(tid, v, version=5) for tid in ("a", "b")]
+    state.data["runs"]["release-a-1"] = {"role": "release", "task_id": "a", "status": "running", "pid": 1,
+                                         "cards": {"a": c["A"], "b": c["B"]}, "started_at": _at(mod, 0)}
+    mod.assess({"tasks": cards, "entries": entries}, cfg, state)
+    assert not state.data["fast_reverify"]["a"]["ok"] and "train" not in state.data["fast_reverify"]["a"]
+    state.data["runs"].pop("release-a-1")
+    a = mod.assess({"tasks": _on_train(state, v), "entries": entries}, cfg, state)
+    acts = _probe_acts(a)
+    assert len(acts) == 1 and sorted(acts[0][2]) == ["a", "b"] and state.data["fast_reverify"]["a"]["ok"], a.actions
+
+
+def test_train_fast_reverify_octopus_merge_of_three_cards(tmp_path):
+    mod, cfg, state, c, g, entries = _train_setup(tmp_path, merge=False)
+    g("checkout", "-q", "-b", "cc", c["X"])
+    (cfg.root / "c.py").write_text("карточка C\n", encoding="utf-8")
+    g("add", "-A"); g("commit", "-q", "-m", "C")
+    c["C"] = g("rev-parse", "HEAD")
+    extra = [dict(_pass("c", c["C"], k), updated_at=_at(mod, -1)) for k in ("ui", "api")]
+    entries = [*entries, *extra]
+    mod.assess({"tasks": [_tcard("a", c["A"]), _tcard("b", c["B"]), _tcard("c", c["C"])], "entries": entries}, cfg, state)
+    g("checkout", "-q", "a")
+    g("merge", "-q", "--no-edit", c["B"], c["C"])
+    v = g("rev-parse", "HEAD")
+    a = mod.assess({"tasks": _on_train(state, v, ("a", "b", "c")), "entries": entries}, cfg, state)
+    acts = _probe_acts(a)
+    assert len(acts) == 1 and sorted(acts[0][2]) == ["a", "b", "c"], a.actions
+
+
+# ── pre-assembled release trains (prebuild_train): lean merges checked cards before a release slot is free ───────
+
+PREBUILD_TOML = '[release]\nmode = "executor"\nbatch = 3'
+
+
+def _prebuild_setup(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "probe_slots = 10", extra_toml=PREBUILD_TOML)
+    cfg.enforce = True
+    c, g = _train_repo(cfg.root)
+    entries = [dict(_pass(tid, c[tid.upper()], k), updated_at=_at(mod, -1)) for tid in ("a", "b") for k in ("ui", "api")]
+    state.data["base"] = {"version": c["X"], "source": "доска"}
+    # Another release is in flight: the release slot is busy.
+    state.data["runs"]["release-z-1"] = {"role": "release", "task_id": "z", "status": "running", "pid": os.getpid(),
+                                         "started_at": _at(mod, 0), "candidate": "zz"}
+    return mod, cfg, state, c, g, entries
+
+
+def test_prebuild_train_merges_while_a_release_is_in_flight_then_one_combined_probe(tmp_path):
+    mod, cfg, state, c, g, entries = _prebuild_setup(tmp_path)
+    cards = [_tcard("a", c["A"], news_title=""), _tcard("b", c["B"], news_title="")]
+    data = {"tasks": cards, "entries": entries}
+    a = mod.assess(data, cfg, state)
+    pb = [x for x in a.actions if x["type"] == "prebuild_train"]
+    assert len(pb) == 1 and [x["task_id"] for x in pb[0]["cards"]] == ["a", "b"], a.actions
+    assert not [x for x in a.actions if x["type"] == "release"]
+    board = _Writes()
+    by_id = {t["id"]: t for t in cards}
+    out = mod.prebuild_train(cfg, state, board, by_id, pb[0], state.data["base"])
+    assert out.startswith("поезд собран заранее:"), out
+    v = state.data["prebuilt_train"]["version"]
+    assert sorted(_git(cfg.root, "rev-list", "--parents", "-n", "1", v).split()[1:]) == sorted([c["A"], c["B"]])
+    assert _git(cfg.root, "rev-parse", f"refs/lean/trains/{v[:12]}") == v
+    assert {k: f["candidate"] for _, k, f, _ in board.writes} == {"a": v, "b": v}
+    assert state.data["releases"][f"a:{v}"]["recombined"] == 1 and state.data["releases"][f"a:{v}"]["prebuilt"]
+    # Only one pre-assembled train at a time, and the cards on V take the train path: one combined api probe.
+    on_v = [dict(t, candidate=v, version=4) for t in cards]
+    a = mod.assess({"tasks": on_v, "entries": entries}, cfg, state)
+    assert not [x for x in a.actions if x["type"] == "prebuild_train"]
+    acts = _probe_acts(a)
+    assert len(acts) == 1 and acts[0][1] == "api" and sorted(acts[0][2]) == ["a", "b"], a.actions
+    # A release run that rebuilds V later counts its recombination from zero (lean's assembly is free).
+    rel = state.data["releases"][f"a:{v}"]
+    assert int(rel.get("recombined", 0)) + (0 if rel.get("prebuilt") else 1) == 1
+
+
+def test_prebuild_train_conflict_is_remembered_and_the_normal_release_goes(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "probe_slots = 10", extra_toml=PREBUILD_TOML)
+    cfg.enforce = True
+    c, g = _train_repo(cfg.root, a_files=("same.py",), b_files=("same.py",), a_text="A\n", b_text="B\n")
+    entries = [dict(_pass(tid, c[tid.upper()], k), updated_at=_at(mod, -1)) for tid in ("a", "b") for k in ("ui", "api")]
+    state.data["base"] = {"version": c["X"], "source": "доска"}
+    cards = [_tcard("a", c["A"], news_title=""), _tcard("b", c["B"], news_title="")]
+    a = mod.assess({"tasks": cards, "entries": entries}, cfg, state)
+    pb = next(x for x in a.actions if x["type"] == "prebuild_train")
+    out = mod.prebuild_train(cfg, state, _Writes(), {t["id"]: t for t in cards}, pb, state.data["base"])
+    assert out == "поезд не собран: слияние кандидатов поезда даёт конфликты" and "prebuilt_train" not in state.data
+    a = mod.assess({"tasks": cards, "entries": entries}, cfg, state)
+    rel = [x for x in a.actions if x["type"] == "release"]
+    assert not [x for x in a.actions if x["type"] == "prebuild_train"] and len(rel) == 1 and len(rel[0]["cards"]) == 2, a.actions
+
+
+def test_prebuild_train_skips_linear_history_and_stale_base(tmp_path):
+    mod, cfg, state, c, g, entries = _prebuild_setup(tmp_path)
+    g("checkout", "-q", "a")
+    (cfg.root / "a2.py").write_text("ещё\n", encoding="utf-8")
+    g("add", "-A"); g("commit", "-q", "-m", "A2")
+    a2 = g("rev-parse", "HEAD")
+    assert "входит в" in mod.prebuild_check(cfg, [c["A"], a2], c["X"])
+    g("checkout", "-q", "main")
+    (cfg.root / "prod.py").write_text("новый выпуск\n", encoding="utf-8")
+    g("commit", "-q", "-am", "X2")
+    assert "не содержит рабочую версию" in mod.prebuild_check(cfg, [c["A"], c["B"]], g("rev-parse", "HEAD"))
+    assert mod.prebuild_check(cfg, [c["A"], c["B"]], c["X"]) == ""
+
+
+def test_prebuilt_train_rebuilt_on_an_advanced_base_keeps_the_train_path(tmp_path):
+    # The in-flight release lands after the train was pre-assembled and verified on V: the release run rebuilds
+    # V' = merge(V, X2). V' is again one combined quick probe, not the full set per card.
+    mod, cfg, state, c, g, entries = _prebuild_setup(tmp_path)
+    cards = [_tcard("a", c["A"], news_title=""), _tcard("b", c["B"], news_title="")]
+    a = mod.assess({"tasks": cards, "entries": entries}, cfg, state)
+    pb = next(x for x in a.actions if x["type"] == "prebuild_train")
+    mod.prebuild_train(cfg, state, _Writes(), {t["id"]: t for t in cards}, pb, state.data["base"])
+    v = state.data["prebuilt_train"]["version"]
+    on_v = [dict(t, candidate=v, version=4) for t in cards]
+    mod.assess({"tasks": on_v, "entries": entries}, cfg, state)
+    entries2 = [*entries, *(dict(_pass(tid, v, "api"), id=mod.probe_audit_id("api", tid, v), updated_at=_at(mod, 0))
+                            for tid in ("a", "b"))]
+    a = mod.assess({"tasks": on_v, "entries": entries2}, cfg, state)
+    assert state.data["pass_seen"]["a"]["candidate"] == v, state.data["pass_seen"]
+    g("checkout", "-q", "main")
+    (cfg.root / "prod.py").write_text("новый выпуск\n", encoding="utf-8")
+    g("commit", "-q", "-am", "X2")
+    x2 = g("rev-parse", "HEAD")
+    g("checkout", "-q", "-b", "train", v)
+    g("merge", "-q", "--no-edit", x2)
+    v2 = g("rev-parse", "HEAD")
+    state.data["base"] = {"version": x2, "source": "доска"}
+    state.data["runs"].pop("release-z-1")
+    for tid in ("a", "b"):
+        state.data["releases"][f"{tid}:{v2}"] = {"recombined": 1}
+    a = mod.assess({"tasks": [dict(t, candidate=v2, version=6) for t in cards], "entries": entries2}, cfg, state)
+    acts = _probe_acts(a)
+    assert len(acts) == 1 and acts[0][1] == "api" and sorted(acts[0][2]) == ["a", "b"], (a.actions, state.data["fast_reverify"])
