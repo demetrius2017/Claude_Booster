@@ -5174,6 +5174,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                                     "why": f"попытки выпуска исчерпаны: {clip(why_ex, 200)}"})
             elif cap_hold:
                 rec["capacity"] = cap_hold  # held by the capacity andon until the resource recovers
+                if accounts_ok and release_mode == "executor" and int(cfg.release.get("batch") or 1) > 1:
+                    eligible.append((t, cand, key, rec))  # chunked below only to pre-assemble a train (prebuild_train)
             elif release_budget <= 0 or (release_mode == "executor" and not accounts_ok):
                 rec["slot"] = True  # waits for a free release slot (or an account): the andon below tells
                 if release_budget <= 0 and accounts_ok and release_mode == "executor" and int(cfg.release.get("batch") or 1) > 1:
@@ -5409,6 +5411,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             if pb_key not in pb_refused:
                 pb_refused[pb_key] = why_pb
                 state.event("prebuild_train", cards=[x[0]["id"] for x in chunk], ok=False, why=why_pb)
+        if cap_hold:
+            continue  # the capacity andon holds every new release run; the chunk was only a pre-assembly candidate
         if release_budget <= 0:
             for *_, rec in chunk:
                 rec["slot"] = True

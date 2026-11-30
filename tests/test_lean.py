@@ -10563,3 +10563,22 @@ def test_prebuild_train_once_per_card_set_and_rolls_back_a_partial_write(tmp_pat
     assert mod2.prebuild_train(cfg2, state2, _Writes(), {t["id"]: t for t in cards2}, pb2, state2.data["base"]).startswith("поезд собран")
     a = mod2.assess(data2, cfg2, state2)  # the train bounced back to the same versions
     assert "prebuilt_train" not in state2.data and not [x for x in a.actions if x["type"] == "prebuild_train"], a.actions
+
+
+def test_prebuild_train_runs_while_the_capacity_andon_holds_releases(tmp_path):
+    mod, cfg, state = _offline(tmp_path, "probe_slots = 10",
+                               extra_toml=PREBUILD_TOML + '\n[capacity]\ncmd = "./cap.sh"\nevery_minutes = 10')
+    cfg.enforce = True
+    c, g = _train_repo(cfg.root)
+    entries = [dict(_pass(tid, c[tid.upper()], k), updated_at=_at(mod, -1)) for tid in ("a", "b") for k in ("ui", "api")]
+    state.data["base"] = {"version": c["X"], "source": "доска"}
+    _cap_script(cfg.root, """echo '{"archive": {"free": 1.3, "min": 3, "unit": "GB"}}'""")
+    mod.capacity_tick(cfg, state)
+    cards = [_tcard("a", c["A"], news_title=""), _tcard("b", c["B"], news_title="")]
+    a = mod.assess({"tasks": cards, "entries": entries}, cfg, state)
+    assert _types(a, "prebuild_train") and not _types(a, "release"), a.actions  # verification goes on, production waits
+    pb = _types(a, "prebuild_train")[0]
+    mod.prebuild_train(cfg, state, _Writes(), {t["id"]: t for t in cards}, pb, state.data["base"])
+    v = state.data["prebuilt_train"]["version"]
+    a = mod.assess({"tasks": [dict(t, candidate=v, version=4) for t in cards], "entries": entries}, cfg, state)
+    assert not _types(a, "release") and len(_probe_acts(a)) == 1, a.actions
