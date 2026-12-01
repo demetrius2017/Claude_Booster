@@ -44,7 +44,7 @@
     },
     "phase_prompt_inject": {
       "file": "templates/scripts/phase_prompt_inject.py::main",
-      "reads_from": ["external:UserPromptSubmit stdin", "external:<project>/.claude/.phase", "external:CLAUDE_BOOSTER_DELEGATE_BUDGET"],
+      "reads_from": ["external:UserPromptSubmit stdin", "external:<project>/.claude/.phase"],
       "writes_to": ["external:stdout context"],
       "called_by": ["hook:UserPromptSubmit"],
       "critical": false,
@@ -173,10 +173,10 @@
     "memory_session_start": {
       "file": "templates/scripts/memory_session_start.py::main",
       "reads_from": ["external:stdin (Claude Code JSON)", "domain:rolling_memory.build_context", "domain:rolling_memory.build_start_context", "external:~/.claude/model_balancer.json"],
-      "writes_to": ["external:stdout (additionalContext JSON)", "external:<project_root>/.claude/.delegate_counter"],
+      "writes_to": ["external:stdout (additionalContext JSON)"],
       "called_by": ["hook:SessionStart"],
       "critical": true,
-      "notes": "Entry point for session memory injection. Resets .delegate_counter, injects MODEL BALANCER routing summary + session limits. Never crashes Claude — errors logged, empty context returned."
+      "notes": "Entry point for session memory injection. Injects MODEL BALANCER routing summary + session limits. Never crashes Claude — errors logged, empty context returned."
     },
     "memory_session_end": {
       "file": "templates/scripts/memory_session_end.py::main",
@@ -305,14 +305,6 @@
       "called_by": ["hook:PreToolUse/Bash"],
       "critical": true,
       "notes": "Blocks UPDATE/DELETE/TRUNCATE on protected tables from dep_manifest.json. Enforces 'fix the producer, not the data'."
-    },
-    "delegate_gate": {
-      "file": "templates/scripts/delegate_gate.py::main",
-      "reads_from": ["external:stdin (PreToolUse JSON)", "external:.delegate_counter", "external:.claude/.phase"],
-      "writes_to": ["external:.delegate_counter", "external:~/.claude/logs/delegate_gate_decisions.jsonl", "external:~/.claude/logs/gate_bypass_attempts.jsonl"],
-      "called_by": ["hook:PreToolUse/Edit|Write|NotebookEdit|Bash|Agent|TaskCreate"],
-      "critical": false,
-      "notes": "ADVISORY by design: over-budget -> exit 0 + nudge (NOT exit 2). Budget=1 action per window; recon Bash & Reads free. Phase-aware (RECON/PLAN exempt). Auto-skips for sub-agents. Reset to 0 at session start. Teeth live in go_gate/phase_gate."
     },
     "ask_gate": {
       "file": "templates/scripts/ask_gate.py::main",
@@ -446,7 +438,7 @@
       "file": "templates/scripts/_gate_common.py",
       "reads_from": ["external:CLAUDE_HOME env", "external:agent_id/agent_type from hook JSON", "external:cwd"],
       "writes_to": ["external:~/.claude/logs/*.jsonl"],
-      "called_by": ["go_gate", "delegate_gate", "ask_gate", "dep_guard", "memory_session_start"],
+      "called_by": ["go_gate", "ask_gate", "dep_guard", "memory_session_start"],
       "critical": false,
       "notes": "Shared helpers: logs_dir(), iso_now(), append_jsonl(), walk_up_to(), project_root_from() (handles getcwd() OSError), is_subagent_context() (auto-skip gates inside sub-agents)."
     },
@@ -565,12 +557,6 @@
       "formula": "exit 0 (allow) or 2 (block); never unhandled exception",
       "enforced_in": "All gate hook main() functions",
       "on_violation": "Errors logged, fail-soft exit"
-    },
-    "INV-16": {
-      "description": "Delegate gate is ADVISORY: over-budget -> exit 0 + nudge, NOT exit 2",
-      "formula": ".delegate_counter > BUDGET -> exit 0 + additionalContext nudge",
-      "enforced_in": "templates/scripts/delegate_gate.py::main",
-      "on_violation": "Nudge injected; hard enforcement intentionally absent (teeth in go_gate/phase_gate)"
     },
     "INV-17": {
       "description": "Quota tracker reserves 15% for supervisor control traffic",

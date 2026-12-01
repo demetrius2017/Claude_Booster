@@ -106,7 +106,6 @@ That's it. Booster installs a set of rules, hooks, and slash commands into `~/.c
 |---------|--------------|----------------------|
 | `/architecture` | Generates `ARCHITECTURE.md` + `dep_manifest.json` — the "circuit board" of what connects to what | Claude edits function A and silently breaks B, C, D that depended on it |
 | `/phase` | Shows/sets the workflow phase (RECON → PLAN → IMPLEMENT → AUDIT → VERIFY → MERGE) | Editing before understanding; the phase gate enforces "diagnose before fixing" |
-| `/delegate` | Inspects/controls the delegate gate (the Lead must delegate coding, not do it inline) | The orchestrator quietly doing the work itself instead of using the right model |
 | `/lead` | Runs a supervised worker session (quota + silence detection) | Long autonomous tasks drifting or stalling with no oversight |
 | `/lean` | Task-to-release conveyor for one project: board as a state machine, one card in progress, fresh executor per card, independent UI/API probes, FAIL returns the card, one inbox of questions to people, release news | Agents re-reading rules on a timer while holds pile up and nothing reaches release |
 | `/fable` | A one-off, read-only second opinion from Fable 5 (not a full consilium) | You want one advisory sanity-check, not five agents and a report |
@@ -1047,9 +1046,9 @@ Under `~/.claude/`:
 | Path | Content |
 |------|---------|
 | `rules/*.md` | 12 rule files — anti-loop, tool strategy, pipeline phases, deploy procedures, frontend debug pipeline, institutional knowledge, error taxonomy, canary for rule-load detection, communication-style ("professor" tone), quality/Three-Nos, paired-verification (with session context injection protocol) |
-| `scripts/*.py` | 25+ Python hook scripts — memory engine + session hooks (`rolling_memory.py`, `memory_session_start.py`/`_end.py`/`_post_tool.py`), тройка enforcement (`go_gate.py`, `delegate_gate.py`), evidence gates (`verify_gate.py`, `require_evidence.py`), phase machine (`phase.py`, `phase_gate.py`, `phase_prompt_inject.py`, `preserve_plan_context.py`), plan-first enforcer (`require_task.py`), model routing (`model_balancer.py`, `model_metric_capture.py`, `model_tag_enforcer.py`), observability (`telemetry_agent_health.py`, `check_rules_loaded.py`, `check_review_ages.py`, `compact_advisor.py`), session context extractor (`session_context.py`), systemic thinking guards (`financial_dml_guard.py`, `dep_guard.py`, `arch_freshness.py`), infra (`index_reports.py`, `backup_rolling_memory.py`, `add_frontmatter.py`, `codex_worker.sh`, `codex_sandbox_worker.sh`) |
+| `scripts/*.py` | 25+ Python hook scripts — memory engine + session hooks (`rolling_memory.py`, `memory_session_start.py`/`_end.py`/`_post_tool.py`), тройка enforcement (`go_gate.py`), evidence gates (`verify_gate.py`, `require_evidence.py`), phase machine (`phase.py`, `phase_gate.py`, `phase_prompt_inject.py`, `preserve_plan_context.py`), plan-first enforcer (`require_task.py`), model routing (`model_balancer.py`, `model_metric_capture.py`, `model_tag_enforcer.py`), observability (`telemetry_agent_health.py`, `check_rules_loaded.py`, `check_review_ages.py`, `compact_advisor.py`), session context extractor (`session_context.py`), systemic thinking guards (`financial_dml_guard.py`, `dep_guard.py`, `arch_freshness.py`), infra (`index_reports.py`, `backup_rolling_memory.py`, `add_frontmatter.py`, `codex_worker.sh`, `codex_sandbox_worker.sh`) |
 | `scripts/supervisor/` | v1.2.0 Supervisor Agent — 8 modules (`supervisor.py` CLI + orchestration, `policy.py` Tier 0/1/2 engine, `quota.py` admission + circuit-breaker, `detector.py` adaptive-silence FSM, `stream_json_adapter.py` Path A runtime, `persistence.py` sqlite writers, `runtime.py` transport Protocol, `schema.sql`) + `prompts/supervisor_v1.md` Haiku escalation contract |
-| `commands/*.md` | Slash-command specifications, including `/go`, `/start`, `/handover`, `/consilium`, `/audit`, `/code-review`, `/lead`, `/update`, `/phase`, `/delegate`, `/verify-after-edit`, `/verify-flow`, `/architecture`, `/debt`, and `/gantt` |
+| `commands/*.md` | Slash-command specifications, including `/go`, `/start`, `/handover`, `/consilium`, `/audit`, `/code-review`, `/lead`, `/update`, `/phase`, `/verify-after-edit`, `/verify-flow`, `/architecture`, `/debt`, and `/gantt` |
 | `agents/*.md`, `*.json` | Agent team protocols — lifecycle, ownership schema, worktree safety, readiness gates, roadmap convention |
 | `settings.json` | Hooks wired to Claude Code, **merged** into any existing config |
 | `.booster-manifest.json` | Installer metadata — SHA-256 per file, version, for idempotency and selective rollback |
@@ -1071,7 +1070,6 @@ All commands are on-demand — their instructions load only when you invoke them
 | `/lead` | Supervised worker: spawns a `claude -p` subprocess under policy gating (Tier 0/1/2 deny-list), quota circuit-breaker, adaptive silence detection. Replaces old `/supervise`. |
 | `/update` | Mid-session auto-update: `git pull --ff-only` + `install.py --yes`. Rules and commands hot-reload immediately. Dirty tree = abort. |
 | `/phase` | Show or set workflow phase (`RECON → PLAN → IMPLEMENT → AUDIT → VERIFY → MERGE`). |
-| `/delegate` | Inspect the delegate-gate budget (Lead must delegate, not do inline work). |
 | `/verify-after-edit` | Post-edit UI verification via Chrome DevTools. |
 | `/verify-flow` | End-to-end UI flow verification. |
 | `/architecture` | Generates `ARCHITECTURE.md` + `dep_manifest.json` from codebase analysis. Map-Reduce: 4 Haiku explorers map each layer (DB, API, business logic, integrations), 1 Sonnet architect reduces into a connected system map. Supports `--update` for incremental refresh. |
@@ -1160,7 +1158,7 @@ python3 install.py [flags]
 **Session lifecycle.**
 - **SessionStart** hook: budgeted memory injection + model balancer daily decision.
 - **UserPromptSubmit** hook: phase prompt injection + compact advisor.
-- **PreToolUse** on Agent: `go_gate.py` enforces тройка pipeline — blocks coding Agent spawns during IMPLEMENT without active `/go`. `delegate_gate.py` enforces Lead-as-orchestrator pattern (budget on direct tool calls, resets on delegation).
+- **PreToolUse** on Agent: `go_gate.py` enforces тройка pipeline — blocks coding Agent spawns during IMPLEMENT without active `/go`.
 - **PreToolUse** on Bash: `verify_gate.py` scans the last 200 transcript lines for an evidence JSON block before allowing `git commit` on handover files.
 - **PostToolUse**: batches events into `memory_batch_<session>.jsonl` for the session-end extractor + model metric capture for balancer.
 - **Stop**: 3-question smart extraction + error-lesson classification (11-slug taxonomy) → promotes recurring patterns into `institutional.md`.

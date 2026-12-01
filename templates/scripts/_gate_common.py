@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared helpers for delegate_gate.py and ask_gate.py.
+"""Shared helpers for ask_gate.py and other Booster gates.
 
 Purpose:
     Both gates share byte-identical logging, timestamp, and path-walking

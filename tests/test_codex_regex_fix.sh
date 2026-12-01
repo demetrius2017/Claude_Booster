@@ -3,10 +3,9 @@
 #
 # Acceptance test for the Codex command regex fix in:
 #   model_metric_capture.py  (_match_codex_command)
-#   delegate_gate.py         (_bash_is_codex_worker)
 #
 # Artifact Contract:
-#   Both functions must correctly match real-world Codex invocations that use
+#   _match_codex_command must correctly match real-world Codex invocations that use
 #   full paths (e.g. ~/.claude/scripts/codex_worker.sh), time wrappers,
 #   pipe-based input, and stdin redirection — while rejecting false positives
 #   like grep/cat/vim/head operating on the script file itself.
@@ -14,8 +13,6 @@
 # Test structure:
 #   Section 1: _match_codex_command() — positive cases (must return correct model)
 #   Section 2: _match_codex_command() — negative cases (must return None)
-#   Section 3: _bash_is_codex_worker() — positive cases (must return True)
-#   Section 4: _bash_is_codex_worker() — negative cases (must return False)
 #   Section 5: Template/installed byte-identity check
 #   Section 6: No garbage rows in model_metrics (provider=codex-cli, bad model)
 #
@@ -31,9 +28,7 @@ trap 'rm -f "${TMPFILES[@]}" 2>/dev/null' EXIT
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MMC_TEMPLATE="$REPO_ROOT/templates/scripts/model_metric_capture.py"
-DG_TEMPLATE="$REPO_ROOT/templates/scripts/delegate_gate.py"
 MMC_INSTALLED="$HOME/.claude/scripts/model_metric_capture.py"
-DG_INSTALLED="$HOME/.claude/scripts/delegate_gate.py"
 DB="$HOME/.claude/rolling_memory.db"
 
 PASS=0
@@ -60,7 +55,7 @@ echo ""
 # ---------------------------------------------------------------------------
 # Guard: required files must exist
 # ---------------------------------------------------------------------------
-for f in "$MMC_TEMPLATE" "$DG_TEMPLATE"; do
+for f in "$MMC_TEMPLATE"; do
     if [[ ! -f "$f" ]]; then
         echo "FATAL: required file not found: $f"
         exit 2
@@ -200,110 +195,6 @@ check_match_none "MC-N4" "cat codex_worker.sh"
 echo ""
 
 # ---------------------------------------------------------------------------
-# SECTION 3: _bash_is_codex_worker() — positive cases
-#
-# Each command must return True. Uses delegate_gate from installed path,
-# falling back to template path.
-# ---------------------------------------------------------------------------
-echo "=== SECTION 3: _bash_is_codex_worker() — positive cases ==="
-echo ""
-
-# Determine which delegate_gate to use for direct function import
-if [[ -f "$DG_INSTALLED" ]]; then
-    DG_FOR_IMPORT="$DG_INSTALLED"
-else
-    DG_FOR_IMPORT="$DG_TEMPLATE"
-fi
-# Also need _gate_common — prefer installed scripts dir, fall back to template dir
-DG_SCRIPT_DIR="$(dirname "$DG_FOR_IMPORT")"
-
-check_is_codex() {
-    local id="$1"
-    local cmd="$2"
-    local expect="$3"  # "true" or "false"
-
-    local tmp
-    tmp=$(mktemp /tmp/codex_cmd.XXXXXX)
-    TMPFILES+=("$tmp")
-    printf '%s' "$cmd" > "$tmp"
-
-    local got
-    got=$(python3 - "$tmp" "$DG_FOR_IMPORT" "$DG_SCRIPT_DIR" <<'PYEOF' 2>/dev/null
-import sys, importlib.util
-gate_path = sys.argv[2]
-script_dir = sys.argv[3]
-# Add script_dir so _gate_common import works
-sys.path.insert(0, script_dir)
-spec = importlib.util.spec_from_file_location("delegate_gate", gate_path)
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-with open(sys.argv[1]) as fh:
-    cmd = fh.read()
-result = mod._bash_is_codex_worker(cmd)
-print("true" if result else "false")
-PYEOF
-)
-
-    if [[ "$got" == "$expect" ]]; then
-        pass "$id" "_bash_is_codex_worker=$got (correct) | ${cmd:0:70}"
-    else
-        fail "$id" "_bash_is_codex_worker: expected $expect, got '$got' | cmd: ${cmd:0:70}"
-    fi
-}
-
-# Full-path with time wrapper and pipe
-check_is_codex "DG-P1" \
-    "time (printf '...\\n' | ~/.claude/scripts/codex_worker.sh gpt-5.3-codex-spark) 2>&1" \
-    "true"
-
-# Full-path with time wrapper and stdin redirect
-check_is_codex "DG-P2" \
-    "time ~/.claude/scripts/codex_worker.sh gpt-5.3-codex-spark < /tmp/file 2>&1" \
-    "true"
-
-# Full-path, time, stdin redirect, pipe to tail
-check_is_codex "DG-P3" \
-    "time ~/.claude/scripts/codex_worker.sh gpt-5.3-codex < /tmp/file 2>&1 | tail -80" \
-    "true"
-
-# Bare script name
-check_is_codex "DG-P4" \
-    "codex_worker.sh gpt-5.3-codex" \
-    "true"
-
-# Bare script name with pipe
-check_is_codex "DG-P5" \
-    "echo task | codex_worker.sh gpt-5.3-codex" \
-    "true"
-
-# Full-path sandbox_worker with pipe
-check_is_codex "DG-P6" \
-    "printf 'task' | ~/.claude/scripts/codex_sandbox_worker.sh gpt-5.5" \
-    "true"
-
-echo ""
-
-# ---------------------------------------------------------------------------
-# SECTION 4: _bash_is_codex_worker() — negative cases (false positives)
-# ---------------------------------------------------------------------------
-echo "=== SECTION 4: _bash_is_codex_worker() — negative cases ==="
-echo ""
-
-# grep — false positive
-check_is_codex "DG-N1" "grep codex_worker.sh logs/" "false"
-
-# head reading script — false positive
-check_is_codex "DG-N2" "head -30 ~/.claude/scripts/codex_worker.sh 2>/dev/null" "false"
-
-# vim editing — false positive
-check_is_codex "DG-N3" "vim codex_worker.sh" "false"
-
-# cat reading — false positive
-check_is_codex "DG-N4" "cat codex_worker.sh" "false"
-
-echo ""
-
-# ---------------------------------------------------------------------------
 # SECTION 5: Template and installed copies must be byte-identical
 # ---------------------------------------------------------------------------
 echo "=== SECTION 5: Template/installed byte-identity ==="
@@ -319,15 +210,6 @@ else
     fail "SYNC-1" "model_metric_capture.py: installed copy not found at $MMC_INSTALLED"
 fi
 
-if [[ -f "$DG_INSTALLED" ]]; then
-    if diff -q "$DG_TEMPLATE" "$DG_INSTALLED" > /dev/null 2>&1; then
-        pass "SYNC-2" "delegate_gate.py: template and installed are byte-identical"
-    else
-        fail "SYNC-2" "delegate_gate.py: files DIFFER — diff $DG_TEMPLATE $DG_INSTALLED"
-    fi
-else
-    fail "SYNC-2" "delegate_gate.py: installed copy not found at $DG_INSTALLED"
-fi
 
 echo ""
 

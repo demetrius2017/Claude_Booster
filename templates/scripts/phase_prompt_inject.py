@@ -15,16 +15,10 @@ import os
 import sys
 from pathlib import Path
 
-_DELEGATE_BUDGET = os.environ.get("CLAUDE_BOOSTER_DELEGATE_BUDGET", "1")
-
 HINT = {
     "RECON":     "read-only; no Edit/Write. Use Read/Grep/Glob/WebSearch.",
     "PLAN":      "define outcome + acceptance; consilium for material high risk; no code edits.",
-    "IMPLEMENT": (
-        f"code edits via delegated agents; run tests after."
-        f" Lead: delegate coding via Agent (pair under core proportionality rule),"
-        f" budget={_DELEGATE_BUDGET} direct action per delegation window."
-    ),
+    "IMPLEMENT": "code edits allowed; delegate only useful bounded work; run affected tests after.",
     "AUDIT":     "review under core proportionality rule; PAL when required; no new code.",
     "VERIFY":    "real curl/pytest/DevTools — collect evidence.",
     "MERGE":     "git push after user acceptance; post-merge verification required.",

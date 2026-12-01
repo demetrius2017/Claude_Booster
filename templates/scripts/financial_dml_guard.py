@@ -71,7 +71,7 @@ from pathlib import Path
 from typing import Dict, FrozenSet, List, Optional, Set, Tuple
 
 # --------------------------------------------------------------------------
-# _gate_common import — same two-step pattern as delegate_gate.py
+# _gate_common import — same two-step pattern as ask_gate.py
 # --------------------------------------------------------------------------
 
 try:
