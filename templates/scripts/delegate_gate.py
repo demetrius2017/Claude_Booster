@@ -510,6 +510,12 @@ def _bash_is_supervisor_spawn(cmd: str) -> bool:
     return any(p.search(cmd) for p in SUPERVISOR_BASH_PATTERNS)
 
 
+def _is_codex_payload(data: dict) -> bool:
+    """Codex CLI hook payloads carry a turn_id and a rollout transcript under ~/.codex*/sessions."""
+    tp = str(data.get("transcript_path") or "")
+    return "turn_id" in data or ("/sessions/" in tp and "rollout-" in tp)
+
+
 def _bash_is_codex_worker(cmd: str) -> bool:
     return any(p.search(cmd) for p in CODEX_WORKER_PATTERNS)
 
@@ -666,7 +672,14 @@ def main() -> int:
         # MANDATORY: a BrokenPipe/OSError on the write must NOT degrade into a
         # non-zero exit — that would resurrect the sibling-cancellation cascade.
         try:
-            print(json.dumps({"additionalContext": _advisory_nudge(counter_val)}))
+            nudge = _advisory_nudge(counter_val)
+            if _is_codex_payload(data):
+                # Codex validates PreToolUse stdout against its own schema and reports a top-level
+                # additionalContext as "invalid pre-tool-use JSON output" on every call; the nudge
+                # is advisory, so in Codex it goes to stderr and stdout stays empty.
+                sys.stderr.write(nudge + "\n")
+            else:
+                print(json.dumps({"additionalContext": nudge}))
         except OSError:
             pass
         append_jsonl(DELEGATE_LOG_NAME, {
