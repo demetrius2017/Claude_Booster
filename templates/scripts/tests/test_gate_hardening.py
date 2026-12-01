@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Tests for delegate_gate.py / ask_gate.py hardening (2026-04-22 incident).
+"""Tests for ask_gate.py hardening (2026-04-22 incident; delegate_gate retired 2026-12-01).
 
 Purpose:
-    Prove that (a) sub-agent context auto-skips both gates, (b) the
-    `.delegate_mode=off` / `.ask_gate=off` bypass is refused when the
+    Prove that (a) sub-agent context auto-skips the gate, (b) the
+    `.ask_gate=off` bypass is refused when the
     caller is a sub-agent, (c) the stderr block message no longer
     advertises the bypass recipe, (d) every invocation appends one
     JSON line to the appropriate decision log.
@@ -31,7 +31,6 @@ import unittest
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
-DELEGATE_GATE = REPO_ROOT / "templates" / "scripts" / "delegate_gate.py"
 ASK_GATE = REPO_ROOT / "templates" / "scripts" / "ask_gate.py"
 
 
@@ -51,7 +50,6 @@ def _mk_env(tempdir: pathlib.Path, extra: dict | None = None) -> dict:
     env["HOME"] = str(tempdir)
     env["CLAUDE_HOME"] = str(tempdir / ".claude")
     # Avoid inherited bypass envs leaking into tests.
-    env.pop("CLAUDE_BOOSTER_SKIP_DELEGATE_GATE", None)
     env.pop("CLAUDE_BOOSTER_SKIP_ASK_GATE", None)
     if extra:
         env.update(extra)
@@ -81,111 +79,8 @@ def _mk_project(tempdir: pathlib.Path) -> pathlib.Path:
     return proj
 
 
-class DelegateGateTests(unittest.TestCase):
-    def test_delegate_gate_auto_skips_for_subagent(self):
-        with tempfile.TemporaryDirectory() as td:
-            td_path = pathlib.Path(td)
-            proj = _mk_project(td_path)
-            env = _mk_env(td_path)
-            payload = {
-                "tool_name": "Bash",
-                "tool_input": {"command": "echo hi"},
-                "cwd": str(proj),
-                "agent_id": "agent-001",
-                "agent_type": "general-purpose",
-                "session_id": "sess-a",
-            }
-            res = _run(DELEGATE_GATE, payload, env)
-            self.assertEqual(res.returncode, 0, msg=res.stderr)
-            self.assertEqual(res.stderr, "")
-            rows = _read_jsonl(_log_path(td_path, "delegate_gate_decisions.jsonl"))
-            self.assertEqual(len(rows), 1)
-            self.assertEqual(rows[0]["decision"], "auto_skip")
-            self.assertEqual(rows[0]["agent_id"], "agent-001")
-
-    def test_delegate_gate_blocks_lead_at_budget(self):
-        with tempfile.TemporaryDirectory() as td:
-            td_path = pathlib.Path(td)
-            proj = _mk_project(td_path)
-            # Pre-seed the counter so the *next* action exceeds budget=1.
-            (proj / ".claude" / ".delegate_counter").write_text("1\n")
-            env = _mk_env(td_path)
-            payload = {
-                "tool_name": "Bash",
-                "tool_input": {"command": "rm -rf /"},
-                "cwd": str(proj),
-                "session_id": "sess-lead-1",
-            }
-            res = _run(DELEGATE_GATE, payload, env)
-            self.assertEqual(res.returncode, 2, msg=res.stderr)
-            self.assertIn("delegate_gate", res.stderr)
-            # No bypass recipe hints in stderr.
-            self.assertNotRegex(res.stderr, r"(?i)echo\s+off")
-            self.assertNotIn(".delegate_mode", res.stderr)
-            self.assertNotIn("Disable per-repo", res.stderr)
-            rows = _read_jsonl(_log_path(td_path, "delegate_gate_decisions.jsonl"))
-            self.assertEqual(len(rows), 1)
-            self.assertEqual(rows[0]["decision"], "block")
-
-    def test_delegate_gate_bypass_honoured_for_lead(self):
-        with tempfile.TemporaryDirectory() as td:
-            td_path = pathlib.Path(td)
-            proj = _mk_project(td_path)
-            (proj / ".claude" / ".delegate_mode").write_text("off\n")
-            env = _mk_env(td_path)
-            payload = {
-                "tool_name": "Bash",
-                "tool_input": {"command": "echo hi"},
-                "cwd": str(proj),
-                "session_id": "sess-lead-2",
-            }
-            res = _run(DELEGATE_GATE, payload, env)
-            self.assertEqual(res.returncode, 0, msg=res.stderr)
-            bypass = _read_jsonl(_log_path(td_path, "gate_bypass_attempts.jsonl"))
-            self.assertEqual(len(bypass), 1)
-            self.assertEqual(bypass[0]["decision"], "bypass_honoured")
-            self.assertEqual(bypass[0]["gate"], "delegate")
-            self.assertEqual(bypass[0]["agent_id"], "")
-
-    def test_delegate_gate_bypass_refused_for_subagent(self):
-        with tempfile.TemporaryDirectory() as td:
-            td_path = pathlib.Path(td)
-            proj = _mk_project(td_path)
-            (proj / ".claude" / ".delegate_mode").write_text("off\n")
-            env = _mk_env(td_path)
-            payload = {
-                "tool_name": "Bash",
-                "tool_input": {"command": "echo hi"},
-                "cwd": str(proj),
-                "agent_id": "agent-sneaky",
-                "agent_type": "general-purpose",
-                "session_id": "sess-sub",
-            }
-            res = _run(DELEGATE_GATE, payload, env)
-            # Auto-skip takes precedence — exit 0.
-            self.assertEqual(res.returncode, 0, msg=res.stderr)
-            bypass = _read_jsonl(_log_path(td_path, "gate_bypass_attempts.jsonl"))
-            # But the refused-attempt must be logged for surveillance.
-            self.assertEqual(len(bypass), 1)
-            self.assertEqual(bypass[0]["decision"], "bypass_refused")
-            self.assertEqual(bypass[0]["agent_id"], "agent-sneaky")
-
-    def test_delegate_gate_delegation_tool_allowed(self):
-        # Sanity: TaskCreate resets the counter and is always allowed.
-        with tempfile.TemporaryDirectory() as td:
-            td_path = pathlib.Path(td)
-            proj = _mk_project(td_path)
-            env = _mk_env(td_path)
-            payload = {
-                "tool_name": "TaskCreate",
-                "tool_input": {},
-                "cwd": str(proj),
-            }
-            res = _run(DELEGATE_GATE, payload, env)
-            self.assertEqual(res.returncode, 0)
-
-
 class AskGateTests(unittest.TestCase):
+
     def test_ask_gate_auto_skips_for_subagent(self):
         with tempfile.TemporaryDirectory() as td:
             td_path = pathlib.Path(td)
@@ -373,21 +268,6 @@ class StderrHygieneTests(unittest.TestCase):
 
     FORBIDDEN_HINTS = re.compile(r"(?i)(echo\s+off|\.delegate_mode|\.ask_gate)")
 
-    def test_delegate_gate_stderr_has_no_bypass_hint(self):
-        with tempfile.TemporaryDirectory() as td:
-            td_path = pathlib.Path(td)
-            proj = _mk_project(td_path)
-            (proj / ".claude" / ".delegate_counter").write_text("1\n")
-            env = _mk_env(td_path)
-            payload = {
-                "tool_name": "Write",
-                "tool_input": {"file_path": str(proj / "src" / "x.py")},
-                "cwd": str(proj),
-            }
-            res = _run(DELEGATE_GATE, payload, env)
-            self.assertEqual(res.returncode, 2)
-            self.assertNotRegex(res.stderr, self.FORBIDDEN_HINTS)
-
     def test_ask_gate_stderr_has_no_bypass_hint(self):
         with tempfile.TemporaryDirectory() as td:
             td_path = pathlib.Path(td)
@@ -403,17 +283,13 @@ class StderrHygieneTests(unittest.TestCase):
 
 
 class JsonlValidityTests(unittest.TestCase):
+
     def test_all_log_rows_are_valid_json(self):
         with tempfile.TemporaryDirectory() as td:
             td_path = pathlib.Path(td)
             proj = _mk_project(td_path)
             env = _mk_env(td_path)
 
-            # Fire delegate gate on several paths:
-            _run(DELEGATE_GATE, {"tool_name": "Read", "tool_input": {}, "cwd": str(proj)}, env)
-            _run(DELEGATE_GATE, {"tool_name": "TaskCreate", "tool_input": {}, "cwd": str(proj)}, env)
-            _run(DELEGATE_GATE, {"tool_name": "Bash", "tool_input": {"command": "echo hi"},
-                                 "cwd": str(proj), "agent_id": "a-1"}, env)
             # Fire ask gate on several paths:
             _run(ASK_GATE, {"cwd": str(proj)}, env)
             _run(ASK_GATE, {"cwd": str(proj), "agent_id": "a-2",
@@ -422,7 +298,6 @@ class JsonlValidityTests(unittest.TestCase):
                             "messages": [{"role": "assistant", "content": "Apply patch?"}]}, env)
 
             for name in (
-                "delegate_gate_decisions.jsonl",
                 "ask_gate_decisions.jsonl",
                 "gate_bypass_attempts.jsonl",
             ):
@@ -433,49 +308,6 @@ class JsonlValidityTests(unittest.TestCase):
                     if not line.strip():
                         continue
                     json.loads(line)  # raises on bad JSON
-
-
-class LogFailSoftTests(unittest.TestCase):
-    """The gate must exit 0/2 based on policy even if log writes fail."""
-
-    def test_log_write_fails_soft_when_dir_readonly(self):
-        with tempfile.TemporaryDirectory() as td:
-            td_path = pathlib.Path(td)
-            proj = _mk_project(td_path)
-            logs_dir = td_path / ".claude" / "logs"
-            logs_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                os.chmod(logs_dir, 0o500)  # r-x only, no write
-            except OSError:
-                raise unittest.SkipTest("cannot chmod tempdir on this filesystem")
-            # Verify the chmod actually took effect: try to write a file.
-            probe = logs_dir / ".probe"
-            try:
-                probe.write_text("x")
-                probe.unlink()
-                raise unittest.SkipTest("chmod 0o500 not enforced (likely running as root)")
-            except (PermissionError, OSError):
-                pass  # good — dir is effectively read-only
-
-            env = _mk_env(td_path)
-            payload = {
-                "tool_name": "TaskCreate",  # delegation signal → allow
-                "tool_input": {},
-                "cwd": str(proj),
-            }
-            try:
-                res = _run(DELEGATE_GATE, payload, env)
-                # Exit 0 even though logging can't write — gate must not
-                # fail just because the log dir is read-only.
-                self.assertEqual(res.returncode, 0, msg=f"stderr={res.stderr!r}")
-                # stderr should be clean (no traceback).
-                self.assertNotIn("Traceback", res.stderr)
-            finally:
-                # Restore so the tempdir can be cleaned up.
-                try:
-                    os.chmod(logs_dir, stat.S_IRWXU)
-                except OSError:
-                    pass
 
 
 class FailClosedStdinTests(unittest.TestCase):
@@ -499,23 +331,11 @@ class FailClosedStdinTests(unittest.TestCase):
             self.assertEqual(res.returncode, 2, msg=f"stdin={raw!r} stderr={res.stderr!r}")
             self.assertIn("malformed hook payload", res.stderr)
             # Log must carry a block row with the right reason.
-            log_name = (
-                "delegate_gate_decisions.jsonl" if gate == DELEGATE_GATE
-                else "ask_gate_decisions.jsonl"
-            )
+            log_name = "ask_gate_decisions.jsonl"
             rows = _read_jsonl(_log_path(td_path, log_name))
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["decision"], "block")
             self.assertIn("invalid hook payload", rows[0]["reason"])
-
-    def test_delegate_gate_blocks_malformed_json(self):
-        self._assert_blocked(DELEGATE_GATE, "abc{")
-
-    def test_delegate_gate_blocks_json_array(self):
-        self._assert_blocked(DELEGATE_GATE, "[]")
-
-    def test_delegate_gate_blocks_json_string(self):
-        self._assert_blocked(DELEGATE_GATE, '"hello"')
 
     def test_ask_gate_blocks_malformed_json(self):
         self._assert_blocked(ASK_GATE, "abc{")
@@ -529,25 +349,6 @@ class FailClosedStdinTests(unittest.TestCase):
 
 class MultiSignalSubagentTests(unittest.TestCase):
     """Fix 2: either agent_id OR agent_type alone is enough to mark sub-agent."""
-
-    def test_delegate_gate_auto_skips_on_agent_type_only(self):
-        with tempfile.TemporaryDirectory() as td:
-            td_path = pathlib.Path(td)
-            proj = _mk_project(td_path)
-            env = _mk_env(td_path)
-            payload = {
-                "tool_name": "Bash",
-                "tool_input": {"command": "echo hi"},
-                "cwd": str(proj),
-                # Intentionally NO agent_id, only agent_type.
-                "agent_type": "Explore",
-                "session_id": "sess-t-only",
-            }
-            res = _run(DELEGATE_GATE, payload, env)
-            self.assertEqual(res.returncode, 0, msg=res.stderr)
-            rows = _read_jsonl(_log_path(td_path, "delegate_gate_decisions.jsonl"))
-            self.assertEqual(len(rows), 1)
-            self.assertEqual(rows[0]["decision"], "auto_skip")
 
     def test_ask_gate_auto_skips_on_agent_type_only(self):
         with tempfile.TemporaryDirectory() as td:
@@ -659,31 +460,6 @@ class TelemetryClaudeHomeTests(unittest.TestCase):
 
 class AttemptedBypassCorrelationTests(unittest.TestCase):
     """Fix 5: auto_skip + bypass_refused across log files carries a correlation flag."""
-
-    def test_delegate_gate_auto_skip_carries_attempted_bypass(self):
-        with tempfile.TemporaryDirectory() as td:
-            td_path = pathlib.Path(td)
-            proj = _mk_project(td_path)
-            (proj / ".claude" / ".delegate_mode").write_text("off\n")
-            env = _mk_env(td_path)
-            payload = {
-                "tool_name": "Bash",
-                "tool_input": {"command": "echo hi"},
-                "cwd": str(proj),
-                "agent_id": "agent-sneaky",
-                "agent_type": "general-purpose",
-                "session_id": "sess-corr",
-            }
-            res = _run(DELEGATE_GATE, payload, env)
-            self.assertEqual(res.returncode, 0, msg=res.stderr)
-
-            decisions = _read_jsonl(_log_path(td_path, "delegate_gate_decisions.jsonl"))
-            bypass = _read_jsonl(_log_path(td_path, "gate_bypass_attempts.jsonl"))
-            self.assertEqual(len(decisions), 1)
-            self.assertEqual(decisions[0]["decision"], "auto_skip")
-            self.assertTrue(decisions[0].get("attempted_bypass"))
-            self.assertEqual(len(bypass), 1)
-            self.assertEqual(bypass[0]["decision"], "bypass_refused")
 
     def test_ask_gate_auto_skip_carries_attempted_bypass(self):
         with tempfile.TemporaryDirectory() as td:

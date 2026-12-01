@@ -42,13 +42,13 @@ C4Container
         Container(model_updates, "model_auto_update.py", "Python", "Daily async same-class discovery, exact-ID qualification and guarded receipts")
         Container(balancer, "model_balancer.py", "Python", "Daily routing decision per task-category: anthropic | codex-cli | pal; pinned categories")
         Container(session_hooks, "Session Lifecycle Hooks", "Python", "memory_session_start, memory_session_end, memory_post_tool, model_metric_capture, claude_max_tracker, compact_advisor(+inject)")
-        Container(gate_hooks, "Enforcement Gate Hooks", "Python", "go_gate, verify_gate, dep_guard, financial_dml_guard, phase_gate, delegate_gate, ask_gate, require_task, model_tag_enforcer, approval_counter")
+        Container(gate_hooks, "Enforcement Gate Hooks", "Python", "go_gate, verify_gate, dep_guard, financial_dml_guard, phase_gate, ask_gate, require_task, model_tag_enforcer, approval_counter")
         Container(supervisor, "Supervisor Subsystem", "Python + asyncio", "policy → quota → detector → persistence; manages claude CLI subprocess workers; behind /lead")
         Container(cli_tools, "CLI Tools", "Python", "session_context, kpi_rework, gate_stats, phase, index_reports, telemetry_agent_health, add_frontmatter, backup_rolling_memory")
         ContainerDb(sqlite_db, "rolling_memory.db", "SQLite WAL (v8)", "agent_memory + FTS5 + model_metrics + claude_max_usage + supervisor_decisions + supervisor_quota")
         Container(balancer_json, "model_balancer.json", "JSON", "Per-day routing state; pinned categories; scheduled_changes; transitions")
-        Container(jsonl_logs, "logs/*.jsonl", "Append-only JSONL", "go_gate, delegate_gate, ask_gate, financial_dml, kpi_rework, model_metric_capture, compact_advisor, gate_bypass")
-        Container(markers, "Per-project .claude/ markers", "Files", ".phase, .go_active, .delegate_counter, .compact_recommended_<sid>")
+        Container(jsonl_logs, "logs/*.jsonl", "Append-only JSONL", "go_gate, ask_gate, financial_dml, kpi_rework, model_metric_capture, compact_advisor, gate_bypass")
+        Container(markers, "Per-project .claude/ markers", "Files", ".phase, .go_active, .compact_recommended_<sid>")
         Container(settings, "settings.json", "JSON", "Claude Code hook wiring: maps hook events to script commands (_booster namespace)")
         Container(rules, "rules/*.md", "Markdown", "Behavioral rules loaded into Claude context at session start")
         Container(commands, "commands/*.md", "Markdown", "Slash command definitions (/go, /start, /handover, /architecture, …)")
@@ -88,7 +88,7 @@ C4Container
     Rel(session_hooks, sqlite_db, "reads/writes", "agent_memory, model_metrics, claude_max_usage")
     Rel(session_hooks, balancer_json, "reads", "memory_session_start injects routing summary")
     Rel(gate_hooks, sqlite_db, "reads", "dep_manifest lookup, transcript scan")
-    Rel(gate_hooks, markers, "reads/writes", ".phase, .go_active, .delegate_counter")
+    Rel(gate_hooks, markers, "reads/writes", ".phase, .go_active")
     Rel(gate_hooks, jsonl_logs, "appends", "fail-soft telemetry per decision")
     Rel(rolling_memory, sqlite_db, "reads/writes", "agent_memory + agent_memory_fts + model_metrics")
     Rel(rolling_memory, anthropic_api, "calls", "consolidate() → claude-haiku-4-5; token counting")
@@ -140,7 +140,6 @@ C4Container
 | `verify_gate.py::main()` | stdin (PreToolUse JSON), transcript, git diff | exit 0/2, logs/verify_gate_decisions.jsonl | Claude Code PreToolUse/Bash hook | Handover verification — broken = unverified commits pass |
 | `dep_guard.py::main()` | stdin (PreToolUse JSON), dep_manifest.json, transcript | exit 0/2, logs | Claude Code PreToolUse/Edit\|Write hook | Critical-file edit guard — broken = critical files edited without review |
 | `financial_dml_guard.py::main()` | stdin (PreToolUse JSON), dep_manifest.json | exit 0/2, logs/financial_dml_guard_decisions.jsonl | Claude Code PreToolUse/Bash hook | DML protection — broken = direct data patches on protected tables |
-| `delegate_gate.py::main()` | stdin (PreToolUse JSON), .delegate_counter, .phase | .delegate_counter, logs/delegate_gate_decisions.jsonl | Claude Code PreToolUse/Edit\|Write\|Bash\|Agent\|TaskCreate hook | Delegation discipline — **advisory** (exit 0 + nudge), not hard block; auto-skips for sub-agents |
 | `ask_gate.py::main()` | stdin (Stop JSON), transcript final message | exit 0/2, logs/ask_gate_decisions.jsonl | Claude Code Stop hook | "Apply patch? / Deploy?" question-handoff blocker — broken = synthetic question stalls |
 | `supervisor.py::Supervisor.supervise()` | WorkerRuntime events, PolicyContext | db:supervisor_decisions, db:supervisor_quota | `/lead`, `/supervise` CLI | Worker management — broken = uncontrolled subprocess execution |
 | `supervisor/policy.py::evaluate()` | tool name, tool_input, PolicyContext | Decision (approve/escalate/deny) | supervisor.supervise() | Tool approval — deterministic Tier 0/1/2 + 13 deny-bash + 11 deny-path. Unknown tool → escalate |
@@ -202,7 +201,6 @@ flowchart TD
     A[Session Starts] -->|SessionStart hook| B[memory_session_start.py]
     B -->|build_context + build_start_context| C[rolling_memory.py]
     B -->|read routing summary| BJ[(model_balancer.json)]
-    B -->|reset .delegate_counter| MK[.claude/.delegate_counter]
     C -->|SELECT agent_memory + FTS5| D[(rolling_memory.db)]
     C -->|formatted markdown| E[additionalContext → Claude context]
 
@@ -240,7 +238,6 @@ flowchart TD
     B -->|Edit/Write| G[phase_gate.py]
     B -->|Agent| GO[go_gate.py]
     B -->|Agent| MT[model_tag_enforcer.py]
-    B -->|Edit/Write/Bash/Agent/TaskCreate| H[delegate_gate.py]
 
     GO -->|sub-agent ctx?| GO0{is_subagent_context}
     GO0 -->|yes| GOa[exit 0: auto-skip]
@@ -256,10 +253,6 @@ flowchart TD
     D1 -->|yes| D2[exit 2: fix producer, not data]
     D1 -->|no| D3[exit 0]
 
-    H -->|action tool?| H1{Counter > budget?}
-    H1 -->|yes| H2[exit 0 + advisory nudge — NOT hard block]
-    H1 -->|no| H3[exit 0 + increment counter]
-    H -->|delegation signal| H4[reset counter to 0, exit 0]
 ```
 
 ### Install Pipeline
@@ -341,7 +334,6 @@ flowchart TD
 | INV-13 | install.py writes are atomic: tmp + fsync + os.replace | atomic_write() | tmp cleaned up, no partial target |
 | INV-14 | Install fully succeeds or rolls back to backup | main() try/except + restore_backup() | Backup restored (exit 30/40) |
 | INV-15 | Gate hooks exit 0/2 (or fail-soft) — never crash Claude | try/except in every hook main() | Errors logged, fail-soft exit |
-| INV-16 | Delegate gate is **advisory**: over-budget → exit 0 + nudge, NOT exit 2 | delegate_gate.py decision path | Nudge injected; teeth live in go_gate/phase_gate |
 | INV-17 | QuotaTracker reserves 15% for supervisor control traffic | reserve_pct=0.15, thresholds 50%/85% | Circuit opens at 85% — worker cancelled |
 | INV-18 | /go verdict is **exit-code-only**: Verifier test exit code is PASS/FAIL, never LLM judgment | go.md Stage 4 + paired-verification contract | FAIL → classify W/V/A/E, re-spawn, hard cap 3 |
 | INV-19 | Cross-provider independence: Worker, Verifier, and diff-reviewer must not be the same provider/model | go.md Stage 3/5 routing | Same-provider pairing is a contract defect |
@@ -372,9 +364,8 @@ Claude Booster has **no DB-enforced append-only table**. The append-only contrac
 | Log file | Written by | Purpose |
 |---|---|---|
 | `go_gate_decisions.jsonl` | go_gate.py | /go enforcement audit trail |
-| `delegate_gate_decisions.jsonl` | delegate_gate.py | Delegation advisory decisions |
 | `ask_gate_decisions.jsonl` | ask_gate.py | Question-handoff block decisions |
-| `gate_bypass_attempts.jsonl` | delegate_gate.py / ask_gate.py | Bypass-marker audit |
+| `gate_bypass_attempts.jsonl` | ask_gate.py | Bypass-marker audit |
 | `financial_dml_guard_decisions.jsonl` | financial_dml_guard.py | DML block audit |
 | `model_metric_capture_sample.jsonl` | model_metric_capture.py | One no-usage sample per UTC day |
 | `compact_advisor.jsonl` | compact_advisor.py | Compact-threshold events |
@@ -395,6 +386,7 @@ Claude Booster has **no DB-enforced append-only table**. The append-only contrac
 | 2026-05-05 | generated | Initial architecture document from /architecture command | generated |
 | 2026-05-09 | pending | delegate_gate: phase-aware exemption (RECON/PLAN bypass budget) + fixed ^ anchor in RECON_BASH_PATTERNS | session |
 | 2026-06-13 | pending | **Major /architecture --update**: added /go six-stage pipeline + go_gate + .go_active marker; model_balancer (decide/get_routing) + model_metric_capture + claude_max_tracker + model_metrics/claude_max_usage tables (schema v6→v8); kpi_rework (record/report) + kpi_rework.jsonl; Codex bridge (install_codex_bridge, exit-50 isolation, booster-command skill); supervisor reframed behind /lead; ask_gate + model_tag_enforcer hooks; PAL MCP + Codex CLI providers; append-only re-scoped to JSONL logs; INV-18..22 added; delegate_gate corrected to advisory (INV-16). | Architect (/architecture) |
+| 2026-12-01 | pending | delegate_gate retired: hook, /delegate command, Codex wrappers, counter reset, telemetry signal, INV-16 and their tests removed; IMPLEMENT phase hint no longer demands delegation | session |
 | 2026-07-31 | pending | Added `fable-identity` helper skill and deterministic identity injection in the canonical Fable wrapper; bridge now distinguishes helper skills from command aliases; INV-23 added. | session |
 
 ## Verified same-class model updates (2026-09-27)

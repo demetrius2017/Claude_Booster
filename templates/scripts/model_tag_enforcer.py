@@ -183,7 +183,7 @@ _SKIP_ENV = "CLAUDE_BOOSTER_SKIP_MODEL_TAG_ENFORCER"
 # Decision log name
 ENFORCER_LOG_NAME = "model_tag_enforcer_decisions.jsonl"
 
-# Decision constants (parallel to _gate_common.DECISION_* for delegate_gate)
+# Decision constants (parallel to _gate_common.DECISION_*)
 DECISION_ADVISORY_CODEX = "advisory_codex"
 DECISION_ALLOW_STRONGER = "allow_stronger_override"
 DECISION_BLOCK_TIER = "block_tier_mismatch"

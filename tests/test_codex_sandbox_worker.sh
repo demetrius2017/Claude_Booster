@@ -81,10 +81,6 @@ assert_files_identical "codex_sandbox_worker.sh in sync" \
     "$TMPL_SCRIPTS/codex_sandbox_worker.sh" \
     "$INSTALLED_SCRIPTS/codex_sandbox_worker.sh"
 
-assert_files_identical "delegate_gate.py in sync" \
-    "$TMPL_SCRIPTS/delegate_gate.py" \
-    "$INSTALLED_SCRIPTS/delegate_gate.py"
-
 assert_files_identical "model_metric_capture.py in sync" \
     "$TMPL_SCRIPTS/model_metric_capture.py" \
     "$INSTALLED_SCRIPTS/model_metric_capture.py"
@@ -112,54 +108,6 @@ if echo "$STDERR_OUTPUT" | grep -qi "usage:"; then
 else
     fail "no-args stderr contains 'usage:'" "'usage:' in stderr" "got: $STDERR_OUTPUT"
 fi
-
-# ─────────────────────────────────────────────────────────────
-echo ""
-echo "=== Section 4: delegate_gate.py pattern recognition ==="
-
-run_dg_test() {
-    local label="$1"
-    local cmd="$2"
-    local expect="$3"   # "true" or "false"
-
-    RESULT=$(python3 - "$cmd" "$expect" <<'PYEOF'
-import sys
-
-cmd    = sys.argv[1]
-expect = sys.argv[2]   # "true" or "false"
-
-# Add templates/scripts to sys.path so _gate_common and other local imports resolve.
-scripts_dir = "/Users/dmitrijnazarov/Projects/Claude_Booster/templates/scripts"
-if scripts_dir not in sys.path:
-    sys.path.insert(0, scripts_dir)
-
-src = open(f"{scripts_dir}/delegate_gate.py").read()
-g = {"__name__": "delegate_gate_test", "__file__": f"{scripts_dir}/delegate_gate.py"}
-exec(compile(src, "delegate_gate.py", "exec"), g)
-
-fn = g["_bash_is_codex_worker"]
-result = fn(cmd)
-got = "true" if result else "false"
-if got == expect:
-    print("PASS")
-else:
-    print(f"FAIL: _bash_is_codex_worker({cmd!r}) = {got}, expected {expect}")
-PYEOF
-    )
-
-    if [[ "$RESULT" == "PASS" ]]; then
-        pass "$label"
-    else
-        fail "$label" "result=$expect" "$RESULT"
-    fi
-}
-
-run_dg_test "codex_sandbox_worker.sh gpt-5.3-codex → True"            "codex_sandbox_worker.sh gpt-5.3-codex"              "true"
-run_dg_test "codex_sandbox_worker.sh gpt-5.5 → True"                  "codex_sandbox_worker.sh gpt-5.5"                    "true"
-run_dg_test "pipe | codex_sandbox_worker.sh gpt-5.3-codex → True"     "printf '%s' 'task' | codex_sandbox_worker.sh gpt-5.3-codex" "true"
-run_dg_test "grep codex_sandbox_worker.sh logs/ → False"               "grep codex_sandbox_worker.sh logs/"                 "false"
-run_dg_test "vim codex_sandbox_worker.sh → False"                      "vim codex_sandbox_worker.sh"                        "false"
-run_dg_test "cat codex_sandbox_worker.sh → False"                      "cat codex_sandbox_worker.sh"                        "false"
 
 # ─────────────────────────────────────────────────────────────
 echo ""

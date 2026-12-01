@@ -89,7 +89,7 @@ _RE_CODEX_CATEGORY = re.compile(r'(?:^|\s)CLAUDE_BOOSTER_TASK_CATEGORY=([a-z_]+)
 # Anchor `[/;&|]` matches path separator (full-path invocations like
 # ~/.claude/scripts/codex_worker.sh) and shell operators. Model charset
 # `[a-zA-Z][a-zA-Z0-9._-]*` stops at shell metacharacters.
-# Keep in sync with delegate_gate.py CODEX_WORKER_PATTERNS.
+# Codex worker invocation patterns (delegate_gate retired 2026-12-01).
 _RE_CODEX_WORKER = re.compile(
     r'(?:^|[/;&|])\s*codex_worker\.sh\s+([a-zA-Z][a-zA-Z0-9._-]*)',
 )
