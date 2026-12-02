@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Cheap first pass of a loop wake: a fresh, memoryless cheap model decides whether the wake needs the main agent.
+"""Cheap first pass of a loop wake: a fresh cheap model asks the main agent a new question about the loop's goal.
 
 Purpose
 -------
-A loop tick that wakes the main (expensive, long-context) agent only to run the same narrow check misses what the
-check does not look at and pays for the whole context every time. Here a cheap model with no history looks at the
-project's probe output through a lens that changes on every tick and returns either nothing or one concrete question.
+A loop tick that re-runs the same narrow check in the main (long-context) agent keeps seeing only what it already
+looks for. Here a cheap model with no history of the work looks at the probe output through a lens that changes on
+every tick and always asks the main agent ONE new, concrete question within the goal: it does not judge whether all
+is well (that judgement is the main agent's). Its last questions are kept so it does not repeat itself.
 
 Contract
 --------
 Input  : ``--cwd PROJECT --goal TEXT`` plus optional ``--probe CMD`` (else the one-line command in
          ``PROJECT/.claude/loop_probe`` when present), ``--model`` (default ``haiku``), ``--timeout`` seconds.
-Output : stdout ``NOTHING`` or the question text; exit 0. A failure prints ``TRIAGE FAILED: <why>`` and exits 2,
+Output : stdout ``[линза: X] question``; exit 0. A failure prints ``TRIAGE FAILED: <why>`` and exits 2,
          so the caller falls back to its own full check.
 Model  : ``claude -p`` without MCP servers, read-only tools (Read, Grep, Glob), project settings only.
 
@@ -43,6 +44,7 @@ LENSES = (
 )
 PROBE_CHARS = 8000
 QUESTION_CHARS = 900
+HISTORY = 8
 
 
 def _state_file(project: Path) -> Path:
@@ -52,17 +54,34 @@ def _state_file(project: Path) -> Path:
     return base / (hashlib.sha256(str(project).encode()).hexdigest()[:24] + ".json")
 
 
-def _next_lens(project: Path) -> tuple[int, str]:
-    path = _state_file(project)
+def _load(project: Path) -> dict:
     try:
-        count = int(json.loads(path.read_text(encoding="utf-8")).get("count", 0))
-    except (OSError, ValueError, AttributeError):
-        count = 0
+        data = json.loads(_state_file(project).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save(project: Path, data: dict) -> None:
+    path = _state_file(project)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"count": count + 1}), encoding="utf-8")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
-    return count % len(LENSES), LENSES[count % len(LENSES)]
+
+
+def _next_lens(project: Path) -> tuple[int, str, list[str]]:
+    data = _load(project)
+    count = int(data.get("count", 0)) if str(data.get("count", 0)).isdigit() else 0
+    asked = [str(q) for q in data.get("asked", []) if q][-HISTORY:]
+    _save(project, {"count": count + 1, "asked": asked})
+    return count % len(LENSES), LENSES[count % len(LENSES)], asked
+
+
+def _remember(project: Path, question: str) -> None:
+    data = _load(project)
+    data["asked"] = ([str(q) for q in data.get("asked", []) if q] + [question])[-HISTORY:]
+    _save(project, data)
 
 
 def _probe(project: Path, command: str | None, timeout: float) -> str:
@@ -79,19 +98,22 @@ def _probe(project: Path, command: str | None, timeout: float) -> str:
     return text.strip()[:PROBE_CHARS] or "(проба ничего не вывела)"
 
 
-def _prompt(goal: str, lens: str, probe: str) -> str:
+def _prompt(goal: str, lens: str, probe: str, asked: list[str]) -> str:
+    previous = "\n".join(f"- {q}" for q in asked) or "- (пока не было)"
     return (
-        "Ты — дешёвый первый проход будильника. У тебя нет истории: смотри на проект свежим взглядом.\n"
+        "Ты — будильник главного агента. Главный агент давно в работе и привык смотреть на одно и то же; твоя задача — "
+        "раскачать его новым вопросом. Ты не решаешь, всё ли в порядке, и не проверяешь сам: ты спрашиваешь.\n"
         f"Цель петли, заданная владельцем: {goal}\n"
-        f"Линза этого прохода (смотри прежде всего через неё): {lens}\n\n"
-        "Вывод пробы проекта (отклонения от нормы; «OK» — проба ничего не нашла):\n"
+        f"Линза этого прохода (вопрос — через неё): {lens}\n\n"
+        "Вывод пробы проекта (отклонения от нормы; «OK» — проба ничего не нашла; это лишь подсказка, не граница):\n"
         f"<probe>\n{probe}\n</probe>\n\n"
-        "Можешь читать файлы проекта (Read, Grep, Glob), чтобы проверить догадку. Ничего не меняй и не запускай.\n"
-        "Реши: нужна ли сейчас работа главного агента. Будить его дорого — только если есть конкретное дело.\n"
-        "Ответь ОДНИМ JSON-объектом и ничем больше:\n"
-        '{"action": "none"} — всё в порядке или уже решается;\n'
-        '{"action": "ask", "question": "..."} — один конкретный вопрос или поручение главному агенту: что именно, '
-        "где (идентификатор, файл, карточка), почему это отклонение и что проверить первым. Язык — язык цели.\n"
+        f"Твои прошлые вопросы — не повторяй ни их, ни их угол:\n{previous}\n\n"
+        "Можешь читать файлы проекта (Read, Grep, Glob), чтобы найти конкретный предмет: карточку, задачу, исследование, "
+        "вопрос людям, файл, запись журнала. Ничего не меняй и не запускай.\n"
+        "Задай ОДИН вопрос в пределах цели: конкретный предмет (идентификатор, файл, карточка), что в нём может быть не "
+        "так или непонятно и что главному агенту проверить первым. Вопрос должен заставить посмотреть туда, куда он "
+        "обычно не смотрит. Язык — язык цели.\n"
+        'Ответь ОДНИМ JSON-объектом и ничем больше: {"question": "..."}\n'
     )
 
 
@@ -102,23 +124,23 @@ def _extract(text: str) -> dict:
             value, _ = decoder.raw_decode(text, start)
         except ValueError:
             continue
-        if isinstance(value, dict) and value.get("action") in ("none", "ask"):
+        if isinstance(value, dict) and str(value.get("question") or "").strip():
             return value
-    raise ValueError("no {action: none|ask} object in the model answer")
+    raise ValueError("no {question: ...} object in the model answer")
 
 
 def triage(project: Path, goal: str, probe_cmd: str | None, model: str, timeout: float) -> str:
     claude = os.environ.get("LOOP_TRIAGE_CLAUDE") or shutil.which("claude")
     if not claude:
         raise RuntimeError("claude executable not found")
-    _, lens = _next_lens(project)
+    _, lens, asked = _next_lens(project)
     probe = _probe(project, probe_cmd, min(timeout / 2, 120))
     command = [claude, "-p", "--model", model, "--output-format", "json",
                "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "project",
                "--allowedTools", "Read,Grep,Glob"]
     env = {**os.environ, "BOOSTER_HARNESS2_CHILD": "1", "BROWSER": "true"}
     try:
-        done = subprocess.run(command, input=_prompt(goal, lens, probe), cwd=project, capture_output=True,
+        done = subprocess.run(command, input=_prompt(goal, lens, probe, asked), cwd=project, capture_output=True,
                               text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"model did not answer in {timeout:.0f} s") from exc
@@ -128,12 +150,8 @@ def triage(project: Path, goal: str, probe_cmd: str | None, model: str, timeout:
         text = str(json.loads(done.stdout).get("result") or "")
     except ValueError:
         text = done.stdout
-    answer = _extract(text)
-    if answer["action"] == "none":
-        return "NOTHING"
-    question = " ".join(str(answer.get("question") or "").split())[:QUESTION_CHARS]
-    if not question:
-        raise RuntimeError("action ask without a question")
+    question = " ".join(str(_extract(text)["question"]).split())[:QUESTION_CHARS]
+    _remember(project, question)
     return f"[линза: {lens.split(':')[0]}] {question}"
 
 

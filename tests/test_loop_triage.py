@@ -1,4 +1,4 @@
-"""Cheap first pass of a loop wake: verdicts, lens rotation, probe input, failures, and the Codex runner skip."""
+"""Cheap first pass of a loop wake: always a question, lens rotation, no repeats, probe input, failures, Codex queue."""
 from __future__ import annotations
 
 import json
@@ -45,38 +45,44 @@ def _triage(tmp_path: Path, env: dict[str, str], *extra: str) -> subprocess.Comp
                           env=env, text=True, capture_output=True, timeout=30)
 
 
-def test_none_verdict_prints_nothing_and_model_is_cheap_and_isolated(tmp_path: Path) -> None:
-    exe, log = _fake_claude(tmp_path, '{"action": "none"}')
-    done = _triage(tmp_path, _env(tmp_path, exe, log), "--probe", "echo LAB IDLE: queue empty")
+Q = '{"question": "Card A: why is it still open?"}'
+
+
+def test_always_a_question_and_model_is_cheap_and_isolated(tmp_path: Path) -> None:
+    exe, log = _fake_claude(tmp_path, Q)
+    done = _triage(tmp_path, _env(tmp_path, exe, log), "--probe", "echo OK")
     assert done.returncode == 0, done.stdout + done.stderr
-    assert done.stdout.strip() == "NOTHING"
+    assert done.stdout.strip().endswith("Card A: why is it still open?")
     call = json.loads(log.read_text(encoding="utf-8").splitlines()[0])
     argv = call["argv"]
     assert argv[argv.index("--model") + 1] == "haiku"
     assert "--strict-mcp-config" in argv and argv[argv.index("--allowedTools") + 1] == "Read,Grep,Glob"
-    assert "LAB IDLE: queue empty" in call["prompt"] and "check the line" in call["prompt"]
+    assert "OK" in call["prompt"] and "check the line" in call["prompt"]
+    assert '"action"' not in call["prompt"], "the model must not be offered a do-nothing verdict"
 
 
-def test_ask_verdict_returns_the_question_with_its_lens(tmp_path: Path) -> None:
-    exe, log = _fake_claude(tmp_path, 'Here: {"action": "ask", "question": "Card X waits for rejected Y - detach?"} done')
+def test_question_is_extracted_with_its_lens(tmp_path: Path) -> None:
+    exe, log = _fake_claude(tmp_path, 'Here: {"question": "Card X waits for rejected Y - detach?"} done')
     done = _triage(tmp_path, _env(tmp_path, exe, log))
     assert done.returncode == 0
     assert done.stdout.strip().endswith("Card X waits for rejected Y - detach?")
     assert done.stdout.startswith("[линза: ")
 
 
-def test_lens_rotates_between_ticks(tmp_path: Path) -> None:
-    exe, log = _fake_claude(tmp_path, '{"action": "none"}')
+def test_lens_rotates_and_past_questions_are_shown(tmp_path: Path) -> None:
+    exe, log = _fake_claude(tmp_path, Q)
     env = _env(tmp_path, exe, log)
     for _ in range(3):
         assert _triage(tmp_path, env).returncode == 0
     lenses = [json.loads(line)["prompt"].split("Линза этого прохода", 1)[1].splitlines()[0]
               for line in log.read_text(encoding="utf-8").splitlines()]
     assert len(set(lenses)) == 3
+    prompts = [json.loads(line)["prompt"] for line in log.read_text(encoding="utf-8").splitlines()]
+    assert "Card A: why is it still open?" not in prompts[0] and "Card A: why is it still open?" in prompts[2]
 
 
 def test_project_probe_file_is_used_when_no_probe_flag(tmp_path: Path) -> None:
-    exe, log = _fake_claude(tmp_path, '{"action": "none"}')
+    exe, log = _fake_claude(tmp_path, Q)
     project = tmp_path / "project"
     (project / ".claude").mkdir(parents=True)
     (project / ".claude" / "loop_probe").write_text("echo FROM-PROJECT-PROBE\n", encoding="utf-8")
@@ -88,7 +94,7 @@ def test_failures_exit_2_so_the_caller_falls_back(tmp_path: Path) -> None:
     exe, log = _fake_claude(tmp_path, "no json here")
     bad = _triage(tmp_path, _env(tmp_path, exe, log))
     assert bad.returncode == 2 and bad.stdout.startswith("TRIAGE FAILED")
-    exe2, log2 = _fake_claude(tmp_path, '{"action": "none"}', exit_code=7)
+    exe2, log2 = _fake_claude(tmp_path, Q, exit_code=7)
     crashed = _triage(tmp_path, _env(tmp_path, exe2, log2))
     assert crashed.returncode == 2 and "exit 7" in crashed.stdout
 
@@ -117,19 +123,8 @@ def _wait_terminal(env: dict[str, str], project: Path, timeout: float = 20) -> d
     raise AssertionError("loop did not finish")
 
 
-def test_codex_loop_skips_the_queue_when_triage_says_nothing(tmp_path: Path) -> None:
-    project, env, qlog = _codex_env(tmp_path, '{"action": "none"}')
-    started = subprocess.run([sys.executable, str(LOOP), "start", "1s", "--thread", "t-1", "--max-wakes", "2",
-                              "--triage-goal", "watch the line", "--cwd", str(project)],
-                             env=env, text=True, capture_output=True, timeout=10)
-    assert started.returncode == 0, started.stderr
-    state = _wait_terminal(env, project)
-    assert state["status"] == "completed" and state["attempts"] == 2
-    assert not qlog.exists(), "the Codex thread was woken although the triage found nothing"
-
-
 def test_codex_loop_queues_the_triage_question(tmp_path: Path) -> None:
-    project, env, qlog = _codex_env(tmp_path, '{"action": "ask", "question": "Release R failed: rerun?"}')
+    project, env, qlog = _codex_env(tmp_path, '{"question": "Release R failed: rerun?"}')
     started = subprocess.run([sys.executable, str(LOOP), "start", "1s", "--thread", "t-2", "--max-wakes", "1",
                               "--triage-goal", "watch the line", "--cwd", str(project)],
                              env=env, text=True, capture_output=True, timeout=10)
