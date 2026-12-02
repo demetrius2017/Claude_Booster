@@ -1,4 +1,4 @@
-"""Cheap first pass of a loop wake: always a question, lens rotation, no repeats, probe input, failures, Codex queue."""
+"""Loop wake text: the goal restated anew each time, angle rotation, no repeats, optional probe, failures, Codex queue."""
 from __future__ import annotations
 
 import json
@@ -45,10 +45,10 @@ def _triage(tmp_path: Path, env: dict[str, str], *extra: str) -> subprocess.Comp
                           env=env, text=True, capture_output=True, timeout=30)
 
 
-Q = '{"question": "Card A: why is it still open?"}'
+Q = '{"text": "Card A: why is it still open?"}'
 
 
-def test_always_a_question_and_model_is_cheap_and_isolated(tmp_path: Path) -> None:
+def test_goal_is_restated_by_a_cheap_toolless_model(tmp_path: Path) -> None:
     exe, log = _fake_claude(tmp_path, Q)
     done = _triage(tmp_path, _env(tmp_path, exe, log), "--probe", "echo OK")
     assert done.returncode == 0, done.stdout + done.stderr
@@ -56,25 +56,24 @@ def test_always_a_question_and_model_is_cheap_and_isolated(tmp_path: Path) -> No
     call = json.loads(log.read_text(encoding="utf-8").splitlines()[0])
     argv = call["argv"]
     assert argv[argv.index("--model") + 1] == "haiku"
-    assert "--strict-mcp-config" in argv and argv[argv.index("--allowedTools") + 1] == "Read,Grep,Glob"
+    assert "--strict-mcp-config" in argv and argv[argv.index("--tools") + 1] == ""
     assert "OK" in call["prompt"] and "check the line" in call["prompt"]
-    assert '"action"' not in call["prompt"], "the model must not be offered a do-nothing verdict"
 
 
-def test_question_is_extracted_with_its_lens(tmp_path: Path) -> None:
-    exe, log = _fake_claude(tmp_path, 'Here: {"question": "Card X waits for rejected Y - detach?"} done')
+def test_text_is_extracted_with_its_angle(tmp_path: Path) -> None:
+    exe, log = _fake_claude(tmp_path, 'Here: {"text": "Card X waits for rejected Y - detach?"} done')
     done = _triage(tmp_path, _env(tmp_path, exe, log))
     assert done.returncode == 0
     assert done.stdout.strip().endswith("Card X waits for rejected Y - detach?")
-    assert done.stdout.startswith("[линза: ")
+    assert done.stdout.startswith("[угол: ")
 
 
-def test_lens_rotates_and_past_questions_are_shown(tmp_path: Path) -> None:
+def test_angle_rotates_and_past_wordings_are_shown(tmp_path: Path) -> None:
     exe, log = _fake_claude(tmp_path, Q)
     env = _env(tmp_path, exe, log)
     for _ in range(3):
         assert _triage(tmp_path, env).returncode == 0
-    lenses = [json.loads(line)["prompt"].split("Линза этого прохода", 1)[1].splitlines()[0]
+    lenses = [json.loads(line)["prompt"].split("Угол этого раза", 1)[1].splitlines()[0]
               for line in log.read_text(encoding="utf-8").splitlines()]
     assert len(set(lenses)) == 3
     prompts = [json.loads(line)["prompt"] for line in log.read_text(encoding="utf-8").splitlines()]
@@ -124,7 +123,7 @@ def _wait_terminal(env: dict[str, str], project: Path, timeout: float = 20) -> d
 
 
 def test_codex_loop_queues_the_triage_question(tmp_path: Path) -> None:
-    project, env, qlog = _codex_env(tmp_path, '{"question": "Release R failed: rerun?"}')
+    project, env, qlog = _codex_env(tmp_path, '{"text": "Release R failed: rerun?"}')
     started = subprocess.run([sys.executable, str(LOOP), "start", "1s", "--thread", "t-2", "--max-wakes", "1",
                               "--triage-goal", "watch the line", "--cwd", str(project)],
                              env=env, text=True, capture_output=True, timeout=10)

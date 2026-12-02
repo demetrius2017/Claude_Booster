@@ -1,19 +1,20 @@
 ---
-description: Periodic wake-ups whose first pass is a fresh cheap model that asks the main agent a new question each time
+description: Periodic wake-ups whose wording a cheap model rewrites from the goal each time, so the main agent does not habituate
 argument-hint: 'INTERVAL GOAL… | status | stop'
 ---
 
 # Loop
 
-A loop tick must not re-run the same narrow check in the main (expensive, long-context) agent: that check sees only
-what it already looks for, and an idle system — nothing changes — slips past it. Every tick therefore starts with
-`loop_triage.py`: a fresh cheap model (Haiku by default) reads the project's probe output through a lens that rotates
-on every tick (idle, loops, questions to people, task logic, false statuses, money, failures) and always asks the main
-agent ONE new, concrete question within the goal. It does not judge whether all is well — its job is to shake the main
-agent out of its habitual check; its last 8 questions are kept so it does not repeat an angle.
+Waking the main agent with the same sentence every time makes it habituate: it re-runs the narrowest check that
+satisfies familiar words and stops noticing the rest. A person's message works better because it is new each time.
+So every wake's text comes from `loop_triage.py`: a cheap model (Haiku by default, no tools) reads the goal the user
+set and restates it — same strategic intent, different words, angle and first step. Ten generic angles rotate (the
+owner's eyes, the opposite proof, silence, the skeptic, the newcomer, cost, long-untouched parts, people, tomorrow,
+the dullest explanation); the last 8 wordings are kept so none repeats. It knows nothing of the project's domain, so
+the loop works in any session.
 
-The probe is the project's own anomaly check: `--probe CMD`, or the one-line command in `PROJECT/.claude/loop_probe`.
-It should print deviations from normal (idle queues, stuck holds, failed releases, owner asks), not recent changes.
+Optional context: `--probe CMD`, or the one-line command in `PROJECT/.claude/loop_probe`; its short output only helps
+make the wording concrete.
 
 ## Claude Code session (this harness)
 
@@ -25,15 +26,15 @@ The waker is the session's own `ScheduleWakeup` (an outside process cannot type 
 2. On every wake, first run
    `python3 ~/.claude/scripts/loop_triage.py --cwd <project> --goal "<GOAL…>"` (add `--probe` if the project has no
    `.claude/loop_probe`).
-3. Work the question fully (it names the object and the first thing to check), answer it to the user in a few
-   lines, fix what it uncovers, then reschedule (`noop: true` only if the answer changed nothing). `TRIAGE FAILED` →
-   do the full check yourself this tick and say the triage failed.
+3. Treat the printed text as the user's new message for this wake: work it fully, answer in a few lines, fix what it
+   uncovers, then reschedule (`noop: true` only if nothing changed). `TRIAGE FAILED` → work the plain goal and say the
+   rewording failed.
 4. Stop only when the user says so (`stop: true`). There is no wake cap unless the user asks for one.
 
 ## Codex thread
 
 An outside scheduler queues a message into exactly one explicit thread; with a triage goal the message is the cheap
-model's new question for that wake:
+model's new wording of that goal for each wake:
 
 ```sh
 python3 ~/.claude/scripts/codex_loop.py start 30m --thread <uuid> --triage-goal "<goal>" [--triage-probe CMD]
