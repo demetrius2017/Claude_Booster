@@ -1,35 +1,54 @@
 ---
-description: Schedule bounded, external wake-ups for one explicit Codex thread
-argument-hint: 'INTERVAL --thread UUID | status | stop'
+description: Periodic wake-ups whose first pass is a fresh cheap model that decides what (if anything) the main agent must do
+argument-hint: 'INTERVAL GOAL… | status | stop'
 ---
 
 # Loop
 
-Use `$loop`, or legacy `/prompts:loop`; neither is a guaranteed native `/loop`
-slash command. This is a bounded scheduler, not an invitation for the model to
-wait or poll: Python sleeps outside the conversation and sends a queue message
-to exactly the supplied existing thread after each full interval.
+A loop tick must not re-run the same narrow check in the main (expensive, long-context) agent: that check sees only
+what it already looks for, and an idle system — nothing changes — slips past it. Every tick therefore starts with
+`loop_triage.py`: a fresh, memoryless cheap model (Haiku by default) reads the project's probe output through a lens
+that rotates on every tick (idle, loops, questions to people, task logic, false statuses, money, failures) and returns
+either `NOTHING` or one concrete question for the main agent.
 
-Route commands directly to the installed runner:
+The probe is the project's own anomaly check: `--probe CMD`, or the one-line command in `PROJECT/.claude/loop_probe`.
+It should print deviations from normal (idle queues, stuck holds, failed releases, owner asks), not recent changes.
+
+## Claude Code session (this harness)
+
+The waker is the session's own `ScheduleWakeup` (an outside process cannot type into a running Desktop session).
+`/loop 20m <goal>` without status/stop means:
+
+1. Schedule the next wake: `ScheduleWakeup(delaySeconds=INTERVAL, prompt="/loop INTERVAL GOAL…")`. Keep the interval
+   under the prompt-cache TTL (1 h) so each wake reads the context from cache.
+2. On every wake, first run
+   `python3 ~/.claude/scripts/loop_triage.py --cwd <project> --goal "<GOAL…>"` (add `--probe` if the project has no
+   `.claude/loop_probe`).
+3. `NOTHING` → one line to the user, reschedule with `noop: true`, end the turn. A question → work it fully (the
+   question names the object and the first thing to check), then reschedule. `TRIAGE FAILED` → do the full check
+   yourself this tick and say the triage failed.
+4. Stop only when the user says so (`stop: true`). There is no wake cap unless the user asks for one.
+
+## Codex thread
+
+An outside scheduler queues a message into exactly one explicit thread; with a triage goal a `NOTHING` verdict skips
+the queue entirely, so the Codex thread is not woken for nothing:
 
 ```sh
-python3 ~/.claude/scripts/codex_loop.py start 30m --thread <uuid>
+python3 ~/.claude/scripts/codex_loop.py start 30m --thread <uuid> --triage-goal "<goal>" [--triage-probe CMD]
 python3 ~/.claude/scripts/codex_loop.py status
 python3 ~/.claude/scripts/codex_loop.py stop
 ```
 
-`start` requires `INTERVAL` (`30s`, `30m`, or `2h`) and `--thread`; it never
-infers the latest thread. Optional flags are `--message TEXT`, `--max-wakes N`
-(default 8), `--queue-timeout SECONDS`, and `--cwd PATH`. The deterministic
-default message asks the thread to inspect and continue only if useful. First
-wake is after one complete interval. `status` never invokes Codex. `stop` is
-idempotent; during an in-flight queue it requests a cooperative stop and lets
-the bounded queue timeout settle the child.
+`start` requires `INTERVAL` (`30s`, `30m`, or `2h`) and `--thread`; it never infers the latest thread. Optional flags
+are `--message TEXT` (used without a triage goal and as the fallback when the triage fails), `--max-wakes N`
+(default 8; skipped wakes count), `--queue-timeout SECONDS`, and `--cwd PATH`. First wake is after one complete
+interval. `status` never invokes Codex. `stop` is idempotent; during an in-flight queue it requests a cooperative stop
+and lets the bounded queue timeout settle the child.
 
-A queue timeout is terminal locally and is never retried automatically. The
-remote server may nevertheless have accepted the wake before the local timeout,
-so that boundary has at-least-once delivery ambiguity.
+A queue timeout is terminal locally and is never retried automatically. The remote server may nevertheless have
+accepted the wake before the local timeout, so that boundary has at-least-once delivery ambiguity.
 
-State is project-bound outside the repository, owner-only, atomically written,
-and retained after completion/failure/stop. A corrupt, insecure, stale-active,
-or already-live state is a loud blocker rather than something to overwrite.
+State is project-bound outside the repository, owner-only, atomically written, and retained after
+completion/failure/stop. A corrupt, insecure, stale-active, or already-live state is a loud blocker rather than
+something to overwrite.
