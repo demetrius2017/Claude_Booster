@@ -280,6 +280,16 @@ def _strip_code(text: str) -> str:
     return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(">"))
 
 
+QUEUE_TTL_DAYS = 7
+
+
+def service_text(text: str) -> bool:
+    """Machine output or a note, not a question to a person: JSON/array, or a block that opens with a markdown heading
+    (a report section such as ``## OPEN QUESTIONS``). 2026-12-02: 4 of 27 queue items were such text."""
+    head = (text or "").lstrip()
+    return head[:1] in ("{", "[") or bool(re.match(r"#{1,6}\s", head))
+
+
 def trailing_question(text: str) -> str | None:
     """Return the closing question block of an assistant message, or None."""
     cleaned = _strip_code(text or "").strip()
@@ -293,6 +303,8 @@ def trailing_question(text: str) -> str | None:
     # A short trailing sign-off ("Say the word.") after the question still counts.
     block = "\n\n".join(paragraphs[-2:]) if len(last) < 80 and len(paragraphs) > 1 else last
     if "?" not in block and "？" not in block:
+        return None
+    if service_text(block) or service_text(last):
         return None
     last_q = max(block.rfind("?"), block.rfind("？"))
     after = block[last_q + 1:].strip()
@@ -361,7 +373,40 @@ def notify(title: str, message: str, config: dict[str, Any]) -> None:
         pass
 
 
+def expire_queue(now: _dt.datetime | None = None, days: int = QUEUE_TTL_DAYS) -> int:
+    """Mark open owner-queue items older than ``days`` as expired (atomic rewrite under a lock); returns the count.
+    Nothing ever closed an item, so the queue only grew (27 stale items on 2026-12-02)."""
+    try:
+        import fcntl
+        cutoff = ((now or _dt.datetime.now(_dt.timezone.utc)) - _dt.timedelta(days=days)).isoformat(timespec="seconds")
+        lock = QUEUE_PATH.with_suffix(".lock")
+        with lock.open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            lines = QUEUE_PATH.read_text(encoding="utf-8").splitlines()
+            out, n = [], 0
+            for line in lines:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    out.append(line)
+                    continue
+                if rec.get("status") == "open" and str(rec.get("ts", "")) < cutoff:
+                    rec.update(status="expired", closed_at=now_iso(), closed_reason=f"open longer than {days} days")
+                    n += 1
+                out.append(json.dumps(rec, ensure_ascii=False))
+            if n:
+                tmp = QUEUE_PATH.with_suffix(".tmp")
+                tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, QUEUE_PATH)
+            return n
+    except OSError:
+        return 0
+
+
 def defer_to_owner(data: dict[str, Any], reason: str, question: str, config: dict[str, Any]) -> str:
+    if service_text(question):
+        question = "(the deferred text was machine output, not a question; see the session transcript)\n" + question[:400]
     record = {
         "ts": now_iso(), "session_id": data.get("session_id"), "cwd": data.get("cwd"),
         "reason": reason, "question": question[:4000], "status": "open",
@@ -719,7 +764,8 @@ def session_summary() -> int:
                 answered += 1
     except OSError:
         pass
-    week_ago = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=7)).isoformat(timespec="seconds")
+    expire_queue()
+    week_ago = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=QUEUE_TTL_DAYS)).isoformat(timespec="seconds")
     open_items = 0
     try:
         for line in QUEUE_PATH.read_text(encoding="utf-8").splitlines():

@@ -406,3 +406,35 @@ def test_session_summary_is_per_project(env, tmp_path):
     assert "advisor answers since last start: 1" in first
     assert run(ROUTER, {"cwd": "/a"}, env, "session-summary").stdout.strip() == ""
     assert "advisor answers since last start: 1" in run(ROUTER, {"cwd": "/b"}, env, "session-summary").stdout
+
+
+def _router_module(tmp_path: Path, monkeypatch):
+    import importlib.util
+    monkeypatch.setenv("BOOSTER_QROUTER_STATE", str(tmp_path / "qstate"))
+    monkeypatch.setenv("BOOSTER_QROUTER_CONFIG", str(tmp_path / "none.json"))
+    spec = importlib.util.spec_from_file_location("qr_hygiene", ROUTER)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_service_text_is_not_an_owner_question(tmp_path: Path, monkeypatch) -> None:
+    qr = _router_module(tmp_path, monkeypatch)
+    assert qr.trailing_question('Done.\n\n{"score1": 0.86, "why": "both agree?"}') is None
+    assert qr.trailing_question("Report.\n\n## OPEN QUESTIONS\n- Is the client disconnected?") is None
+    assert qr.trailing_question("Готово.\n\nЗапустить выкладку сейчас?").endswith("Запустить выкладку сейчас?")
+
+
+def test_queue_items_expire_after_a_week_and_fresh_stay_open(tmp_path: Path, monkeypatch) -> None:
+    import datetime as dt
+    qr = _router_module(tmp_path, monkeypatch)
+    qr.QUEUE_PATH.parent.mkdir(parents=True)
+    now = dt.datetime(2026, 12, 2, 12, tzinfo=dt.timezone.utc)
+    rows = [{"ts": "2026-11-20T10:00:00+00:00", "status": "open", "question": "old?"},
+            {"ts": "2026-12-01T10:00:00+00:00", "status": "open", "question": "fresh?"},
+            {"ts": "2026-11-01T10:00:00+00:00", "status": "test", "question": "probe"}]
+    qr.QUEUE_PATH.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    assert qr.expire_queue(now) == 1
+    after = [json.loads(line) for line in qr.QUEUE_PATH.read_text(encoding="utf-8").splitlines()]
+    assert [r["status"] for r in after] == ["expired", "open", "test"]
+    assert qr.expire_queue(now) == 0
