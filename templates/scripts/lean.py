@@ -774,6 +774,33 @@ LEAN_ROLE_RE = re.compile(
     r"|технолог(?:а|у|ом|е|и|ов|ам|ами|ах)?|конвейер(?:а|у|ом|е|ы|ов|ам|ами|ах)?|решающ(?:ий|его|ему|им|ем|ая|ей|ую|ие|их|ими))(?!\w)", re.I)
 
 
+# 04.12 (owner): the line's own questions go to the line role, not the owner. A FAIL that asks the owner something
+# (an executor cannot answer it) and probes that ended «НЕ ПРОВЕРЕНО» without a FAIL are holds for the technologist
+# (a lean role: is_owner_ask counts it as the line's, the decider answers when enabled; the persistent technologist
+# session is woken by its «Конвейер:» blocker). The owner gets them only when the technologist escalates
+# (escalated_to_owner = yes).
+LINE_ROLE = "технолог"
+OWNER_MENTION_RE = re.compile(r"(?<!\w)(?:владел\w*|owner)(?!\w)", re.I)
+OWNER_QUESTION_RE = re.compile(r"\?|(?<!\w)(?:подтвердите|подтвердить|можно\s+ли|разрешите|согласуйте|решите|выберите|ответьте|"
+                               r"нужно\s+решение|нужен\s+ответ)(?!\w)", re.I)
+
+
+def owner_question(cfg: "Config", audit: dict) -> str:
+    """The text of a FAIL audit (next, else result) that asks the owner a question — an owner mention («Владелец, можно
+    ли…», a decider.owner_names name) together with a question (a question mark, «подтвердите», «можно ли», «решите»,
+    …). An executor cannot answer it, so the return becomes a hold for LINE_ROLE. "" = an ordinary FAIL."""
+    names = [str(n) for n in ((cfg.decider or {}).get("owner_names") or []) if str(n).strip()]
+    for field in ("next", "result"):
+        text = collapse(audit.get(field))
+        if not text:
+            continue
+        named = OWNER_MENTION_RE.search(text) or any(
+            re.search(r"(?<!\w)" + r"\s+".join(map(re.escape, n.split())) + r"(?!\w)", text, re.I) for n in names)
+        if named and OWNER_QUESTION_RE.search(text):
+            return text
+    return ""
+
+
 def load_decider(value: Any) -> dict:
     """[decider]: {enabled, owner_names, batch}. Refuses (code 2) a non-table, unknown keys, a non-bool enabled,
     owner_names that is not a list of non-empty strings, batch outside 1..10."""
@@ -1740,7 +1767,12 @@ def probes_index(entries: list, tasks: dict | None = None) -> dict:
                     a = {**a, "na_refused": True}
                 else:
                     a = {**a, "verdict": "PASS", "verdict_raw": a.get("verdict"), "not_applicable": True}
-            out.setdefault(tid, {}).setdefault(cand, {})[kind] = a
+            slot = out.setdefault(tid, {}).setdefault(cand, {})
+            prev = slot.get(kind)
+            prev_at, at = (parse_ts(prev.get("updated_at")) if prev else None), parse_ts(a.get("updated_at"))
+            if prev is not None and prev_at is not None and at is not None and prev_at > at:
+                continue  # 04.12: ids with the criterion fingerprint — the newest audit of the kind judges the card
+            slot[kind] = a
     return out
 
 
@@ -2921,6 +2953,153 @@ def auto_built_from(cfg: Config, state: State, cand: str) -> str:
     return parent.strip().lower()[:12] if code == 0 else ""
 
 
+HOTSPOT_HOLD_HOURS = 3  # owner 04.12 (technologist): how long a rebuilding chased card holds its conflict files
+
+
+def release_sort_key(x: tuple, now_: datetime, wait_limit: timedelta) -> tuple:
+    """Release order of one eligible (card, candidate, …, record): P0 first, oldest P0 first (05.12, lead: after hours
+    of hotspot holds every verified card was aged, and the P0 auth-agent-test-token waited behind four P2 verified
+    earlier); then aging — a card waiting longer than ``wait_limit`` goes before newer ones regardless of priority,
+    oldest first; then by priority and wait."""
+    since = parse_ts(x[3].get("since")) or now_
+    if str(x[0].get("priority") or "").upper() == "P0":
+        return (0, since, x[0]["id"])
+    if now_ - since > wait_limit:
+        return (1, since, x[0]["id"])
+    return (2, PRIORITY_RANK.get(x[0].get("priority"), 9), since, prio_key(x[0]))
+
+def hotspot_hold(cfg: Config, state: State, kept: list, by_id: dict, prod_version: str, now_: datetime,
+                 violations: list) -> list:
+    """Release candidates without the ones that would beat a chased card again: a card sent to a rebuild for the moved
+    base (awaiting_first_keep) and not ready to ship holds, for HOTSPOT_HOLD_HOURS, the files its auto merge conflicted
+    in (state["auto_merge"][id]["refused"]); a ready card whose change touches one of them waits (retained-cabinet-
+    reserve-note-replay lost the race to neighbours on bom_reviews.py twice: a 35-min rebuild vs a 15-min release)."""
+    keep = state.data.get("awaiting_first_keep") or {}
+    am = state.data.get("auto_merge") or {}
+    frs = state.data.get("fast_reverify") or {}
+    shipping = {x[0]["id"] for x in kept}
+    line = {"open", "in_progress", "ready"}
+    # 04.12: lost races are kept in state["hotspot"] {tid: {files, at}} for HOTSPOT_HOLD_HOURS from the latest loss —
+    # the auto-merge / fast-reverify records are overwritten after a rebuild (rcbo lost BomPilotPanel.tsx again at
+    # 17:41), and any verified card counts, not only the ones sent to a rebuild (rnd-ats PASSed at 16:25, lost at 17:42)
+    hs = state.data.setdefault("hotspot", {})
+    # 05.12 (owner via lead): the window counts from the FIRST lost race, not the latest — rnd-ats lost at 20:43 and again
+    # at 00:05, each loss renewed the window and it held its neighbours for 8 h while unable to ship itself.
+    # hotspot_first {tid: first loss} outlives the hold itself so a new loss after expiry does not start a fresh window.
+    hf = state.data.setdefault("hotspot_first", {})
+    for tid in list(hf):
+        if (by_id.get(tid) or {}).get("status") not in line:
+            hf.pop(tid, None)
+    for tid, rec in hs.items():  # holds recorded before 05.12: their latest loss is the earliest one known
+        if parse_ts(hf.get(tid)) is None and isinstance(rec, dict) and parse_ts(rec.get("at")) is not None:
+            hf[tid] = str(rec["at"])
+    for tid in set(keep) | set(am) | set(frs):
+        if (by_id.get(tid) or {}).get("status") not in line:
+            continue
+        lost: list = []
+        a_m = am.get(tid) if isinstance(am.get(tid), dict) else {}
+        m = re.search(r"конфликты \(([^)]*)\)", str(a_m.get("refused") or ""))
+        files = [f.strip().rstrip("…").strip() for f in (m.group(1).split(",") if m else [])]
+        if files:
+            lost.append((a_m.get("at"), files))
+        fr = frs.get(tid) if isinstance(frs.get(tid), dict) else {}
+        if fr and not fr.get("ok"):
+            fm = re.search(r"конфликты \(([^)]*)\)", str(fr.get("why") or ""))  # rcbo 18:07: the conflict sits in why
+            fs = [f for f in fr.get("common") or [] if isinstance(f, str)] + [
+                f.strip().rstrip("…").strip() for f in (fm.group(1).split(",") if fm else [])]
+            if fs:
+                lost.append((fr.get("at"), fs))
+        for at, fs in lost:
+            at = at or keep.get(tid)  # an old record without its own time: the rebuild's start
+            fs = [f for f in fs if f and "/" in f]
+            if not fs or parse_ts(at) is None:
+                continue
+            rec = hs.get(tid) if isinstance(hs.get(tid), dict) else {}
+            if not rec.get("at") or (parse_ts(rec.get("at")) or now_) < parse_ts(at):
+                rec["at"] = str(at)
+            rec["files"] = sorted(set(rec.get("files") or []) | set(fs))
+            hs[tid] = rec
+            if parse_ts(hf.get(tid)) is None or parse_ts(at) < parse_ts(hf.get(tid)):
+                hf[tid] = str(at)
+    held: dict = {}
+    for tid in list(hs):
+        rec = hs[tid] if isinstance(hs[tid], dict) else {}
+        t0 = parse_ts(hf.get(tid)) or parse_ts(rec.get("at"))
+        if (by_id.get(tid) or {}).get("status") not in line or t0 is None or now_ - t0 > timedelta(hours=HOTSPOT_HOLD_HOURS):
+            hs.pop(tid, None)
+            continue
+        card = by_id.get(tid) or {}
+        if card.get("status") == "open" and after_blockers(card, by_id, {}, now_)[0]:
+            continue  # 05.12: parked behind its `after` card (rcbo after rnd-02 held the P0 auth-agent-test-token) — not rebuilding, holds nothing
+        for f in rec.get("files") or []:  # 04.12: a chased card that is itself ready still holds — it goes first
+            held.setdefault(f, tid)
+    if not held:
+        return kept
+    base = norm_candidate(str(prod_version or "")).split("/")[0]
+    out = []
+    for x in kept:
+        cand = norm_candidate(str(x[1] or "")).split("/")[0]
+        code, names = _git_out(cfg.root, "diff", "--name-only", f"{base}...{cand}") if base and cand else (1, "")
+        aw = state.data.get("awaiting_first") or {}
+
+        def senior(tid: str) -> datetime | None:  # first PASS, else the first lost race
+            return parse_ts(aw.get(tid)) or (parse_ts(hs[tid].get("at")) if isinstance(hs.get(tid), dict) else None)
+        mine = senior(x[0]["id"])
+        # 04.12: only a card verified EARLIER holds a later one — per-meter (first PASS 19:31) held cf7696 (09:38) and
+        # 081055 (13:52); two chased cards never hold each other either: the senior one goes first
+        hit = sorted({f for f in names.splitlines() if f in held and held[f] != x[0]["id"] and (
+            mine is None or (senior(held[f]) or now_) < mine)}) if code == 0 else []
+        if hit:
+            owner = held[hit[0]]
+            violations.append(f"{x[0]['id']}: выпуск придержан — {owner} пересобирается на тех же файлах ({', '.join(hit[:3])}) "
+                              f"и проиграл бы гонку снова; выйдет следом")
+            continue
+        out.append(x)
+    return out
+
+
+REVERIFY_HOLD_MINUTES = 10
+
+
+def reverify_hold(state: State, kept: list, ready: list, now_: datetime, wait_limit: timedelta, violations: list) -> list:
+    """Release candidates without the ones younger than an aged card that is being re-merged and fast-reverified
+    right now (04.12, technologist): every release moves the base, the aged verified cards spend 1–2 min on auto merge +
+    fast reverify and are out of `kept` exactly when the slot frees, so a fresh card took it (cf7696 waited 10 h).
+    The hold lasts REVERIFY_HOLD_MINUTES from the merge; a refused merge or a failed fast reverify releases it."""
+    aw = state.data.get("awaiting_first") or {}
+    am = state.data.get("auto_merge") or {}
+    frs = state.data.get("fast_reverify") or {}
+    kept_ids = {x[0]["id"] for x in kept}
+    firsts = []
+    for t in ready:
+        tid = t.get("id")
+        first = parse_ts(aw.get(tid))
+        if tid in kept_ids or first is None or now_ - first <= wait_limit:
+            continue
+        a = am.get(tid) if isinstance(am.get(tid), dict) else {}
+        at = parse_ts(a.get("at"))
+        if a.get("refused") or at is None or now_ - at > timedelta(minutes=REVERIFY_HOLD_MINUTES):
+            continue
+        cand = norm_candidate(str(t.get("candidate") or "")).split("/")[0].lower()
+        f = frs.get(tid) if isinstance(frs.get(tid), dict) else {}
+        f_at = parse_ts(f.get("at"))
+        if norm_candidate(str(f.get("to") or "")).split("/")[0].lower() == cand and f_at is not None and f_at >= at:
+            continue  # verdict already in for this version: shipping or reprobing, not a 1–2 min reverify
+        firsts.append((first, tid))
+    if not firsts:
+        return kept
+    first, owner = min(firsts)
+    out = []
+    for x in kept:
+        mine = parse_ts(aw.get(x[0]["id"]))
+        if mine is None or mine > first:
+            violations.append(f"{x[0]['id']}: выпуск придержан — {owner} проверена раньше и сейчас перепроверяется "
+                              f"после сдвига основы; выйдет первой (не дольше {REVERIFY_HOLD_MINUTES} мин)")
+            continue
+        out.append(x)
+    return out
+
+
 def auto_built_chain(cfg: Config, state: State, cand: str, old: str, steps: int = 8) -> bool:
     """True when lean's own auto merges built ``cand`` from ``old`` — directly or through earlier auto merges (04.12:
     a merge into a pending base advance, then again into production after the release)."""
@@ -3525,6 +3704,53 @@ def fast_reverify_overlay(state: State | None, probes: dict) -> dict:
     return probes
 
 
+CARRY_SUFFIX = "-carried"
+
+
+def carried_audit_id(kind: str, tid: str, cand: str) -> str:
+    """Board id of a carried PASS written by lean (never a probe's own id: those carry no suffix or a -c<crit> one)."""
+    base = probe_audit_id(kind, tid, cand)
+    return base[:96 - len(CARRY_SUFFIX)] + CARRY_SUFFIX
+
+
+def write_carried_audits(cfg: Config, state: State, board: Any, entries: list, pairs: list) -> list:
+    """04.12 (classics-quality 14:17, listener-feedback 13:08): a PASS the fast re-verification carried to a merge lived
+    only in lean's state; the board judges released by audits ON the version and refused it («Выпуск без PASS проб на
+    этой версии»), the release was spent and the card went to the owner. Right before a release lean writes each
+    carried PASS onto the board as its own audit on the new version (id …-carried, carried_from = the source audit, the
+    reason) — the board's gate stays as it is for every hand-written record. ``pairs`` = [(card, candidate)]. Returns
+    the ids written; a refused write raises LeanError, so the release does not start."""
+    store = state.data.get("fast_reverify") if isinstance(state.data.get("fast_reverify"), dict) else {}
+    real = probes_index(entries)
+    ids = {str(e.get("id") or "") for e in entries if isinstance(e, dict)}
+    out = []
+    for t, cand in pairs:
+        tid = t["id"]
+        rec = store.get(tid)
+        if not (isinstance(rec, dict) and rec.get("ok") and rec.get("to") == cand and isinstance(rec.get("carried"), dict)):
+            continue
+        have = real.get(tid, {}).get(cand, {})
+        for k, a in sorted(rec["carried"].items()):
+            if not isinstance(a, dict) or a.get("verdict") != "PASS" or have.get(k, {}).get("verdict") == "PASS":
+                continue
+            aid = carried_audit_id(k, tid, cand)
+            if aid in ids:
+                continue
+            src = str(a.get("id") or "")
+            frm = str(rec.get("from") or a.get("candidate") or "")
+            board.write("audit", aid, {
+                "title": f"Проба {k.upper()} · перенос · {clip(t.get('title', ''), 50)}", "task_id": tid, "probe": k,
+                "candidate": cand, "verdict": "PASS", "carried_from": src, "carried_from_candidate": frm,
+                "timing": iso()[:16],
+                "result": clip(f"Перенесён PASS {src} с {frm[:12]} на {cand[:12]}: {rec.get('why') or 'чистое слияние, файлы не пересекаются'} "
+                               "(быстрая перепроверка конвейера).", 600),
+                "evidence": list(a.get("evidence") or [])[:5]})
+            out.append(aid)
+    if out:
+        state.event("carried_audits", ids=out)
+    return out
+
+
 def fast_reverify_note_pass(cfg: Config, state: State, t: dict, cand: str, have: dict) -> None:
     """Remember the card's last candidate with every required probe PASS (real or carried) and the criterion they
     judged: the source of a later fast path."""
@@ -3537,7 +3763,143 @@ def fast_reverify_note_pass(cfg: Config, state: State, t: dict, cand: str, have:
     if cur.get("candidate") == cand and cur.get("crit") == crit and cur.get("news") == news:
         return
     store[t["id"]] = {"candidate": cand, "crit": crit, "news": news, "at": iso(), "news_path": str(t.get("news_path") or ""),
-                      "audits": {k: _audit_brief(have[k]) for k in req}}
+                      "audits": {k: _audit_brief(have[k]) for k in req}, "vals": criterion_vals(cfg, t)}
+
+
+# ───────────────────────────── passed lock (owner 05.12) ─────────────────────
+# Owner 05.12: «нельзя карточки которые прошли проверку возвращать — нужно либо отстать либо создать новую». Once every
+# required probe PASSed a card (pass_seen), its criterion is frozen and the strategist does not send it back to work:
+# the card goes to release; any refinement or objection becomes a new card (after = sliced_from = the card). A
+# mechanical rebuild on a moved base (merge conflict, exit 76, the strategist's base scope) stays — the version cannot
+# ship otherwise — and keeps the criterion; its probes follow the usual fast/full re-verification.
+PASSED_LOCK_TAG = "после проверки"
+
+
+def criterion_vals(cfg: Config, t: dict) -> list:
+    """The card's criterion field values (board.criterion_fields), JSON-safe — what strategy_crit digests."""
+    return json.loads(json.dumps([t.get(f) for f in cfg.raw["board"]["criterion_fields"]], ensure_ascii=False, default=str))
+
+
+def passed_lock(state: State, tid: str) -> dict | None:
+    """The card's all-PASS record (pass_seen) when it exists: the card passed its checks under rec["crit"]."""
+    rec = (state.data.get("pass_seen") or {}).get(tid) if isinstance(state.data.get("pass_seen"), dict) else None
+    return rec if isinstance(rec, dict) and rec.get("crit") else None
+
+
+def passed_on(state: State, t: dict, cand: str) -> bool:
+    """True when every required probe PASSed this very version ``cand`` (the criterion is frozen since: passed_lock_pass)."""
+    rec = passed_lock(state, str(t.get("id") or ""))
+    return bool(rec) and bool(cand) and same_version_key(str(rec.get("candidate") or "")) == same_version_key(cand)
+
+
+def regression_proof(v: Any) -> str:
+    """The strategist's reproducible comparison with production (answer field ``regression``: where — a sheet or an
+    estimate, metric — «было → стало», cmd — how to run it), as one line; "" when any part is missing (an opinion)."""
+    reg = v.get("regression") if isinstance(v, dict) else None
+    if not isinstance(reg, dict):
+        return ""
+    where, metric, cmd = (clip(collapse(reg.get(k)), 160) for k in ("where", "metric", "cmd"))
+    if not where or not cmd or not re.search(r"\S\s*(→|->)\s*\S", metric or ""):
+        return ""
+    return f"{where}: {metric}; запуск: {cmd}"
+
+
+def passed_follow_up(cfg: Config, state: State, board: Any, t: dict, title: str, crit: Any, why: str) -> str:
+    """Create (once, id from the title) the follow-up card a passed card's refinement or objection becomes:
+    after = sliced_from = the card, P2, accepted at the input gate under its own criterion. Returns the id or ""."""
+    title, crit = clip(collapse(title), 140), clip(collapse(crit), 600)
+    if not title or not crit:
+        return ""
+    cid = f"{str(t['id'])[:80]}-next-{sha(beyond_norm(title))[:6]}"
+    try:
+        if board.task(cid) is not None:
+            return cid
+        fields = {"title": title, "status": "open", "priority": BEYOND_PRIORITY, "criterion": crit,
+                  "sliced_from": str(t["id"]), "after": str(t["id"]), "tags": [PASSED_LOCK_TAG],
+                  "proposed_by": cfg.actor, "proposed_at": iso(),
+                  "lean_note": clip(f"Конвейер: {t['id']} прошла проверку, её не возвращают и критерий не меняют "
+                                    f"(владелец 05.12) — {why}", 320)}
+        for name in cfg.raw.get("board", {}).get("criterion_fields") or []:
+            if isinstance(name, str) and name and name not in fields:
+                fields[name] = crit
+        if str(t.get("workstream") or "").strip():
+            fields["workstream"] = str(t["workstream"])
+        fields.update({"strategy_verdict": "accept", "strategy_crit": strategy_crit(cfg, {**t, **fields}),
+                       "strategy_why": clip(f"Вынесено из прошедшей проверку {t['id']} (владелец 05.12)", 320)})
+        board.write("task", cid, fields, 0)
+        state.event("passed_follow_up", task_id=str(t["id"]), card=cid, why=clip(why, 200))
+        return cid
+    except Exception as error:  # noqa: BLE001 - a follow-up never blocks the line
+        state.event("error", what="passed-follow-up", task_id=str(t.get("id")), error=f"{type(error).__name__}: {error}")
+        return ""
+
+
+def passed_lock_pass(cfg: Config, state: State, board: Any, data: dict) -> list:
+    """Each tick before assess(): a card that passed its checks (pass_seen) and is still on the line keeps the
+    criterion it passed under. A changed criterion (strategist, executor narrowing «НЕ ПРОВЕРЯТЬ», a person, an agent)
+    is written back and the new text becomes a follow-up card. A record without the old values (made before 05.12)
+    learns them while the criterion still matches; a change it cannot undo is logged once and left as it is."""
+    out: list = []
+    fields_c = cfg.raw["board"]["criterion_fields"]
+    line = {"open", "in_progress", "ready", "hold"}
+    # 05.12: a FAIL written after the all-PASS means the card no longer «passed its checks» (owner: «если на текущей
+    # версии обе пробы дали PASS»): the usual rules apply again, a narrowing after that FAIL included
+    # (intake-counterparty-picker: PASS, FAIL on the merged version, the executor narrowed — the lock fought it).
+    last_fail: dict = {}
+    for a in data.get("entries") or []:
+        if isinstance(a, dict) and a.get("kind", "audit") == "audit" and str(a.get("id") or "").startswith("probe-") \
+                and str(a.get("verdict") or "").upper() == "FAIL":
+            at = parse_ts(a.get("updated_at"))
+            tid_a = str(a.get("task_id") or "")
+            if at is not None and (last_fail.get(tid_a) is None or at > last_fail[tid_a]):
+                last_fail[tid_a] = at
+    for t in data.get("tasks") or []:
+        if not isinstance(t, dict) or t.get("status") not in line:
+            continue
+        rec = passed_lock(state, str(t.get("id") or ""))
+        if not rec:
+            continue
+        failed_at = last_fail.get(str(t.get("id")))
+        if failed_at is not None and failed_at > (parse_ts(rec.get("at")) or failed_at):
+            continue
+        cur = strategy_crit(cfg, t)
+        if cur == rec["crit"]:
+            if not isinstance(rec.get("vals"), list):
+                rec["vals"] = criterion_vals(cfg, t)
+            continue
+        vals = rec.get("vals") if isinstance(rec.get("vals"), list) and len(rec.get("vals")) == len(fields_c) else None
+        restored = dict(zip(fields_c, vals)) if vals else {}
+        if not vals or strategy_crit(cfg, {**t, **restored}) != rec["crit"]:
+            key = f"passed-lock-unrestorable:{t['id']}:{cur}"
+            if key not in state.data["returns"]:
+                state.data["returns"][key] = iso()
+                state.event("passed_lock", task_id=t["id"], restored=False, crit_from=rec["crit"], crit_to=cur)
+            continue
+        err_key = f"passed-lock-write:{t['id']}:{cur}"
+        if (parse_ts(state.data["returns"].get(err_key)) or now() - timedelta(hours=1)) > now() - timedelta(minutes=30):
+            continue  # the board refused this write lately: retry at most every 30 min, no error every tick
+        # the follow-up carries only what was ADDED; exclusion lines («НЕ ПРОВЕРЯТЬ здесь …») add nothing to do
+        old_lines = {collapse(x) for x in str((vals or [""])[0] or "").splitlines()}
+        added = [collapse(x) for x in str(t.get(fields_c[0]) if fields_c else "").splitlines()
+                 if collapse(x) and collapse(x) not in old_lines and not collapse(x).upper().startswith("НЕ ПРОВЕРЯТЬ")]
+        fu = passed_follow_up(cfg, state, board, t, "Уточнение: " + str(t.get("title") or t["id"]), " ".join(added),
+                              "уточнение критерия вынесено в отдельную карточку") if added else ""
+        note = clip(f"Конвейер: карточка прошла проверку — критерий не меняется (владелец 05.12), прежний возвращён"
+                    + (f"; уточнение — в {fu}" if fu else "") + ".", 320)
+        write_f = {k: ("" if v is None else v) for k, v in restored.items() if t.get(k) != v}
+        try:
+            rec_w = board.write("task", t["id"], {**write_f, "lean_note": note}, t.get("version"))
+        except LeanError as error:
+            state.data["returns"][err_key] = iso()
+            state.event("error", what="passed-lock", task_id=t["id"], error=str(error))
+            continue
+        version = (rec_w.get("record") or {}).get("version") if isinstance(rec_w, dict) else None
+        t.update(restored)
+        t["lean_note"] = note
+        t["version"] = version if version is not None else (t.get("version") or 0) + 1
+        state.event("passed_lock", task_id=t["id"], restored=True, follow_up=fu, crit_from=cur, crit_to=rec["crit"])
+        out.append(f"{t['id']}: критерий после проверки не меняется — возвращён" + (f", уточнение в {fu}" if fu else ""))
+    return out
 
 
 def fast_reverify_status(state: State | None) -> list:
@@ -3770,6 +4132,14 @@ def return_mark_due(cfg: Config, state: State, t: dict) -> dict:
     if tuple(str(x) for x in have) == want:
         return {}
     return {"rework_returns": want[0], "rework_limit": want[1]}
+
+
+def return_mark_next(cfg: Config, state: State, t: dict) -> dict:
+    """rework_returns / rework_limit after one more return, written with the return itself (04.12: a card returned
+    straight to work — in_progress, or open and dispatched the same tick — never sat open for return_mark, so the field
+    lagged the journal: 1 of 2 returns, or empty at 2)."""
+    total, cap = return_scale(cfg, state, t)
+    return {"rework_returns": str(total + 1), "rework_limit": str(cap)}
 
 
 def return_ledger(state: State, tid: str) -> dict:
@@ -4013,10 +4383,15 @@ def beyond_actions(cfg: Config, state: State, data: dict, audits: list, by_id: d
     return actions, violations
 
 
-def count_return(cfg: Config, state: State, t: dict, rec: dict) -> dict:
-    """Store the card's new dispatch record `rec` with one more return under its current criterion."""
+def count_return(cfg: Config, state: State, t: dict, rec: dict, budget: bool = True) -> dict:
+    """Store the card's new dispatch record `rec` with one more return under its current criterion. ``budget`` False
+    (a mechanical rebuild: the candidate lacks the production base, exit 76): one more in returns_total and on the
+    card's scale, but not in the per-criterion defect budget (limits.max_returns)."""
     n, total, cur = card_returns(cfg, state, t)
-    rec = {**return_ledger(state, t["id"]), **rec, "returns": n + 1, "returns_total": total + 1, "returns_crit": cur}
+    if budget:
+        rec = {**return_ledger(state, t["id"]), **rec, "returns": n + 1, "returns_total": total + 1, "returns_crit": cur}
+    else:
+        rec = {**return_ledger(state, t["id"]), **rec, "returns_total": total + 1}
     state.data["dispatched"][t["id"]] = rec
     if kaizen_on(cfg) and total + 1 >= int(cfg.kaizen["returns_threshold"]):
         kaizen_incident(cfg, state, "returns", t["id"], crit=cur, returns=total + 1, why=str(rec.get("returned") or ""))
@@ -6021,8 +6396,10 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                 and t.get("candidate") and a.get("candidate") and t["candidate"] != a["candidate"]:
             continue  # old FAIL on an older candidate
         fails.append((t, a))
+        oq = owner_question(cfg, a)
         actions.append({"type": "return", "task_id": t["id"], "audit_id": a["id"], "key": key,
                         **({"news_fix": str(a.get("candidate") or "").strip()} if news_fix_fail else {}),
+                        **({"to_line": clip(oq, 300)} if oq else {}),
                         "why": f"FAIL {a['id']}: {clip(a.get('result') or a.get('body'), 160)}"
                                + (" (пришёл, пока карточка ждёт исправления новости по стратегу)" if news_fix_fail else "")})
 
@@ -6275,10 +6652,15 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                     actions.append(hold_e)
                 continue
         am_rec = (state.data.get("auto_merge") or {}).get(t["id"])
-        if pending and t["id"] in rebase_order and t["id"] not in rebase_allowed and not running \
-                and isinstance(am_rec, dict) and am_rec.get("refused") \
+        am_base = str((am_rec or {}).get("base") or "").lower()[:12] if isinstance(am_rec, dict) else ""
+        prod_c = norm_candidate(str(prod_version or "")).split("/")[0].lower()[:12]
+        if not running and isinstance(am_rec, dict) and am_rec.get("refused") \
+                and ((pending and t["id"] in rebase_order and t["id"] not in rebase_allowed)
+                     or (am_base and am_base == prod_c)) \
                 and str(am_rec.get("key") or "").split("@")[0][:12] == norm_candidate(cand).split("/")[0].lower()[:12] \
                 and feed_guard_return_due(cfg, state, t, cand):
+            # 04.12 (rnd-ats, 3 h): also when the PASS carried (nothing pending) — the candidate lacks the current
+            # production and lean cannot merge it, so it can neither ship nor be re-probed: rebuild it.
             # 04.12: deferring the re-probe does not help a card lean cannot merge (a real code conflict with the new
             # base): it waited in ready behind the release order (rcbo-drawing-table-current-conflict, 130 h). Rebuild now.
             fg_r = feed_guard(cfg, state, tasks, t, cand, prod_version, "probe") if feed_on else {}
@@ -6452,6 +6834,11 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                                                                    "или вернуть в работу.", 500)}})
                 else:
                     strat_need_out.append((t, cand))
+                continue
+            gate_why = owner_gate_block(t, cand)
+            if gate_why:
+                owner_wait[t["id"]] = "release"
+                violations.append(f"{t['id']}: выпуск заперт до «да» владельца — {gate_why}")
                 continue
             if not auto_release:
                 owner_wait[t["id"]] = "release"
@@ -6654,13 +7041,12 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     wait_limit = timedelta(minutes=float(cfg.limits["release_wait_minutes"]))
 
     def release_order(x: tuple) -> tuple:
-        since = parse_ts(x[3].get("since")) or now_
-        if now_ - since > wait_limit:
-            return (0, since, x[0]["id"])
-        return (1, PRIORITY_RANK.get(x[0].get("priority"), 9), since, prio_key(x[0]))
+        return release_sort_key(x, now_, wait_limit)
     for x in kept:
         if now_ - (parse_ts(x[3].get("since")) or now_) > wait_limit:
             x[3]["aged"] = True
+    kept = hotspot_hold(cfg, state, kept, by_id, prod_version, now_, violations)
+    kept = reverify_hold(state, kept, ready, now_, wait_limit, violations)
     eligible = sorted(kept, key=release_order)
     # One release run per free slot, for up to release.batch eligible cards in release order (a release train);
     # batch = 1 is one card per run. Cards past the free slots wait for a slot. Cards a train returned on one combined
@@ -6947,8 +7333,12 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
             key = f"probe-blocked:{t['id']}:{cand}"
             owner_wait[t["id"]] = "probes"
             if key not in state.data["returns"]:
-                actions.append({"type": "probe_blocked", "task_id": t["id"], "key": key, "candidate": cand,
-                                "why": "пробы не подтвердили карточку: " + ", ".join(f"{k} НЕ ПРОВЕРЕНО" for k in unverified)})
+                actions.append({"type": "probe_blocked", "task_id": t["id"], "key": key, "candidate": cand, "to_line": True,
+                                "why": "пробы не подтвердили карточку: " + ", ".join(f"{k} НЕ ПРОВЕРЕНО" for k in unverified),
+                                "blocker": clip(f"Конвейер: пробы на {cand} закончились «НЕ ПРОВЕРЕНО» без FAIL ("
+                                                + ", ".join(unverified) + "). Технолог: снять препятствие (стенд, команда пробы, "
+                                                "запись аудита, критерий) и вернуть в ready — или эскалировать владельцу "
+                                                "(escalated_to_owner = yes).", 500)})
     # Holds whose remaining part is executor work (systemic, or addressed to the executor) go back to the queue once;
     # a second time is a question to the card owner (asked above).
     external_note = " · метка external противоречит адресату: в нём нет человека, только исполнитель"
@@ -7748,7 +8138,8 @@ def executor_steps(cfg: Config, t: dict, base: dict | None = None) -> str:
 
 # dispatched[id]["returned"] values of returns that are not a FAIL audit (no concrete example to generalize). Any other
 # value is an audit id: a new kind of return must be added here, or its brief gets the class-fix paragraph.
-NON_PROBE_RETURNS = {"release-stop", "strategy", "base-advance-rebuild", "feed-guard"}
+NON_PROBE_RETURNS = {"release-stop", "strategy", "base-advance-rebuild", "feed-guard", "release-base"}
+PATCH_LENS_RETURNS = 2  # owner 04.12: from this many returns the API probe also judges the candidate for a patch
 
 
 PAST_FAILS_MAX = 12  # distinct FAIL scenarios of the card listed in a return brief (most recent first)
@@ -7796,7 +8187,9 @@ def class_fix_section(returned: Any, past: list | None = None) -> str:
     text = (f"## Возврат по пробе {r}\nПроба привела конкретный пример. Исправь весь класс таких вариантов (запись, формат, "
             "путь, регистр, разделители — всё, чем пример может отличаться в реальных данных), а не только приведённый случай, и "
             "закрепи это параметризованным тестом на несколько вариантов класса, включая пример пробы и контрпример с прежним "
-            "верным поведением. Сужаешь критерий (нарезка) — первая строка критерия «НЕ ПРОВЕРЯТЬ здесь (карточка <id "
+            "верным поведением. Номера смет, схем, файлов и «№N» из критерия в коде — заплатка, допуск её отклоняет: почини "
+            "общее место на всех путях (расчёт, повторное открытие, архив, экспорт, групповой режим, API и UI). "
+            "Сужаешь критерий (нарезка) — первая строка критерия «НЕ ПРОВЕРЯТЬ здесь (карточка <id "
             "остатка>): …»: пробы читают критерий с начала. Не выноси в отдельную карточку проверку публикации новости, "
             "гостевого анонса или картинки после выпуска: это делает шаг новости конвейера.\n")
     if past:
@@ -7877,15 +8270,27 @@ def brief_executor(cfg: Config, t: dict, actor: str, base: dict | None = None, r
 """
 
 
-def probe_audit_id(kind: str, task_id: str, candidate: str) -> str:
+AUDIT_CRIT_CHARS = 8  # criterion fingerprint in a probe audit id (04.12)
+
+
+def probe_audit_id(kind: str, task_id: str, candidate: str, crit: str = "") -> str:
+    """Audit id of a probe: kind, card, candidate and (04.12) the criterion fingerprint ``crit`` (strategy_crit) — after
+    the criterion is refined on the same candidate, the probe writes a NEW record instead of finding the old id, leaving
+    it unchanged and the line reading the audit as older than the criterion («НЕ ПРОВЕРЕНО»). Ids without ``crit``
+    keep their historic form; probes_index takes the newest audit per kind, so old and new ids live side by side."""
+    c = re.sub(r"[^0-9a-f]", "", str(crit or "").lower())[:AUDIT_CRIT_CHARS]
+    tail_c = f"-c{c}" if c else ""
     clean = re.sub(r"[^0-9a-zA-Z._-]", "", candidate)
     suffix = clean[:24] or "x"
     if kind == RESULT_PROBE and (clean != candidate or len(clean) > 24):
         # result ids are free-form (receipt names): two long or non-latin ids must never share one audit id, or a second
         # FAIL would look already returned. ui/api ids keep their historic form.
-        tail = "-" + sha(candidate)[:8]
+        tail = "-" + sha(candidate)[:8] + tail_c
         return f"probe-{kind}-{task_id[:96 - 13 - 2 - 16 - len(tail)]}-v{clean[:16]}{tail}"
-    return f"probe-{kind}-{task_id}-v{suffix}"[:96]
+    if not c:
+        return f"probe-{kind}-{task_id}-v{suffix}"[:96]
+    tail_v = f"-v{suffix}{tail_c}"
+    return f"probe-{kind}-{task_id}"[:96 - len(tail_v)] + tail_v
 
 
 NEWS_GUEST_NOT_PROBED = ("Гостевой анонс /news/<id> и картинку Open Graph без входа до выпуска не проверяй и FAIL за их 404 "
@@ -7924,7 +8329,9 @@ def probe_news_section(cfg: Config, t: dict, kind: str, candidate: str) -> str:
                 "api": "файл ленты или её точка входа (API, RSS, собранный файл) на этой версии содержит запись"}[kind]
         return (f"\n## Новость\nНа версии {candidate} запись «{title}» есть в {where}: {what}. Запись соответствует "
                 "изменению, без ложных утверждений и без значений момента выпуска. Записи нет или она сломана там, где ты "
-                "её проверяешь, — вердикт FAIL по новости. " + NEWS_GUEST_NOT_PROBED + "\n")
+                "её проверяешь, — вердикт FAIL по новости. Оформление статьи (шрифты, общий блок стиля) не повод для FAIL, "
+                "если оно не в критерии карточки: старые статьи выравнивает отдельная карточка-уборка (владелец 04.12). "
+                + NEWS_GUEST_NOT_PROBED + "\n")
     return (f"\n## Новость\nПрочитай текст новости {where} («{title}»): он соответствует изменению и не содержит ложных "
             "утверждений. Нет текста или он врёт — вердикт FAIL по новости.\n")
 
@@ -7974,7 +8381,7 @@ def news_check_scope(code_pass: dict, old: str, cand: str) -> str:
             f"воспроизведением по новости. Ниже — обычное задание пробы для справки о карточке.\n\n")
 
 
-def brief_probe(cfg: Config, t: dict, kind: str, candidate: str, audit_id: str, actor: str) -> str:
+def brief_probe(cfg: Config, t: dict, kind: str, candidate: str, audit_id: str, actor: str, returns: int = 0) -> str:
     if kind == RESULT_PROBE:
         return brief_probe_result(cfg, t, candidate, audit_id, actor)
     dedicated_ui = str(t.get("probe_ui_scenario") or "").strip()
@@ -8003,6 +8410,15 @@ def brief_probe(cfg: Config, t: dict, kind: str, candidate: str, audit_id: str, 
           f"\"PASS\", а result начни с «{NOT_APPLICABLE}:» и причины (какие файлы изменены и почему их не видно на экране) — "
           "доска принимает только PASS, FAIL и НЕ ПРОВЕРЕНО. Такой PASS засчитывается как выполненная UI-проба этой карточки. НЕ ПРОВЕРЕНО — только когда экран нужен, но его не проверить: такая "
           "карточка ждёт.\n") if kind == "ui" and not ui_scenario else ""
+    if kind == "api" and returns >= PATCH_LENS_RETURNS:
+        # Owner 04.12 «отдельная проверка на заплатки»: the technologist's first S1–S6 review found 3 patches among the
+        # 6 cards going in circles — a card back 2+ times is judged for a patch too.
+        na += (f"\n## Проверка на заплатку (возвратов у карточки: {returns})\nПрочти git diff кандидата от base карточки. "
+               "Вердикт FAIL «заплатка», если правка: S1 подогнана под образец пробы (номер сметы или схемы, хеш или имя "
+               "файла, «№N» из критерия в коде); S2 меняет только показ, а не расчёт; S3 чинит один путь вместо общего "
+               "(свежий расчёт, повторное открытие, архив, экспорт PDF/XLS, групповой режим); S4 тест повторяет пробу на "
+               "одном примере; S5 тест подменяет проверяемую функцию; S6 правка качается туда и обратно между версиями. "
+               "Проверь второй, независимый случай того же класса. В next — общее правило, которое надо починить.\n")
     if cfg.release.get("precheck_cmd"):
         cmd += (f"\nДопуск выпуска: исполнитель прогнал проверку допуска проекта ({cfg.release['precheck_cmd']}); квитанция — "
                 f"outputs/lean/{t['id']}/precheck.txt (в evidence). Можешь прочитать её; precheck_candidate должен быть {candidate}.\n")
@@ -8262,7 +8678,7 @@ def brief_release(cfg: Config, t: dict, candidate: str, actor: str, base: dict |
 1. Найди процедуру выпуска проекта (стандарт, AGENTS.md, README, скрипты выпуска) и постоянные решения ниже.
 2. Сначала окно: если выпуск сейчас не разрешён, запиши в карточку release_not_before (ISO 8601 с зоной, ближайшее разрешённое время) и lean_note с причиной, статус не меняй и завершись.
 {release_skip_step("2a")}{preflight_step(base, "2b", cfg=cfg)}2c. Шаг подготовки или допуска отказал до переключения — раздел «Остановка до переключения»; рабочую среду не трогай и завершись.
-3. Иначе подготовь откат (как вернуть текущую рабочую версию), переключи рабочую среду на {candidate} по процедуре выпуска и выполни стандартную дымовую проверку (раздел «Дымовая проверка»). Квитанция outputs/lean/{tid}/release/receipt.json: exit_codes,commit,image,active_at.
+3. Иначе подготовь откат (как вернуть текущую рабочую версию), переключи рабочую среду на {candidate} по процедуре выпуска и выполни стандартную дымовую проверку (раздел «Дымовая проверка»). Квитанция outputs/lean/{tid}/release/receipt.json: exit_codes,commit,image,active_at. Итог в корне квитанции: "status": "PASS" и "exit_code": 0 только после переключения и пройденной дымовой проверки, иначе "status": "FAIL" и ненулевой "exit_code". В exit_codes — по одному ключу на шаг с кодом его последнего запуска; неудачные попытки, повторённые успешно, пиши в "attempts" {{"<шаг>": [коды]}}, а не новыми ключами в exit_codes.
 4. Стандартная дымовая проверка прошла: status "released", release_outcome "released", released_at (ISO сейчас, с зоной), release_candidate "{candidate}", release_evidence (путь квитанции). Поле candidate не меняй.
 {release_news_step(cfg, "4a")}5. Стандартная проверка после переключения не прошла: откати на прежнюю версию, убедись, что откат работает, и переведи карточку в hold: release_outcome "rolled_back", blocker (какая проверка не прошла, что откатано, путь квитанции), rollback_check (точное имя проверки), lean_note «Откат: не прошла проверка <имя>», blocker_owner "владелец", due (ISO, через сутки). Поля released_at и release_evidence не пиши: они означают успешный выпуск.
 6. Выпуск требует того, что решает только владелец ({"; ".join(ESCALATE_ONLY)}) — не выпускай: hold с blocker_owner "владелец", blocker с причиной, release_outcome "stopped", release_stop_reason, hold_resolution "external".
@@ -8327,7 +8743,7 @@ def brief_release_batch(cfg: Config, cards: list, probes: dict, actor: str, base
 {preflight_step(base, "3a", train=True, cfg=cfg)}4. Выпускать можно только версию, на которой у каждой выпускаемой карточки есть PASS проб: V равна её candidate или (случай а) V — candidate другой карточки пачки с PASS, и изменение этой карточки в V входит.
 5. V не совпадает ни с одной candidate пачки — это новая версия, её никто не проверял: не выкатывай. Каждой карточке, которую выпустишь в V: candidate "V", release_candidate "V", lean_note (из каких версий собрана V), статус ready. released_at, release_evidence и release_receipt не пиши.{release_precheck_note(cfg, "V")} Конвейер проверит V пробами и снова отдаст пачку на выпуск. Завершись.
 5a. Шаг подготовки или допуска отказал до переключения — раздел «Остановка до переключения» для каждой карточки пачки; рабочую среду не трогай и завершись.
-6. Иначе подготовь откат (как вернуть текущую рабочую версию), переключи рабочую среду на V по процедуре выпуска проекта и выполни стандартную дымовую проверку (раздел «Дымовая проверка»). Квитанция outputs/lean/{first}/release/receipt.json: exit_codes, commit, image, active_at.
+6. Иначе подготовь откат (как вернуть текущую рабочую версию), переключи рабочую среду на V по процедуре выпуска проекта и выполни стандартную дымовую проверку (раздел «Дымовая проверка»). Квитанция outputs/lean/{first}/release/receipt.json: exit_codes, commit, image, active_at. Итог в корне квитанции: "status": "PASS" и "exit_code": 0 только после переключения и пройденной дымовой проверки, иначе "status": "FAIL" и ненулевой "exit_code". В exit_codes — по одному ключу на шаг с кодом его последнего запуска; неудачные попытки, повторённые успешно, пиши в "attempts" {{"<шаг>": [коды]}}, а не новыми ключами в exit_codes.
 7. Стандартная дымовая проверка прошла: каждой выпущенной карточке status "released", release_outcome "released", released_at (ISO сейчас, с зоной), release_candidate "V", release_evidence (путь квитанции). Поле candidate не меняй. Невыпущенные карточки остаются ready.
 {release_news_step(cfg, "7a")}8. Стандартная проверка после переключения не прошла: откати на прежнюю версию, убедись, что откат работает, и переведи выпускавшиеся карточки в hold: release_outcome "rolled_back", blocker (какая проверка не прошла, что откатано, путь квитанции), rollback_check (точное имя проверки), lean_note «Откат: не прошла проверка <имя>», blocker_owner "владелец", due (ISO, через сутки). Поля released_at и release_evidence не пиши: они означают успешный выпуск.
 9. Выпуск требует того, что решает только владелец ({"; ".join(ESCALATE_ONLY)}) — не выпускай: hold с blocker_owner "владелец", blocker с причиной, release_outcome "stopped", release_stop_reason, hold_resolution "external".
@@ -8604,13 +9020,13 @@ def brief_strategist(cfg: Config, doc: dict, cards: list, releases: list, base: 
 ## Как судить
 1. Вход. accept — карточка ведёт к шагу видения (назови его в why). rewrite — цель верная, но критерий ведёт не туда по документу (например, оставляет решение человеку там, где по стратегии его должен делать продукт): дай новый criterion до 320 знаков — что изменится для пользователя и как это проверить; карточка будет принята с ним. rewrite и тогда, когда в критерии чужие общие проверки любого выпуска (лента новостей и объявления, маршруты шлюза и nginx, вход в систему, стандартный smoke) или закреплены точный образ или коммит: убери их из критерия — общие проверки делает шаг выпуска, версия живёт в поле candidate. reject — работа противоречит миссии или стратегии или не ведёт ни к одному шагу видения: close "done" (не нужна) — по умолчанию для карточек, заведённых агентами конвейера (пробы, разбор потерь, планировщик, R&D); "deferred" (отложить) — только для идеи владельца или людей, которая может пригодиться позже (владелец 03.12: отклонённое не копится в «Отложено»); close "already_done" — когда отклоняешь потому, что работа уже сделана: критерий уже выполнен, проверка уже прошла, то же уже выпущено в другой карточке или уже работает в продукте (назови где в why); такая карточка идёт в «Готово», а не в архив «не будем делать». Если автору нужно что-то уточнить — question до 240.
 2. Выход. ok — итог (result, изменения версии) соответствует миссии, видению и стратегии, а новость понятна пользователю: что изменилось для него — по меркам документа (например, «продукт делает сам»), без внутренних терминов и без чуши; новость соответствует изменению версии и не обещает того, чего в версии нет. block — итог или новость идут против стратегии (например, новость «добавили ручное подтверждение инженером», когда стратегия — чтобы продукт решал сам), или новость непонятна; в why — что именно не так и что исправить. block_scope: "news" — само изменение соответствует стратегии, исправить нужно только заголовок или текст новости; "change" — против стратегии сам итог или изменение версии (так же, если сомневаешься); "base" — версия собрана на старой рабочей основе: в разнице с основой видно удаление или откат уже выпущенного (чужих изменений, записей ленты), а не решение этой карточки — это пересборка на текущей основе, конвейер вернёт её исполнителю сам. Прежде чем писать "откатывает выпущенное", проверь, предок ли основа версии (git merge-base --is-ancestor <основа> <версия>).
-3. Храповик выхода (владелец 03.12: стратег не двигает планку). block на выходе — только если версия ХУЖЕ рабочей для сметчика (неверный состав или цена, потеря данных или правок, ложная или вводящая в заблуждение новость, главное по критерию не сделано) или не исправлено твоё прежнее замечание из карточки. Новый краевой или соседний случай при выполненном главном — не block: verdict ok, а случай опиши в follow_up {{"title": "<до 140>", "criterion": "<одна проверяемая строка, до 320>"}} — конвейер заведёт отдельную карточку, выпуск не ждёт.
+3. Храповик выхода (владелец 03.12: стратег не двигает планку). block на выходе — только если версия ХУЖЕ рабочей для сметчика (неверный состав или цена, потеря данных или правок, ложная или вводящая в заблуждение новость, главное по критерию не сделано) или не исправлено твоё прежнее замечание из карточки. Новый краевой или соседний случай при выполненном главном — не block: verdict ok, а случай опиши в follow_up {{"title": "<до 140>", "criterion": "<одна проверяемая строка, до 320>"}} — конвейер заведёт отдельную карточку, выпуск не ждёт. Версию, прошедшую все пробы, block не возвращает в работу (владелец 05.12): замечание станет карточкой-продолжением, версия выйдет; исключения — block_scope base (пересборка) и news (исправить только новость). Удержать такую версию можно только доказательством ухудшения против продакшна — поле regression {{"where": "<лист или смета>", "metric": "<было → стало>", "cmd": "<команда воспроизведения>"}}; без всех трёх частей это мнение.
 4. Не придумывай фактов: нет данных — reject на входе с вопросом или block на выходе с причиной. Каждая карточка пакета получает вердикт.
 
 ## Ответ
 Последним сообщением — ровно один JSON-объект без текста вокруг (если можешь писать файлы, тот же JSON запиши в файл из переменной окружения LEAN_LAST):
 {{"cards": [{{"id": "<id>", "verdict": "accept|rewrite|reject", "why": "<до 320>", "criterion": "<только для rewrite>", "close": "deferred|done|already_done", "question": "<необязательно>"}}],
- "releases": [{{"id": "<id>", "candidate": "<версия>", "verdict": "ok|block", "why": "<до 320>", "block_scope": "news|change|base (только для block)", "follow_up": {{"title": "...", "criterion": "..."}} (необязательно, только при ok)}}]}}
+ "releases": [{{"id": "<id>", "candidate": "<версия>", "verdict": "ok|block", "why": "<до 320>", "block_scope": "news|change|base (только для block)", "follow_up": {{"title": "...", "criterion": "..."}} (необязательно, только при ok), "regression": {{"where": "...", "metric": "было → стало", "cmd": "..."}} (необязательно, только при block)}}]}}
 Поле {crit_field} карточки — её критерий приёмки.
 """
 
@@ -9944,8 +10360,13 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
             exists = any(e.get("id") == audit_id for e in data.get("entries", []))
             effect = "аудит записан" if exists else "аудит не записан"
             key = f"{tid}:{r.get('candidate','')}"
-            state.data["probes"].setdefault(key, []).append(kind)
-            if not exists and cfg.enforced("probe") and task:
+            if r.get("quota") and not exists:
+                # 05.12: a probe the account's limit cut off is not an attempt — no НЕ ПРОВЕРЕНО audit, the kind is not
+                # spent on this candidate, the next tick runs it again on an account that is not cooling down.
+                effect = "проба оборвана лимитом аккаунта, повтор"
+            else:
+                state.data["probes"].setdefault(key, []).append(kind)
+            if not exists and not r.get("quota") and cfg.enforced("probe") and task:
                 try:
                     board.write("audit", audit_id, version=0, fields={
                         "title": f"{'Проверка результата' if kind == RESULT_PROBE else 'Проба ' + kind.upper()} · {clip(task.get('title',''),60)}", "task_id": tid, "probe": kind,
@@ -9957,7 +10378,15 @@ def reap(cfg: Config, state: State, board: Board, data: dict) -> dict:
                         "evidence": [str(Path(r["dir"]).relative_to(Path.home())) if Path(r["dir"]).is_relative_to(Path.home()) else r["dir"]],
                     })  # create-only: never overwrite a verdict the probe managed to write
                 except LeanError as error:
-                    state.event("error", what="probe-fallback", error=str(error))
+                    # 04.12 (group-quote-inflight): the probe wrote its audit after this tick read the board; the
+                    # create-only write is refused as a duplicate — re-read: an audit already there is the verdict
+                    try:
+                        if any(e.get("id") == audit_id for e in (board.read().get("entries") or [])):
+                            effect = "аудит записан"
+                        else:
+                            state.event("error", what="probe-fallback", error=str(error))
+                    except LeanError:
+                        state.event("error", what="probe-fallback", error=str(error))
         elif r["role"] == "news":
             effect = "черновик: " + (task.get("news_draft", "нет") if task else "?")
         elif r["role"] == "planner":
@@ -10266,7 +10695,8 @@ def release_stop_effect(cfg: Config, state: State, t: dict, cand: str, rel: dict
                   "blocker": clip(f"Выпуск {cand} {RELEASE_STOP_LABEL} (рабочая среда не менялась): {reason}", 500),
                   "next": clip(f"{recipe}. Квитанция: {receipt}. Затем ready на новом candidate.", 320),
                   "lean_note": clip(f"Конвейер: выпуск {cand} {RELEASE_STOP_LABEL}, это не откат — карточка возвращена в работу "
-                                    "(механическое исправление, не вопрос владельцу).", 320)}
+                                    "(механическое исправление, не вопрос владельцу).", 320),
+                  **return_mark_next(cfg, state, t)}
         try:
             write(fields)
         except LeanError as error:  # the card may stay ready on this candidate: never loop the release on it
@@ -10280,6 +10710,58 @@ def release_stop_effect(cfg: Config, state: State, t: dict, cand: str, rel: dict
     return f"{head} · возвращено в работу", ""
 
 
+def release_base_merge(cfg: Config, state: State, t: dict, cand: str, base: dict, put: Any, act: bool, cause: str) -> str:
+    """04.12 (owner): the release command answered exit 76 (or lean's own check found the candidate without the base),
+    but merging the base into the old candidate is clean: lean builds the merge itself (auto_merge_card: merge-tree +
+    commit-tree, no worktree; the conflict-free merge, the shared feed by union; the project's admission check), writes
+    candidate, and the card stays ready — the fast re-verification decides what its probes re-run. Once per card and
+    base (rebase_key: production + LEAN_REQUIRED); a conflict, a refusal or a second exit 76 on the same base is the
+    executor path. Returns the effect text, "" = not merged."""
+    if not act:
+        return ""
+    tid = t["id"]
+    target = auto_merge_target(cfg, base)  # production, or the pending advance that holds it and every other one
+    c = norm_candidate(str(cand or "")).lower().split("/")[0]
+    if not COMMIT_RE.fullmatch(target or "") or not COMMIT_RE.fullmatch(c):
+        return ""
+    store = state.data.get("release_base_merge") if isinstance(state.data.get("release_base_merge"), dict) else {}
+    state.data["release_base_merge"] = store
+    key = rebase_key(str(base.get("version") or ""), base_required(base))
+    prev = store.get(tid) if isinstance(store.get(tid), dict) else {}
+    if prev.get("key") == key:
+        return ""  # merged (or refused) once on this base already: an executor rebuilds
+    if _git_out(cfg.root, "merge-base", "--is-ancestor", target, c)[0] != 1:
+        return ""  # the candidate already holds the target (or git cannot tell): the refusal has another reason
+    rec = store[tid] = {"key": key, "from": c, "target": target, "at": iso()}
+    fields, why = auto_merge_card(cfg, state, t, cand, base)
+    if not fields:
+        rec["refused"] = why
+        state.event("release_base_merge", task_id=tid, candidate=cand, target=target, refused=why)
+        return ""
+    m = fields["candidate"]
+    fields["lean_note"] = clip(f"Конвейер: {cause} — слияние чистое, конвейер сам влил {target[:12]} в {c[:12]}: {m[:12]}. "
+                               "Карточка остаётся в ready, пробы — по быстрой перепроверке.", 320)
+    if strategy_on(cfg) and strategy_release_state(cfg, t, cand) == "pass":
+        fields.update({"strategy_release": t.get("strategy_release") or "ok", "strategy_release_candidate": m,
+                       "strategy_release_fp": strategy_release_fp(cfg, {**t, "candidate": m})})
+    try:
+        put(fields)
+    except LeanError as error:
+        rec["refused"] = f"запись на доску: {clip(error, 80)}"
+        state.event("release_base_merge", task_id=tid, candidate=cand, target=target, merge=m, refused=rec["refused"])
+        return ""
+    rec["to"] = m
+    # 04.12 13:08 (pm-2026w49-listener-feedback): marked as an auto merge (auto_merge_built, refs/lean/auto) this version
+    # carried EVERY PASS (auto_built_chain), the release started on it in the same tick and the board refused released
+    # «Выпуск без PASS проб на этой версии». A merge after exit 76 is an ordinary rebuild on the base: the fast
+    # re-verification carries the other kinds and runs probes.fast_reverify (api) fresh — the release waits for its PASS.
+    (state.data.get("auto_merge_built") or {}).pop(m, None)
+    _git_out(cfg.root, "update-ref", f"refs/lean/base76/{m[:12]}", m)  # keeps the merge reachable
+    _git_out(cfg.root, "update-ref", "-d", f"refs/lean/auto/{m[:12]}")
+    state.event("release_base_merge", task_id=tid, candidate=cand, target=target, merge=m, ok=True)
+    return f"кандидат без основы, слияние чистое: конвейер влил {target[:8]} → {m[:8]}, карточка в ready"
+
+
 def base_rebuild_return(cfg: Config, state: State, t: dict, cand: str, base: dict, rel: dict, put: Any, hold: Any,
                         act: bool, cause: str, r: dict | None = None) -> str:
     """The candidate lacks the production version or a pending base advance (exit 76 of the release command, or lean's
@@ -10289,6 +10771,9 @@ def base_rebuild_return(cfg: Config, state: State, t: dict, cand: str, base: dic
     tid = t["id"]
     bver = str(base.get("version") or "")
     lacks = f"рабочую версию {bver or '(неизвестна)'}" + (f" или продвижения без выпуска {pending_text(base)}" if pending_text(base) else "")
+    merged = release_base_merge(cfg, state, t, cand, base, put, act, cause)
+    if merged:
+        return merged
     n = note_rebase(state, tid, rebase_key(bver, base_required(base)))
     if n > RELEASE_RECOMBINE_LIMIT:
         rel.update({"failures": int(rel.get("failures", 0)) + 1, "exhausted": True})
@@ -10299,9 +10784,10 @@ def base_rebuild_return(cfg: Config, state: State, t: dict, cand: str, base: dic
     if not act:
         return f"кандидат без основы ({cause}) · наблюдение: возврат не записан"
     try:
-        put({"status": "open", **stale_release_fields(t), "lean_note": clip(
+        put({"status": "open", **stale_release_fields(t), **return_mark_next(cfg, state, t), "lean_note": clip(
             f"Конвейер: {cause} — кандидат {cand} не содержит {lacks}. Пересобери изменение {rebuild_recipe(base)} и верни "
             "карточку в ready.", 320)})
+        count_return(cfg, state, t, {"retries": 0, "at": iso(), "returned": "release-base"}, budget=False)
         return f"кандидат без основы {bver or '?'}" + (f" (нет {', '.join(p['candidate'] for p in base.get('pending') or [])})"
                                                       if base.get("pending") else "") + ", возврат исполнителю"
     except LeanError as error:
@@ -11245,6 +11731,14 @@ def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dic
         if verdict == "accept":
             fields = {"strategy_verdict": "accept", "strategy_crit": crit, "strategy_why": why or "соответствует стратегии",
                       "strategy_at": stamp}
+        elif verdict == "rewrite" and collapse(v.get("criterion")) and passed_lock(state, tid):
+            # owner 05.12: a card that passed its checks keeps its criterion — the rewrite becomes a follow-up card
+            fu = passed_follow_up(cfg, state, board, t, "Уточнение по стратегии: " + str(t.get("title") or tid),
+                                  v.get("criterion"), "стратег переписал бы критерий: " + (why or ""))
+            fields = {"strategy_verdict": "accept", "strategy_crit": crit, "strategy_at": stamp,
+                      "strategy_why": clip((f"прошла проверку — уточнение вынесено в {fu}. " if fu else
+                                            "прошла проверку — уточнение не вынесено (карточка не создана). ") + (why or ""), 320)}
+            verdict = "accept"
         elif verdict == "rewrite" and collapse(v.get("criterion")):
             new_crit = clip(collapse(v.get("criterion")), 600)
             fields = {crit_field: new_crit, "strategy_verdict": "accept", "strategy_crit": strategy_crit(cfg, {**t, crit_field: new_crit}),
@@ -11325,6 +11819,38 @@ def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dic
         extra = (verdict == "block" and scope in {"news", "change"} and not news_rework and not rework and bool(why)
                  and not recombined and not repeat and extra_key not in state.data["returns"]
                  and (scope == "news" or (n_r0 < int(cfg.limits["max_returns"]) and total_r0 < returns_cap(cfg))))
+        proof = regression_proof(v) if verdict == "block" and scope not in {"base", "news"} else ""
+        proof_hold = bool(proof) and passed_on(state, t, cand)
+        if proof_hold:
+            # owner's adviser 05.12: a reproducible comparison with production (sheet or estimate, «было → стало», run
+            # command) on a version that passed every probe: neither released nor sent back to work — the owner decides.
+            # The criterion and the version stay as they are.
+            fields.update({"status": "hold", "blocker_owner": owner, "hold_resolution": "mixed", "escalated_to_owner": "yes",
+                           "due": iso(now() + timedelta(days=1)),
+                           "escalation_reason": clip("Прошла пробы, но стратег воспроизвёл ухудшение против продакшна: " + proof, 320),
+                           "blocker": clip(f"Конвейер: {cand} прошла все пробы, но стратег приложил воспроизводимое сравнение с "
+                                           f"продакшном — {proof}. Решить: выпустить всё же (strategy_release = ok, статус "
+                                           "ready), снять или завести исправление отдельной карточкой.", 500),
+                           "lean_note": clip("Конвейер: выпуск придержан у владельца — доказательство ухудшения: " + proof, 320)})
+            if "strategy_release_scope" in fields:
+                fields["strategy_release_scope"] = scope
+            state.event("passed_lock", task_id=tid, candidate=cand, strategist_block=True, regression=proof)
+            rework, extra, news_rework, rebase = False, False, False, 0
+        elif verdict == "block" and scope not in {"base", "news"} and passed_on(state, t, cand):
+            # owner 05.12: the version passed every probe — it is not sent back for the strategist's objection; the
+            # objection becomes a follow-up card and the version goes to release. Stay as before: a base rebuild
+            # (mechanical, the version cannot ship otherwise) and a news-only fix (accepted 05.12: neither the code nor
+            # the criterion changes, a false news is not released).
+            fu = passed_follow_up(cfg, state, board, t, "Доработка по стратегии: " + str(t.get("title") or tid),
+                                  fields["strategy_release_why"], "замечание стратега на выпуске: " + (why or ""))
+            fields.update({"strategy_release": "ok",
+                           "strategy_release_why": clip((f"прошла проверку — замечание вынесено в {fu}: " if fu else
+                                                         "прошла проверку — замечание не вынесено (карточка не создана): ")
+                                                        + fields["strategy_release_why"], 320)})
+            if "strategy_release_scope" in fields:
+                fields["strategy_release_scope"] = ""
+            state.event("passed_lock", task_id=tid, candidate=cand, strategist_block=True, follow_up=fu)
+            verdict, scope, rework, extra, news_rework, rebase = "ok", "", False, False, False, 0
         merged = {}
         if rebase and auto_merge_will_handle(cfg, base, cand, state, t["id"]):
             merged, merge_why = auto_merge_card(cfg, state, t, cand, base)
@@ -11367,8 +11893,8 @@ def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dic
             fields.update({"status": "open", "next": clip("Доработать по стратегии: " + fields["strategy_release_why"], 320),
                            "lean_note": clip(f"Конвейер: стратег остановил выпуск {cand} — карточка возвращена на доработку: "
                                              + fields["strategy_release_why"], 320),
-                           **stale_release_fields(t)})
-        elif verdict == "block":
+                           **stale_release_fields(t), **return_mark_next(cfg, state, t)})
+        elif verdict == "block" and not proof_hold:
             n_r, total_r, _ = card_returns(cfg, state, t)
             why_left = (f" Пересборок на основе не осталось: {rebase_used} на основе {rkey or '?'} (предел {STRATEGY_REBASE_LIMIT})."
                         if scope == "base" and not recombined else
@@ -13117,6 +13643,23 @@ def clear_release_outcome(state: State, board: Any, t: dict) -> None:
     t["version"] = (rec.get("record") or {}).get("version", (t.get("version") or 0) + 1) if isinstance(rec, dict) else t.get("version")
 
 
+# 05.12 (technologist): an owner's release lock lives in its own fields that lean never clears — stale_release_fields
+# wiped release_not_before (used as the lock) on every return and dispatch, twice unlocking issuer-activation.
+# owner_release_gate: non-empty = the release of this card needs the owner's direct «да» (the text says on what);
+# owner_release_ok: the exact candidate the owner approved. Any other candidate (a rebuild, an auto merge) stays locked.
+OWNER_GATE_FIELDS = ("owner_release_gate", "owner_release_ok")
+
+
+def owner_gate_block(t: dict, cand: str) -> str:
+    """Why the release of card ``t`` on candidate ``cand`` is locked by the owner's gate ("" = not locked)."""
+    gate = collapse(t.get("owner_release_gate"))
+    if not gate:
+        return ""
+    ok = str(t.get("owner_release_ok") or "").strip()
+    if ok and cand and same_version_key(norm_candidate(ok)) == same_version_key(norm_candidate(cand)):
+        return ""
+    return clip(f"{gate}; одобрено: {ok[:12] or 'нет'}, кандидат: {str(cand)[:12]}", 240)
+
 def stale_release_fields(t: dict) -> dict:
     """Release proof and window fields of a card going back to work: emptied, so an old proof never releases a new
     version. Only fields the card carries (a foreign board keeps its schema)."""
@@ -13198,7 +13741,7 @@ def apply_base_advance(cfg: Config, state: State, board: Any, data: dict, a: Ass
                 board.write("task", tid, {"status": "open", **stale_release_fields(t), "lean_note": clip(
                     f"Конвейер: основу без выпуска не продвигаю — {note}. Карточка возвращена на пересборку.", 320),
                     "next": clip(f"Пересобери изменение {recipe}; проверь, проведи пробы через ready и при выпуске снова "
-                                 "отметь base_advance \"yes\" с base_advance_why.", 320)}, t["version"])
+                                 "отметь base_advance \"yes\" с base_advance_why.", 320), **return_mark_next(cfg, state, t)}, t["version"])
                 count_return(cfg, state, t, {"retries": 0, "at": iso(), "returned": "base-advance-rebuild"})
                 state.data["returns"][key] = iso()
                 recs[tid]["rebuild"] = iso()
@@ -13287,7 +13830,7 @@ def return_feed_rework(cfg, state, board, t, key_version, lost, recipe, *, clear
     if feed_guard_return_due(cfg, state, t, key_version):
         fields = {**stale_release_fields(t), "status": "open",
                   "lean_note": clip(f"Конвейер: перед выпуском — {lost}. Не выпускаю.", 320),
-                  "next": clip(f"Пересобери: {recipe}; верни карточку в ready.", 320)}
+                  "next": clip(f"Пересобери: {recipe}; верни карточку в ready.", 320), **return_mark_next(cfg, state, t)}
         if clear_precheck:
             fields["precheck_candidate"] = ""
         board.write("task", t["id"], fields, t["version"])
@@ -13345,6 +13888,25 @@ def release_feed_admission(cfg, state, board, tasks, cards, candidate, base, *, 
         cfg, state, board, t, f"{candidate}@{bver}", why, recipe, clear_precheck=True) for t in rebuild)
 
 
+def redispatch_failed(state: State, board: Any, t: dict, error: Any) -> None:
+    """04.12 (voicing-map, «No space left on device»): a repeat dispatch that did not start left the card in_progress
+    with no executor, holding the WIP slot for 1.5 h. The card goes back to the queue (open, the reason in lean_note);
+    the next tick dispatches it as usual. A failed board write keeps the retry flag, so the next tick tries again."""
+    tid = t["id"]
+    try:
+        board.write("task", tid, {"status": "open", "lean_note": clip(
+            f"Конвейер: повторная выдача исполнителю не стартовала ({error}); карточка возвращена в очередь, "
+            "повтор на следующем такте.", 320)}, t["version"])
+    except LeanError as werr:
+        d_f = state.data["dispatched"].get(tid)
+        if isinstance(d_f, dict):
+            d_f["needs_retry"] = True
+        state.event("error", what="redispatch-reopen", task_id=tid, error=str(werr))
+        return
+    state.event("redispatch_failed", task_id=tid, error=clip(error, 200))
+    state.save()
+
+
 def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) -> list[str]:
     done = []
     base = state.data.get("base") if isinstance(state.data.get("base"), dict) else {}
@@ -13396,6 +13958,25 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
             elif kind == "unpark" and t:
                 board.write("task", tid, {"deferred": "", "lean_note": ""}, t["version"])
                 state.data["parked"].pop(tid, None)
+            elif kind == "return" and t and act.get("to_line"):
+                # The FAIL asks the owner: an executor cannot answer it (04.12, voicing-map) — a hold for the line role.
+                audit = next((e for e in data.get("entries", []) if e.get("id") == act["audit_id"]), {})
+                board.write("task", tid, {"status": "hold", "blocker_owner": LINE_ROLE, "hold_resolution": "mixed",
+                                          "due": iso(now() + timedelta(days=1)),
+                                          "blocker": clip(f"Конвейер: проба {act['audit_id']} дала FAIL с вопросом владельцу — "
+                                                          f"исполнитель ответить не может: {act['to_line']}", 500),
+                                          "next": clip("Технолог: ответить в пределах полномочий (решить, сузить критерий) и вернуть "
+                                                       "карточку в работу (open) — или эскалировать владельцу: escalated_to_owner = "
+                                                       "yes и один вопрос с вариантами.", 320),
+                                          **stale_release_fields(t), **return_mark_next(cfg, state, t)}, t["version"])
+                count_return(cfg, state, t, {"retries": 0, "at": iso(), "returned": act["audit_id"], "to_line": iso()})
+                judged_record(cfg, state, t, act["audit_id"], audit.get("updated_at"))
+                state.data["returns"][act["key"]] = iso()
+                board.write("journal", f"lean-return-{tid}-{now().strftime('%m%d%H%M')}"[:96], {
+                    "title": f"Возврат · {clip(t.get('title',''),60)}", "task_id": tid, "timing": iso()[:16],
+                    "result": clip(f"Проба {act['audit_id']} дала FAIL с вопросом владельцу. Карточка — технологу (удержание), "
+                                   "не исполнителю.", 600),
+                    "next": clip(act["to_line"], 320), "evidence": list(audit.get("evidence") or [])[:5]})
             elif kind == "return" and t:
                 audit = next((e for e in data.get("entries", []) if e.get("id") == act["audit_id"]), {})
                 sliceable = card_returns(cfg, state, t)[0] >= SLICE_AFTER_RETURNS
@@ -13405,7 +13986,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                                           "blocker": clip(f"Возврат по {act['audit_id']}: {audit.get('result') or audit.get('body')}", 500),
                                           "next": clip(slice_next(t, audit) + news_also, 320) if sliceable else
                                                   clip(f"Устранить: {audit.get('next') or 'см. аудит'}{news_also}", 320),
-                                          **stale_release_fields(t)}, t["version"])
+                                          **stale_release_fields(t), **return_mark_next(cfg, state, t)}, t["version"])
                 rec_ret = count_return(cfg, state, t, {"retries": 0, "at": iso(), "needs_retry": True, "returned": act["audit_id"]})
                 judged_record(cfg, state, t, act["audit_id"], audit.get("updated_at"))  # the criterion this FAIL judged
                 if sliceable:
@@ -13435,14 +14016,15 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
             elif kind == "probe" and t and len(act.get("train") or []) > 1:
                 by_tid = {x["id"]: x for x in data.get("tasks", []) if isinstance(x, dict) and x.get("id")}
                 cards_tr = [by_tid[m] for m in act["train"] if m in by_tid]
-                audit_ids = {x["id"]: probe_audit_id(act["probe"], x["id"], act["candidate"]) for x in cards_tr}
+                audit_ids = {x["id"]: probe_audit_id(act["probe"], x["id"], act["candidate"], strategy_crit(cfg, x)) for x in cards_tr}
                 brief = brief_probe_train(cfg, cards_tr, act["probe"], act["candidate"], audit_ids, act.get("recorded") or {},
                                           cfg.actor + "-probe")
                 spawn(cfg, state, f"probe-{act['probe']}", t, brief, candidate=act["candidate"], audit_id=audit_ids[tid],
                       train_cards=list(audit_ids), audit_ids=audit_ids)
             elif kind == "probe" and t:
-                audit_id = probe_audit_id(act["probe"], tid, act["candidate"])
-                brief = brief_probe(cfg, t, act["probe"], act["candidate"], audit_id, cfg.actor + "-probe")
+                audit_id = probe_audit_id(act["probe"], tid, act["candidate"], strategy_crit(cfg, t))
+                brief = brief_probe(cfg, t, act["probe"], act["candidate"], audit_id, cfg.actor + "-probe",
+                                    int(card_returns(cfg, state, t)[1]))
                 if isinstance(act.get("news_check"), dict):
                     brief = news_check_scope(act["news_check"], str(act.get("news_check_from") or ""), act["candidate"]) + brief
                 spawn(cfg, state, f"probe-{act['probe']}", t, brief, candidate=act["candidate"], audit_id=audit_id)
@@ -13472,16 +14054,21 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                         pass
             elif kind == "redispatch" and t:
                 state.data["dispatched"][tid]["needs_retry"] = False
-                spawn(cfg, state, "executor", t, brief_executor(cfg, t, cfg.actor + "-executor", base,
-                                                               state.data["dispatched"][tid].get("returned"), data.get("entries")), env_extra=base_env(base),
-                      version_at=t.get("version"))
+                try:
+                    spawn(cfg, state, "executor", t, brief_executor(cfg, t, cfg.actor + "-executor", base,
+                                                                   state.data["dispatched"][tid].get("returned"), data.get("entries")), env_extra=base_env(base),
+                          version_at=t.get("version"))
+                except LeanError as error:
+                    redispatch_failed(state, board, t, error)
+                    raise
                 state.save()
             elif kind == "news" and t:
                 spawn(cfg, state, "news", t, brief_news(cfg, t, cfg.actor + "-news"))
                 state.data["news"][tid] = iso()
             elif kind == "probe_blocked" and t:
                 board.write("task", tid, {"status": "hold", "blocker": clip(act.get("blocker") or ("Конвейер: " + act["why"] + ". Нужно решение: уточнить команду пробы, версию или снять карточку."), 500),
-                                          "blocker_owner": "владелец", "due": iso(now() + timedelta(days=1)), "hold_resolution": "mixed"}, t["version"])
+                                          "blocker_owner": LINE_ROLE if act.get("to_line") else "владелец",
+                                          "due": iso(now() + timedelta(days=1)), "hold_resolution": "mixed"}, t["version"])
                 state.data["returns"][act["key"]] = iso()
                 if act.get("audit_id"):  # the return cap on a FAIL: remember the criterion it judged
                     judged_record(cfg, state, t, act["audit_id"], act.get("audit_at"))
@@ -13547,7 +14134,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                     f"Конвейер: кандидат {act['candidate']} теряет опубликованные записи ленты {cfg.news['feed_path']} "
                     f"({act['entries']}). Пробы и выпуск не запускаю.", 320),
                     "next": clip(f"Пересобери: {feed_guard_recipe(cfg, act.get('base') or '', {'entries': act['entries']})}; "
-                                 "верни карточку в ready.", 320)}, t["version"])
+                                 "верни карточку в ready.", 320), **return_mark_next(cfg, state, t)}, t["version"])
                 count_return(cfg, state, t, {"retries": 0, "at": iso(), "returned": "feed-guard"})
                 state.data["returns"][act["key"]] = iso()
                 # 04.12: a rebuild for the moved base keeps the card's release seniority (awaiting_first): otherwise a
@@ -13744,6 +14331,8 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                         state.save()
                         continue
                 rels = [state.data["releases"].setdefault(c["key"], {}) for c in cards]
+                write_carried_audits(cfg, state, board, data.get("entries", []),
+                                     [(by_id[c["task_id"]], c["candidate"]) for c in cards])  # refused: no release
                 try:
                     for c in cards:
                         clear_release_outcome(state, board, by_id[c["task_id"]])
@@ -13791,6 +14380,7 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                     done.append("сделано · " + label + " → " + feed_note)
                     state.save()
                     continue
+                write_carried_audits(cfg, state, board, data.get("entries", []), [(t, cand)])  # refused: no release
                 try:
                     if cfg.release["mode"] == "cmd":
                         spawn(cfg, state, "release", t, brief_release_cmd(cfg, t, cand, base), candidate=cand, mode="cmd",
@@ -14044,7 +14634,7 @@ def publish_news(cfg: Config, state: State, board: Board, data: dict, a: Assessm
             if not p.get("sent") and news_visible(t.get("news_title"), page):
                 p["sent"] = iso()
     run = [(t, p) for t, p in due if cmd and not p.get("sent") and not p.get("published")]
-    cmd_error = ""
+    cmd_error, skips = "", {}
     busy = False  # 04.12: news.retry_codes — the project's «busy, try after the running release» exit: not a failed try
     if run:
         files = [str(cfg.root / str(t["news_path"])) if str(t.get("news_path") or "").strip() else "" for t, _ in run]
@@ -14058,9 +14648,12 @@ def publish_news(cfg: Config, state: State, board: Board, data: dict, a: Assessm
             cmd_error = f"код {rc}"
         busy = rc in (cfg.news.get("retry_codes") or [])
         state.event("news", task_ids=ids, rc=rc, error=cmd_error, tail=clip(collapse(out[-300:]), 200))
+        # 04.12: a batch command may refuse single cards and publish the rest: «LEAN_NEWS_SKIP <id>: <reason>» lines
+        skips = {m.group(1): m.group(2) for m in re.finditer(r"^LEAN_NEWS_SKIP (\S+?):? (.*)$", out or "", re.M)}
         if not cmd_error:
-            for _, p in run:
-                p["sent"] = iso()
+            for t, p in run:
+                if t["id"] not in skips:
+                    p["sent"] = iso()
     if verify and (run or page is None) and any(not p.get("published") for _, p in due):
         read_feed()
     ran = {t["id"] for t, _ in run}
@@ -14072,6 +14665,8 @@ def publish_news(cfg: Config, state: State, board: Board, data: dict, a: Assessm
                 p["sent"] = iso()  # the command failed after posting this card: visible on the feed, never re-posted
             elif tid in ran and cmd_error:
                 error = f"команда публикации: {cmd_error}"
+            elif tid in ran and tid in skips:
+                error = f"команда публикации отклонила карточку: {clip(skips[tid], 160)}"
             elif cmd and not p.get("sent"):
                 error = "команда публикации не запускалась"
             elif verify:
@@ -15405,7 +16000,11 @@ def technologist_inbox_pass(cfg: Config, state: State, data: dict, a: Assessment
             aged = state.data.setdefault("tech_aged", {})
             # 04.12: status and wait only — every release re-merges production into old ready cards (a new candidate),
             # which is no news for the technologist; real new work also moves the status (open → ready).
-            sig = sha(f"{t.get('status')}|{collapse(t.get('after'))}")[:12]
+            # 04.12: open and in_progress are one state here — an executor taking the card is no news
+            # 04.12: open/in_progress/ready are one state here — a card cycling rebuild → probes → return flips
+            # open ↔ ready and woke the technologist each time (499b67); returns reach him on their own path
+            st_a = "hold" if t.get("status") == "hold" else "line"
+            sig = sha(f"{st_a}|{collapse(t.get('after'))}")[:12]
             rec_a = aged.get(tid) if isinstance(aged.get(tid), dict) else {}
             # 04.12 (technologist): one wake per 24 h of an unchanged card (status, candidate, after) — not at every new day
             # count, which re-woke it 30 min after its decision.
@@ -15442,6 +16041,11 @@ def tick(cfg: Config, state: State, board: Board) -> Assessment:
         state.event("error", what="capacity", error=f"{type(error).__name__}: {error}")
     data = board.read()
     data = reap(cfg, state, board, data)
+    lock_done: list = []
+    try:  # owner 05.12: a card that passed its checks keeps its criterion
+        lock_done = passed_lock_pass(cfg, state, board, data)
+    except Exception as error:  # noqa: BLE001 - a guard, never a reason to stop the line
+        state.event("error", what="passed-lock", error=f"{type(error).__name__}: {error}")
     a = assess(data, cfg, state)
     try:  # the owner queue for owner-queue --all (the SessionStart line): a display, never a reason to stop the line
         write_owner_queue(cfg, data, now())
@@ -15451,7 +16055,7 @@ def tick(cfg: Config, state: State, board: Board) -> Assessment:
         state.data["base"] = resolve_base(cfg, state, data, a.bad_releases)
     except Exception as error:  # noqa: BLE001 - the base is advice to workers, never a reason to stop the line
         state.event("error", what="base", error=f"{type(error).__name__}: {error}")
-    done = apply(cfg, state, board, data, a)
+    done = lock_done + apply(cfg, state, board, data, a)
     try:  # wake the technologist session with the cards that need it (owner 03.12)
         n_inbox = technologist_inbox_pass(cfg, state, data, a)
         if n_inbox:
@@ -16163,7 +16767,7 @@ def show_brief(cfg: Config, task_id: str, role: str) -> int:
         print(brief_release_cmd(cfg, t, cand, base) if cfg.release["mode"] == "cmd" else brief_release(cfg, t, cand, cfg.actor + "-release", base))
     elif role in PROBE_KINDS:
         cand = str(t.get("candidate") or "<candidate>")
-        print(brief_probe(cfg, t, role, cand, probe_audit_id(role, task_id, cand), cfg.actor + "-probe"))
+        print(brief_probe(cfg, t, role, cand, probe_audit_id(role, task_id, cand, strategy_crit(cfg, t)), cfg.actor + "-probe"))
     else:
         print(brief_news(cfg, t, cfg.actor + "-news"))
     return 0

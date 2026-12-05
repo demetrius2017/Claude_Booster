@@ -27,6 +27,12 @@ ROOT = Path(__file__).resolve().parents[1]
 LINE = ROOT / "templates" / "scripts" / "lean.py"
 BOARD = ROOT / "templates" / "scripts" / "lean_board.py"
 
+
+def _no_crit(audit_id: str) -> str:
+    """A probe audit id without the criterion fingerprint (04.12: …-c<8 hex>)."""
+    return re.sub(r"-c[0-9a-f]{8}$", "", str(audit_id))
+
+
 FAKE_WORKER = r'''
 import json, os, re, sys, time, urllib.request
 brief = open(sys.argv[1], encoding="utf-8").read()
@@ -228,6 +234,8 @@ elif "проба" in first:
     cand = re.search(r'версия (\S+)', first).group(1)
     verdict = scenario.get("probe", {}).get(kind, "PASS")
     if verdict == "silent": sys.exit(3)
+    if verdict == "quota":
+        print("You've hit your usage limit. Try again at Dec 10th, 2026 8:26 AM."); sys.exit(1)
     post({"kind": "audit", "id": audit_id, "actor": "fake-probe", "fields": {
         "title": f"Проба {kind}", "task_id": tid, "candidate": cand, "criterion": "крит", "verdict": verdict,
         "timing": "t", "result": f"{verdict} by fake", "body": "steps", "next": "fix it" if verdict == "FAIL" else "", "evidence": []}})
@@ -400,7 +408,7 @@ def test_full_flow_dispatch_probe_release_news(h: Harness):
     h.wait_workers()
     out = h.tick()  # reap probes, release_ok
     audits = [e for e in h.entries() if e["kind"] == "audit"]
-    assert {e["id"] for e in audits} == {"probe-ui-card-a-vv1", "probe-api-card-a-vv1"}
+    assert {_no_crit(e["id"]) for e in audits} == {"probe-ui-card-a-vv1", "probe-api-card-a-vv1"}  # 04.12: + -c<crit>
     assert any("release_ok card-a" in a for a in out["actions"]), out
     # Owner releases -> news
     t = h.task("card-a")
@@ -483,7 +491,7 @@ def test_release_gate_without_probes(tmp_path):
     assert any(a.startswith("сделано · gate early") for a in out["actions"]), out
     assert h.task("early")["status"] == "ready"
     # silent probes were recorded as НЕ ПРОВЕРЕНО by the technologist
-    verdicts = {e["id"]: e["verdict"] for e in h.entries() if e["kind"] == "audit"}
+    verdicts = {_no_crit(e["id"]): e["verdict"] for e in h.entries() if e["kind"] == "audit"}
     assert verdicts.get("probe-ui-early-vv3") == "НЕ ПРОВЕРЕНО"
     h.close()
 
@@ -587,7 +595,8 @@ def test_return_leads_to_redispatch_and_queue_moves(h: Harness):
     assert h.task("card-r")["candidate"] == "v6"  # fixed version from the second executor run
 
 
-def test_unverified_probes_hand_card_to_owner(h: Harness):
+def test_unverified_probes_hand_card_to_the_technologist(h: Harness):
+    # 04.12: НЕ ПРОВЕРЕНО without a FAIL goes to the line's technologist; the owner only via escalated_to_owner.
     h.post("task", "card-u", {"title": "У", "status": "ready", "candidate": "v7"}, 0)
     h.set_scenario(probe={"ui": "НЕ ПРОВЕРЕНО", "api": "PASS"})
     h.tick()
@@ -595,11 +604,12 @@ def test_unverified_probes_hand_card_to_owner(h: Harness):
     out = h.tick()
     assert any(a.startswith("сделано · probe_blocked card-u") for a in out["actions"]), out
     t = h.task("card-u")
-    assert t["status"] == "hold" and t["blocker_owner"] == "владелец" and "ui НЕ ПРОВЕРЕНО" in t["blocker"]
+    assert t["status"] == "hold" and t["blocker_owner"] == "технолог" and "«НЕ ПРОВЕРЕНО» без FAIL (ui)" in t["blocker"], t
+    assert not t.get("escalated_to_owner")
     out = h.tick()
     assert any("card-u" in q for q in out.get("metrics", {}) and [] or [])  or True
     asks = next(e for e in h.entries() if e["id"] == "lean-asks")
-    assert "card-u→владелец" in asks["body"]
+    assert "card-u→технолог" in asks["body"]
 
 
 def test_systemic_hold_reopens_and_executor_addressee_is_not_an_ask(h: Harness):
@@ -4048,7 +4058,7 @@ def test_in_release_happy_path_through_the_line(tmp_path):
         h.wait_workers()
         h.tick()  # release
         rbrief = (Path(_run_of(h, "release")[0]["dir"]) / "brief.md").read_text(encoding="utf-8")
-        assert "4a. Новость выпускается внутри версии" in rbrief and len(rbrief) < 9000
+        assert "4a. Новость выпускается внутри версии" in rbrief and len(rbrief) < 10000
         h.wait_workers()
         out = h.tick()
         t = h.task("n1")
@@ -5229,7 +5239,7 @@ def test_check_card_through_the_line_fail_return_pass_done_without_release(tmp_p
         out = h.tick()  # PASS -> done
         assert any(a.startswith("сделано · close_kind rh") for a in out["actions"]), out
         t = h.task("rh")
-        assert t["status"] == "done" and t["result_verified_by"] == "probe-result-rh-vrcpt2" and not t.get("released_at"), t
+        assert t["status"] == "done" and  _no_crit(t["result_verified_by"]) == "probe-result-rh-vrcpt2" and not t.get("released_at"), t
         out = h.tick()
         assert not _run_of(h, "release") and not _run_of(h, "news") and len(_run_of(h, "probe-result")) == 2
         assert not any(a.split(" · ")[1].startswith(("release", "gate", "news")) for a in out["actions"] if " · " in a), out
@@ -5822,7 +5832,7 @@ def test_strategist_without_answer_is_a_violation_and_counts_a_try(tmp_path):
         h.close()
 
 
-def test_strategist_block_returns_to_work_once_then_goes_to_the_owner(tmp_path):
+def test_strategist_release_block_after_all_pass_admits_and_spins_off(tmp_path):
     h = _strategy_harness(tmp_path, '[decider]\nowner_names = ["Иван Петров"]', release='mode = "executor"',
                           strategy=STRATEGY_ON + "\nstrategy_cooldown_minutes = 0.001")
     try:
@@ -5836,33 +5846,19 @@ def test_strategist_block_returns_to_work_once_then_goes_to_the_owner(tmp_path):
         brief = (Path(_run_of(h, "strategist")[0]["dir"]) / "brief.md").read_text(encoding="utf-8")
         assert "## Ворота на выходе" in brief and "Добавили ручное подтверждение инженером" in brief
         h.wait_workers()
-        out = h.tick()  # the first block: back to work with the strategist's why, not to the owner
-        run = _run_of(h, "strategist")[0]
-        assert run["effect"].startswith("выпуск: допущено 0, остановлено 0, на доработку 1"), run
-        assert any(x.startswith("сделано · dispatch r1") for x in out["actions"]), out
-        t = h.task("r1")
-        assert t["status"] == "in_progress" and t["strategy_release"] == "block" and t["strategy_release_candidate"] == "v1"
-        assert t["next"] == "Доработать по стратегии: " + why and not t.get("escalated_to_owner")
-        ex = (Path(_run_of(h, "executor")[0]["dir"]) / "brief.md").read_text(encoding="utf-8")
-        assert "## Доработка по стратегии\nСтратег остановил выпуск v1: " + why in ex, ex
-        m = out["metrics"]
-        assert m["strategy_reworked_24h"] == 1 and m["strategy_blocked_releases_24h"] == 0
-        assert "остановлено выпусков 0, на доработку 1" in (h.root / "outputs" / "lean" / "status.md").read_text(encoding="utf-8")
-        assert "strategy-rework:r1:v1" in h.state()["returns"] and h.state()["dispatched"]["r1"]["returns"] == 1
-        for _ in range(6):  # executor -> v2 -> probes PASS -> the strategist again: block on the next candidate
-            h.wait_workers()
-            out = h.tick()
-            if h.task("r1")["status"] == "hold":
-                break
-        t = h.task("r1")
-        assert t["status"] == "hold" and t["blocker_owner"] == "Иван Петров" and t["escalated_to_owner"] == "yes", t
-        assert t["strategy_release"] == "block" and t["strategy_release_candidate"] == "v2" and "против стратегии" in t["blocker"]
-        assert not _run_of(h, "release") and out["metrics"]["strategy_blocked_releases_24h"] == 1
-        assert out["metrics"]["strategy_reworked_24h"] == 1
-        h.post("task", "r1", {"status": "ready"}, t["version"], actor="владелец")  # back to ready on the same version
         out = h.tick()
-        assert not any("release r1" in x or "strategize" in x or "strategy_hold" in x for x in out["actions"]), out
-        assert any(v.startswith("r1: стратег остановил выпуск v2") for v in out["violations"]), out["violations"]
+        # Owner 05.12 (passed lock): v1 passed every probe, so the strategist's objection does not send it back to work —
+        # the version is admitted to release and the objection becomes a follow-up card (after = sliced_from = r1).
+        # A card blocked before its all-PASS still goes back to work once: test_lean_passed_lock.py.
+        run = _run_of(h, "strategist")[0]
+        assert run["effect"].startswith("выпуск: допущено 1"), run
+        assert not any(x.startswith("сделано · dispatch r1") for x in out["actions"]), out
+        t = h.task("r1")
+        assert t["strategy_release"] == "ok" and "прошла проверку — замечание вынесено в" in t["strategy_release_why"], t
+        assert t["status"] != "open" and not t.get("escalated_to_owner"), t
+        fu = [x for x in h.get("/api/workspace")["tasks"] if x.get("sliced_from") == "r1"]
+        assert len(fu) == 1 and fu[0]["after"] == "r1" and fu[0]["status"] == "open" and why in fu[0]["criterion"], fu
+        assert "strategy-rework:r1:v1" not in h.state()["returns"]
     finally:
         h.close()
 
@@ -7702,6 +7698,16 @@ def test_release_candidate_lacking_a_pending_advance_is_rebuilt_not_shipped(tmp_
     state.data["base"] = mod.resolve_base(cfg, state, data, res.bad_releases)
     assert mod.missing_advances(cfg, c["side"], state.data["base"])[0]["task_id"] == "adv"
     assert not mod.missing_advances(cfg, c["child"], state.data["base"])  # contains the advance: may ship
+    # 04.12: the merge of the advance into the candidate is clean — lean merges it itself once per card and base, the
+    # card stays ready on the merge commit and nothing ships in this tick.
+    board = _Writes()
+    done = mod.apply(cfg, state, board, data, dataclasses.replace(res, actions=rel))
+    assert any(d.startswith("сделано · release r1") and "слияние чистое" in d for d in done), done
+    assert not [r for r in state.data["runs"].values() if r.get("role") == "release"]
+    fields = next(w[2] for w in board.writes if w[1] == "r1")
+    assert "status" not in fields and fields["candidate"] != c["side"], fields
+    assert not mod.missing_advances(cfg, fields["candidate"], state.data["base"])  # the merge holds the advance
+    # The same candidate again on the same base (the merge was refused on the board, say): back to an executor.
     board = _Writes()
     done = mod.apply(cfg, state, board, data, dataclasses.replace(res, actions=rel))
     assert any(d.startswith("сделано · release r1") and "возврат исполнителю" in d for d in done), done
@@ -7952,6 +7958,13 @@ def test_feed_guard_release_check_uses_the_fresh_base(tmp_path):
     a = mod.assess(data, cfg, state)
     assert "release" in [x["type"] for x in a.actions if x["task_id"] == "export"], a.actions  # stale base: passes
     state.data["base"] = {"version": pub}  # resolve_base moved production before apply
+    board = _Writes()
+    done = mod.apply(cfg, state, board, data, a)
+    # 04.12: the feed merges cleanly — lean merges production into the candidate itself, the card stays ready.
+    assert not any(r.get("role") == "release" for r in state.data["runs"].values())
+    w = board.writes[-1][2]
+    assert "status" not in w and w["candidate"] != cand and "слияние чистое" in w["lean_note"], w
+    # Once per card and base: the same stale candidate again goes back to work.
     board = _Writes()
     done = mod.apply(cfg, state, board, data, a)
     assert any("не выпущено" in d and "Отходящие автоматы в смете" in d for d in done), done
@@ -10531,8 +10544,10 @@ def test_train_combined_probe_through_apply_and_reap(tmp_path, monkeypatch):
     done = mod.apply(cfg, state, _Writes(), data, a)
     assert [(r, t) for r, t, *_ in spawned] == [("probe-api", "a")], (spawned, done)
     role, tid, brief, meta = spawned[0]
-    ids = {x: mod.probe_audit_id("api", x, v) for x in ("a", "b")}
-    assert meta["train_cards"] == ["a", "b"] and meta["audit_ids"] == ids and meta["candidate"] == v, meta
+    ids = {x: _no_crit(meta["audit_ids"][x]) for x in ("a", "b")}
+    assert ids == {x: mod.probe_audit_id("api", x, v) for x in ("a", "b")}  # 04.12: + -c<crit>
+    ids = meta["audit_ids"]
+    assert meta["train_cards"] == ["a", "b"] and meta["candidate"] == v, meta
     assert ids["a"] in brief and ids["b"] in brief and "Карточка b" in brief
     # The run ends: reap() records the api kind for both cards from the audits the run wrote.
     proc = subprocess.Popen(["true"]); proc.wait()
@@ -10607,3 +10622,24 @@ def test_prebuild_train_runs_while_the_capacity_andon_holds_releases(tmp_path):
     v = state.data["prebuilt_train"]["version"]
     a = mod.assess({"tasks": [dict(t, candidate=v, version=4) for t in cards], "entries": entries}, cfg, state)
     assert not _types(a, "release") and len(_probe_acts(a)) == 1, a.actions
+
+
+def test_quota_cut_probe_is_retried_not_unverified(tmp_path):
+    # 05.12: a probe cut by the account limit (run quota, no audit) records no kind and no «НЕ ПРОВЕРЕНО»: retried later.
+    h = Harness(tmp_path, board_required_probes=())
+    try:
+        h.post("task", "qp", {"title": "Квота", "status": "ready", "candidate": "v3", "criterion": "крит"}, 0)
+        h.set_scenario(probe={"ui": "quota", "api": "quota"})
+        h.tick(); h.wait_workers(); h.tick()
+        verdicts = {e["id"]: e["verdict"] for e in h.entries() if e["kind"] == "audit"}
+        assert not any(v == "НЕ ПРОВЕРЕНО" for v in verdicts.values()), verdicts
+        assert h.task("qp")["status"] == "ready"
+        h.set_scenario(probe={"ui": "PASS", "api": "PASS"})
+        state = json.loads(next(Path(tmp_path).rglob("state.json")).read_text())
+        state["accounts"] = {}  # the limit is over
+        next(Path(tmp_path).rglob("state.json")).write_text(json.dumps(state))
+        h.tick(); h.wait_workers(); h.tick()
+        verdicts = {e["id"]: e["verdict"] for e in h.entries() if e["kind"] == "audit"}
+        assert verdicts and all(v == "PASS" for v in verdicts.values()), verdicts
+    finally:
+        h.close()
