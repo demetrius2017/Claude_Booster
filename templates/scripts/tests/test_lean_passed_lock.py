@@ -259,3 +259,52 @@ def test_refused_write_is_not_retried_every_tick(tmp_path):
     MOD.passed_lock_pass(cfg, state, board, {"tasks": [card]})
     MOD.passed_lock_pass(cfg, state, board, {"tasks": [card]})
     assert sum(1 for w in board.writes if w[1] == "c") == 1, board.writes
+
+
+# 05.12 technologist (lead: f79015 looped on «пересобрать на основе» while production moved every ~10 min): a pure
+# base block followed by lean's own clean merge carries the strategist's content verdict to the merged version.
+def _merge_setup(monkeypatch, merged=("m2", "")):
+    monkeypatch.setattr(MOD, "strategy_base_drift", lambda *a, **k: True)
+    monkeypatch.setattr(MOD, "auto_merge_will_handle", lambda *a, **k: True)
+    monkeypatch.setattr(MOD, "auto_merge_card",
+                        lambda cfg, state, t, cand, base: (({"candidate": merged[0]} if merged[0] else {}), merged[1]))
+
+
+def test_base_block_with_clean_merge_carries_ok_to_merged_version(tmp_path, monkeypatch):
+    cfg, state = _offline(tmp_path)
+    card = _card()
+    state.data["base"] = {"version": "b7"}
+    _merge_setup(monkeypatch)
+    board = _strategist(tmp_path, cfg, state, card, {"cards": [], "releases": [
+        {"id": "c", "candidate": "m", "verdict": "block", "block_scope": "base",
+         "why": "Подбор и новость соответствуют стратегии. Рабочая основа вне истории версии."}]})
+    w = next(x[2] for x in board.writes if x[1] == "c")
+    assert w["candidate"] == "m2" and w["status"] == "ready", w
+    assert w["strategy_release"] == "ok" and w["strategy_release_candidate"] == "m2", w
+    merged_card = {**card, **w}
+    assert MOD.strategy_release_state(cfg, merged_card, "m2") == "pass"   # the release gate accepts the merged version
+    assert MOD.strategy_release_state(cfg, merged_card, "m3") == "need"   # a later version is judged again
+    assert all(x[1] == "c" for x in board.writes), board.writes            # no follow-up card spun
+
+
+def test_content_block_with_drift_is_not_carried(tmp_path, monkeypatch):
+    cfg, state = _offline(tmp_path)
+    card = _card()
+    state.data["base"] = {"version": "b7"}
+    _merge_setup(monkeypatch)
+    board = _strategist(tmp_path, cfg, state, card, {"cards": [], "releases": [
+        {"id": "c", "candidate": "m", "verdict": "block", "block_scope": "change",
+         "why": "Версия убирает выпущенную проверку и обещает лишнее в новости."}]})
+    w = next(x[2] for x in board.writes if x[1] == "c")
+    assert w.get("strategy_release") == "block", w
+
+
+def test_base_block_without_merge_still_goes_to_rebuild(tmp_path, monkeypatch):
+    cfg, state = _offline(tmp_path)
+    card = _card()
+    state.data["base"] = {"version": "b7"}
+    _merge_setup(monkeypatch, merged=("", "конфликт"))
+    board = _strategist(tmp_path, cfg, state, card, {"cards": [], "releases": [
+        {"id": "c", "candidate": "m", "verdict": "block", "block_scope": "base", "why": "Старая основа."}]})
+    w = next(x[2] for x in board.writes if x[1] == "c")
+    assert w["strategy_release"] == "block" and w["status"] == "open", w
