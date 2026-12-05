@@ -1529,6 +1529,17 @@ def agent_sourced(cfg: Config, t: dict) -> bool:
     return src == cfg.actor.lower() or (src.startswith(cfg.actor.lower()) and src.endswith(ARCHIVE_SOURCES))
 
 
+YES_WORDS = {"yes", "да", "true", "1"}
+
+
+def new_feature_held(cfg: Config, t: dict) -> bool:
+    """05.12 (lead, incident spec-delete-one-saved-frame): a NEW user-facing feature proposed by the line's own agents
+    (planner, probe, kaizen, R&D, strategist) goes to the owner before the strategist and the executor. The proposer marks
+    it new_feature = "yes"; it is dispatched only after the owner writes new_feature_ok = "yes"."""
+    return agent_sourced(cfg, t) and collapse(t.get("new_feature")).lower() in YES_WORDS \
+        and collapse(t.get("new_feature_ok")).lower() not in YES_WORDS
+
+
 def wait_until_at(t: dict) -> datetime | None:
     """The card's ``wait_until`` (ISO date or date-time): it waits for a date, not for a person (a measurement window,
     a pause). A bare date means the start of that day in local time. Unset or not a date -> None."""
@@ -4429,7 +4440,15 @@ def slice_reverts(cfg: Config, state: State, data: dict, tasks: list) -> list:
             continue
         if strategy_crit(cfg, t) == rec.get("crit"):
             continue
-        out.append({"type": "slice_revert", "task_id": t["id"], "fields": dict(rec.get("fields") or {}),
+        # 05.12 (technologist, lead: 23 refused writes in a row on intake-counterparty-picker-auth): the board refused
+        # this restore lately — retry at most every 30 min, as passed-lock does, no error every tick.
+        if (parse_ts(state.data["returns"].get(f"slice-revert-write:{t['id']}")) or now() - timedelta(hours=1)) \
+                > now() - timedelta(minutes=30):
+            continue
+        # A field the card did not have is restored as "" (the board validates types: tags=null was a 422 →
+        # «Production отклонил запись»), as the passed-lock restore does.
+        out.append({"type": "slice_revert", "task_id": t["id"],
+                    "fields": {k: ("" if v is None else v) for k, v in dict(rec.get("fields") or {}).items()},
                     "why": "критерий сужен без карточки-остатка (sliced_from): возвращаю прежний"})
     return out
 
@@ -6837,7 +6856,8 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                 continue
             gate_why = owner_gate_block(t, cand)
             if gate_why:
-                owner_wait[t["id"]] = "release"
+                owner_wait[t["id"]] = "owner_gate"  # 05.12 (lead): a deliberate lock, not an exhausted release
+                rec["owner_gate"] = gate_why
                 violations.append(f"{t['id']}: выпуск заперт до «да» владельца — {gate_why}")
                 continue
             if not auto_release:
@@ -7409,6 +7429,20 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
                          "due_unparsed": bool(str(t.get("due") or "").strip()) and parse_ts(t.get("due")) is None})
             continue
         pc = planner_cards.get(t["id"]) if isinstance(planner_cards.get(t["id"]), dict) else None
+        if new_feature_held(cfg, t):
+            hkey = f"new-feature:{t['id']}"
+            violations.append(f"{t['id']}: новая функция для пользователя от агента линии ({clip(str(t.get('proposed_by') or ''), 40)}) — "
+                              "не выдаю и не отдаю стратегу, пока владелец не ответит (new_feature_ok = yes)")
+            if hkey not in state.data["returns"]:
+                actions.append({"type": "strategy_hold", "task_id": t["id"], "key": hkey,
+                                "why": "новая функция для пользователя ждёт владельца",
+                                "fields": {"status": "hold", "blocker_owner": strategy_owner(cfg), "hold_resolution": "external",
+                                           "escalated_to_owner": "yes",
+                                           "escalation_reason": "Агент линии предложил новую функцию для пользователя.",
+                                           "blocker": clip("Конвейер: агент линии предложил новую функцию для пользователя. Новые функции "
+                                                           "— только по решению владельца. Нужна — new_feature_ok = yes и статус open; "
+                                                           "не нужна — снять карточку.", 500)}})
+            continue
         if pc is not None and pc.get("excess") and t.get("version") == pc.get("version"):
             violations.append(f"{t['id']}: планировщик предложил сверх лимита planner.max_cards ({cfg.planner.get('max_cards')}) — "
                               "не выдаю, пока владелец не решит (отредактируйте карточку или снимите её с open)")
@@ -7736,7 +7770,7 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
     criterion_asks = sum(1 for q in asks if q["resolution"] == "criterion")
     idle_for = (now_ - parse_ts(state.data["idle_since"])) if idle_minutes is not None else None
     andon = idle_for is not None and idle_for > timedelta(minutes=float(cfg.limits["idle_minutes"]))
-    release_waits = sum(1 for v in owner_wait.values() if v == "release")
+    release_waits = sum(1 for v in owner_wait.values() if v in ("release", "owner_gate"))
     window_waits = sum(1 for v in owner_wait.values() if v == "window")
     probe_waits = sum(1 for v in owner_wait.values() if v == "probes")
     awaiting = []
@@ -7745,11 +7779,13 @@ def assess(data: dict, cfg: Config, state: State) -> Assessment:
         awaiting.append({**rec, "minutes": max(0, int((now_ - since).total_seconds() // 60)), "since_hm": local_hm(since, now_)})
     awaiting.sort(key=lambda x: (-x["minutes"], x["task_id"]))
     release_wait = float(cfg.limits["release_wait_minutes"])
-    overdue_release = [x for x in awaiting if now_ - parse_ts(x["since"]) > timedelta(minutes=release_wait) and not x.get("live")]
+    overdue_release = [x for x in awaiting if now_ - parse_ts(x["since"]) > timedelta(minutes=release_wait) and not x.get("live")
+                       and not x.get("owner_gate")]  # locked until the owner's «да»: counted as waiting for the owner
     andon_release = bool(overdue_release)
     head = list(gate_andons)  # the most specific stop first: which gate role holds which cards
     if andon_release:
-        why_wait = {"release": "попытки выпуска исчерпаны, решает владелец", "window": "ждёт окна выпуска"}
+        why_wait = {"release": "попытки выпуска исчерпаны, решает владелец", "window": "ждёт окна выпуска",
+                    "owner_gate": "выпуск заперт до «да» владельца"}
         head.append(("АНДОН: проверено, но не выпущено: " if auto_release else "АНДОН: проверено и ждёт решения о выпуске: ")
                     + "; ".join(f"{x['task_id']} с {x['since_hm']} ({x['minutes']} мин"
                                 + (f", {x.get('capacity') or x.get('strategy') or x.get('mates') or why_wait.get(owner_wait.get(x['task_id']), 'ждёт слота выпуска')})" if auto_release else ")")
@@ -9022,10 +9058,11 @@ def brief_strategist(cfg: Config, doc: dict, cards: list, releases: list, base: 
 2. Выход. ok — итог (result, изменения версии) соответствует миссии, видению и стратегии, а новость понятна пользователю: что изменилось для него — по меркам документа (например, «продукт делает сам»), без внутренних терминов и без чуши; новость соответствует изменению версии и не обещает того, чего в версии нет. block — итог или новость идут против стратегии (например, новость «добавили ручное подтверждение инженером», когда стратегия — чтобы продукт решал сам), или новость непонятна; в why — что именно не так и что исправить. block_scope: "news" — само изменение соответствует стратегии, исправить нужно только заголовок или текст новости; "change" — против стратегии сам итог или изменение версии (так же, если сомневаешься); "base" — версия собрана на старой рабочей основе: в разнице с основой видно удаление или откат уже выпущенного (чужих изменений, записей ленты), а не решение этой карточки — это пересборка на текущей основе, конвейер вернёт её исполнителю сам. Прежде чем писать "откатывает выпущенное", проверь, предок ли основа версии (git merge-base --is-ancestor <основа> <версия>).
 3. Храповик выхода (владелец 03.12: стратег не двигает планку). block на выходе — только если версия ХУЖЕ рабочей для сметчика (неверный состав или цена, потеря данных или правок, ложная или вводящая в заблуждение новость, главное по критерию не сделано) или не исправлено твоё прежнее замечание из карточки. Новый краевой или соседний случай при выполненном главном — не block: verdict ok, а случай опиши в follow_up {{"title": "<до 140>", "criterion": "<одна проверяемая строка, до 320>"}} — конвейер заведёт отдельную карточку, выпуск не ждёт. Версию, прошедшую все пробы, block не возвращает в работу (владелец 05.12): замечание станет карточкой-продолжением, версия выйдет; исключения — block_scope base (пересборка) и news (исправить только новость). Удержать такую версию можно только доказательством ухудшения против продакшна — поле regression {{"where": "<лист или смета>", "metric": "<было → стало>", "cmd": "<команда воспроизведения>"}}; без всех трёх частей это мнение.
 4. Не придумывай фактов: нет данных — reject на входе с вопросом или block на выходе с причиной. Каждая карточка пакета получает вердикт.
+5. Новая функция (вход). Для каждой карточки ответь new_feature: "yes" — если после неё у пользователя появится действие или экран, которого нет в продакшне; "no" — исправление или улучшение уже существующего. Новую функцию агента конвейера решает владелец: при "yes" конвейер отдаст карточку ему, а не исполнителю.
 
 ## Ответ
 Последним сообщением — ровно один JSON-объект без текста вокруг (если можешь писать файлы, тот же JSON запиши в файл из переменной окружения LEAN_LAST):
-{{"cards": [{{"id": "<id>", "verdict": "accept|rewrite|reject", "why": "<до 320>", "criterion": "<только для rewrite>", "close": "deferred|done|already_done", "question": "<необязательно>"}}],
+{{"cards": [{{"id": "<id>", "verdict": "accept|rewrite|reject", "why": "<до 320>", "criterion": "<только для rewrite>", "close": "deferred|done|already_done", "question": "<необязательно>", "new_feature": "yes|no"}}],
  "releases": [{{"id": "<id>", "candidate": "<версия>", "verdict": "ok|block", "why": "<до 320>", "block_scope": "news|change|base (только для block)", "follow_up": {{"title": "...", "criterion": "..."}} (необязательно, только при ok), "regression": {{"where": "...", "metric": "было → стало", "cmd": "..."}} (необязательно, только при block)}}]}}
 Поле {crit_field} карточки — её критерий приёмки.
 """
@@ -9168,10 +9205,11 @@ def brief_planner(cfg: Config, data: dict, a: Assessment, actor: str, low: bool 
 Всего {len(a.asks)}: {asks}
 
 ## Правила
-1. Каждая карточка — POST {cfg.url}/api/workspace с JSON {{"kind":"task","id":"<новый латинский id>","actor":"{actor}","version":0,"fields":{{"title":"<ясное название>","status":"open","priority":"P1|P2|P3","workstream":"<если очевидно>","criterion":"<до 320: что изменится для пользователя и как проверить>","{kind_field(cfg)}":"change|check|doc|ops","tags":["{tag}"],"proposed_by":"{actor}","proposed_at":"{stamp}"}}}}. proposed_at — ровно эта строка; version 0 — только создание; занятый id возьми другой.
+1. Каждая карточка — POST {cfg.url}/api/workspace с JSON {{"kind":"task","id":"<новый латинский id>","actor":"{actor}","version":0,"fields":{{"title":"<ясное название>","status":"open","priority":"P1|P2|P3","workstream":"<если очевидно>","criterion":"<до 320: что изменится для пользователя и как проверить>","{kind_field(cfg)}":"change|check|doc|ops","tags":["{tag}"],"new_feature":"no","proposed_by":"{actor}","proposed_at":"{stamp}"}}}}. proposed_at — ровно эта строка; version 0 — только создание; занятый id возьми другой.
 1a. {criterion_scope_line()}
 2. Не больше {pl.get('max_cards', 2)} карточек: лишние конвейер не выдаст и отдаст владельцу. Не дублируй смысл существующих карточек и не меняй другие карточки.
 1b. change — только если на рабочей версии критерий сейчас НЕ проходит (доказательство — в evidence); уже проходит — не предлагай (или check, если ценен замер).
+1c. Новая функция для пользователя (действие, кнопка, операция или раздел, которых нет на рабочей версии) — не карточка, а вопрос владельцу в заметке lean-plan (п. 4). Карточки — исправления и улучшения того, что уже есть. Если карточка всё же вводит новое действие, поставь "new_feature":"yes": конвейер отдаст её владельцу, не стратегу и не исполнителю.
 2a. Не всё идёт к выпуску: задай {kind_field(cfg)} каждой карточке — change (изменение к выпуску), check (проверка, репетиция, замер), doc (документ, исследование), ops (операция по процедуре проекта); check/doc/ops закрывает одна проверка результата, без выпуска.
 3. Предлагай шаги, которые исполнитель доводит до результата сам (изменение — до выпуска), примерно за 45 минут, без внешних данных, ответов людей, денег владельца и реальных заявок. Большую или зависимую от людей работу режь: возьми часть, которую можно выпустить сейчас и которая видна пользователю; остаток не предлагай. Работа, которой нужны люди или деньги, — вопрос в заметке lean-plan, не карточка.
 4. Нечего предлагать — запиши заметку журнала: POST {{"kind":"journal","id":"lean-plan","actor":"{actor}","fields":{{"title":"Планировщик · {stamp[:16]}","timing":"{stamp[:16]}","result":"<почему нечего предложить, до 600>","next":"<вопрос владельцу, до 320>"}}}} (без version).
@@ -11767,6 +11805,11 @@ def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dic
         else:
             no_verdict(key, tid)
             continue
+        nf = collapse(v.get("new_feature")).lower()
+        if nf:  # 05.12 (lead): the strategist answers new_feature itself; a «yes» from either side wins (to the owner)
+            fields["strategy_new_feature"] = "yes" if nf in YES_WORDS else "no"
+            if nf in YES_WORDS:
+                fields["new_feature"] = "yes"
         if write(t, fields):
             tries.pop(key, None)
             what = "rewrite" if verdict == "rewrite" else verdict
@@ -11862,6 +11905,21 @@ def strategist_effect(cfg: Config, state: State, board: Any, run_id: str, r: dic
             fields.update({**merged, "status": "ready",
                            "lean_note": clip(f"Конвейер: стратег отметил старую основу у {cand[:12]} — конвейер сам влил рабочую "
                                              f"версию: {merged['candidate'][:12]}, допуск PASS.", 320)})
+            if isinstance(v, dict) and str(v.get("block_scope") or "").strip().lower() == "base":
+                # 05.12 (technologist, lead: f79015 looped 20:17→20:49, three «пересобрать на основе» in a row, each why
+                # «подбор и новость соответствуют стратегии»): the strategist's only objection was the old base, and a
+                # clean merge of the current production removes exactly that. Judging the merged version again let every
+                # release that landed meanwhile (one per ~10 min) restart the loop. Its content verdict carries to the
+                # merged version — bound to that candidate and its news fingerprint as the gate checks them; the probes
+                # still re-check the merged version (fast re-verify) before the release. Only the strategist's own explicit
+                # block_scope «base»: a why that block_scope() reads as base by wording may carry a content objection too.
+                fields.update({"strategy_release": "ok", "strategy_release_candidate": merged["candidate"],
+                               "strategy_release_fp": strategy_release_fp(cfg, {**t, **merged}),
+                               "strategy_release_why": clip(f"по содержанию соответствует стратегии; старая основа снята "
+                                                            f"слиянием с рабочей версией ({merged['candidate'][:12]}): {why}", 320)})
+                if "strategy_release_scope" in fields:
+                    fields["strategy_release_scope"] = ""
+                state.event("strategy_base_carry", task_id=tid, candidate=cand, merged=merged["candidate"])
         elif rebase:
             # Built on an older production base: a rebuild on the current one, not a question to the owner; bounded
             # per card and base (note_rebase, shared with the release-time rebuilds), the defect budget is not spent.
@@ -14000,8 +14058,13 @@ def apply(cfg: Config, state: State, board: Board, data: dict, a: Assessment) ->
                     "result": clip(f"Проба {act['audit_id']} дала FAIL. Карточка возвращена в работу.", 600),
                     "next": clip(audit.get("next") or "", 320), "evidence": list(audit.get("evidence") or [])[:5]})
             elif kind == "slice_revert" and t:
-                board.write("task", tid, {**act["fields"], "lean_note": clip("Конвейер: " + act["why"] + ". Нарезка — "
-                            "только вместе с карточкой-остатком sliced_from.", 320)}, t["version"])
+                try:
+                    board.write("task", tid, {**act["fields"], "lean_note": clip("Конвейер: " + act["why"] + ". Нарезка — "
+                                "только вместе с карточкой-остатком sliced_from.", 320)}, t["version"])
+                except LeanError as error:
+                    state.data["returns"][f"slice-revert-write:{tid}"] = iso()  # slice_reverts waits 30 min
+                    state.event("error", what="slice_revert", task_id=tid, error=str(error))
+                    continue
                 d_rec = state.data["dispatched"].get(tid)
                 if isinstance(d_rec, dict) and isinstance(d_rec.get("slice"), dict):
                     d_rec["slice"]["reverted_at"] = iso()

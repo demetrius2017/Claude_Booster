@@ -79,3 +79,19 @@ def test_lean_never_clears_the_gate():
     t = {"owner_release_gate": "да владельца", "owner_release_ok": "m", "release_not_before": "x", "released_at": "y"}
     cleared = MOD.stale_release_fields(t)
     assert "owner_release_gate" not in cleared and "owner_release_ok" not in cleared and "release_not_before" in cleared
+
+
+def test_owner_gate_is_not_a_release_andon(tmp_path):
+    """05.12 (lead): a card locked until the owner's «да» waits for the owner, not for a release slot."""
+    from datetime import timedelta
+
+    def andon(**extra):
+        cfg, state = _offline(tmp_path / str(len(extra)))
+        state.data.setdefault("awaiting_first", {})["c"] = MOD.iso(MOD.now() - timedelta(hours=2))
+        res = MOD.assess(_data(**extra), cfg, state)
+        return res.metrics["andon_release"], " ".join(res.violations)
+
+    on, _ = andon()
+    assert on is True  # control: an unlocked card waiting 2 h lights the andon
+    on, viol = andon(owner_release_gate="новая функция — только после «да» владельца")
+    assert on is False and "заперт до «да» владельца" in viol and "попытки выпуска исчерпаны" not in viol, viol

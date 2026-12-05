@@ -1871,7 +1871,7 @@ def test_planner_brief_is_compact_and_lists_missing_sources(tmp_path):
                        "criterion": "критерий приёмки " * 30, "owner": "Инженер"} for i in range(150)], "entries": []}
     a = mod.assess(data, cfg, state)
     brief = mod.brief_planner(cfg, data, a, "lean-planner")
-    assert len(brief) < 6000, len(brief)  # roughly 2k tokens, like the executor brief
+    assert len(brief) < 7000, len(brief)  # roughly 2k tokens; 05.12 adds the new-feature rule (1c)
     assert brief.splitlines()[0] == "# Задание конвейера · планировщик · пустая очередь"
     assert "- docs/spec.md — ФАЙЛА НЕТ" in brief and "- roadmap.md\n" in brief
     assert "… ещё " in brief and '"proposed_by":"lean-planner"' in brief and "до 3 следующих карточек" in brief
